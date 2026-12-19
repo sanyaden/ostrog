@@ -313,30 +313,60 @@ func TestClassChangeAndReview(t *testing.T) {
 	if code != http.StatusAccepted || out["applied"] != false {
 		t.Fatalf("lowering must wait: %d %v", code, out)
 	}
-	id := int(out["review"].(map[string]any)["id"].(float64))
+	waiting := out["waiting"].([]any)[0].(map[string]any)
+	id := int(waiting["id"].(float64))
+	if waiting["approver"] != "security" || waiting["field"] != "data_class" {
+		t.Fatalf("%v", waiting)
+	}
 	if res, _ := e.rt.Objects.Get("tpch.tiny.orders"); res.DataClass != "personal" {
 		t.Fatal("the old class stays in force until approved")
 	}
 	if code, _ := e.do("GET", "/v1/reviews", dave, ""); code != http.StatusForbidden {
 		t.Fatal("only security lists reviews")
 	}
-	if code, _ := e.do("POST", "/v1/reviews/1/approve", dave, ""); code != http.StatusForbidden {
-		t.Fatal("only security approves")
+	if code, _ := e.do("GET", "/v1/reviews", adminToken, ""); code != http.StatusUnauthorized {
+		t.Fatal("the admin token does not read the queue")
 	}
-	if code, _ := e.do("POST", "/v1/reviews/1/approve", adminToken, ""); code != http.StatusUnauthorized {
+	approve := "/v1/requests/" + itoa(id) + "/approve"
+	if code, _ := e.do("POST", approve, dave, ""); code != http.StatusConflict && code != http.StatusForbidden {
+		t.Fatalf("the requester does not approve their own lowering: %d", code)
+	}
+	if code, _ := e.do("POST", approve, adminToken, ""); code != http.StatusUnauthorized {
 		t.Fatal("the admin token cannot approve a review")
 	}
+	// alice is in security: she sees the queue and decides.
 	code, out = e.do("GET", "/v1/reviews", alice, "")
 	if code != 200 || len(out["reviews"].([]any)) != 1 {
 		t.Fatalf("reviews: %d %v", code, out)
 	}
-	if code, _ := e.do("POST", "/v1/reviews/abc/approve", alice, ""); code != http.StatusBadRequest {
-		t.Fatal("bad review id accepted")
+	first := out["reviews"].([]any)[0].(map[string]any)
+	if first["object"] != "tpch.tiny.orders" || first["current"] != "personal" || first["value"] != "internal" || first["requester"] != "user:dave" || first["may_decide"] != true || first["created"] == nil {
+		t.Fatalf("%v", first)
 	}
-	if code, _ := e.do("POST", "/v1/reviews/999/approve", alice, ""); code != http.StatusBadRequest {
+	if code, _ := e.do("POST", "/v1/requests/999/approve", alice, ""); code != http.StatusNotFound {
 		t.Fatal("unknown review accepted")
 	}
-	if code, out := e.do("POST", "/v1/reviews/"+itoa(id)+"/approve", alice, ""); code != 200 {
+	// A rejection needs a reason, keeps the old class, and the requester reads the reason.
+	if code, _ := e.do("POST", "/v1/requests/"+itoa(id)+"/reject", alice, `{"reason":" "}`); code != http.StatusBadRequest {
+		t.Fatal("a rejection without a reason")
+	}
+	if code, out := e.do("POST", "/v1/requests/"+itoa(id)+"/reject", alice, `{"reason":"still personal data"}`); code != 200 {
+		t.Fatalf("reject: %d %v", code, out)
+	}
+	if res, _ := e.rt.Objects.Get("tpch.tiny.orders"); res.DataClass != "personal" {
+		t.Fatal("a rejected lowering changes nothing")
+	}
+	code, out = e.do("GET", "/v1/catalog/objects/tpch.tiny.orders/requests", dave, "")
+	if code != 200 || out["requests"].([]any)[0].(map[string]any)["decision_reason"] != "still personal data" {
+		t.Fatalf("the requester sees the reason: %d %v", code, out)
+	}
+	if code, out = e.do("GET", "/v1/reviews", alice, ""); code != 200 || len(out["reviews"].([]any)) != 0 {
+		t.Fatalf("a decided review leaves the queue: %d %v", code, out)
+	}
+	// Asked again and approved: the new class applies.
+	_, out = e.do("POST", "/v1/objects/class", dave, body("tpch.tiny.orders", "internal"))
+	id = int(out["waiting"].([]any)[0].(map[string]any)["id"].(float64))
+	if code, out := e.do("POST", "/v1/requests/"+itoa(id)+"/approve", alice, ""); code != 200 {
 		t.Fatalf("approve: %d %v", code, out)
 	}
 	if res, _ := e.rt.Objects.Get("tpch.tiny.orders"); res.DataClass != "internal" {
@@ -347,7 +377,10 @@ func TestClassChangeAndReview(t *testing.T) {
 	for _, r := range recs {
 		actions = append(actions, r.Action+" by "+r.Actor)
 	}
-	want := "object.class_change by user:alice,ownership.transfer by user:alice,object.class_review_opened by user:dave,object.class_change by user:alice"
+	want := "request.file by user:dave,object.class_change by user:alice,request.approve by user:alice"
+	if got := strings.Join(actions, ","); !strings.Contains(got, "object.class_change by user:alice,ownership.transfer by user:alice,request.file by user:dave,request.approve_refused by user:dave,request.reject by user:alice") {
+		t.Fatalf("class changes are audited: %v", actions)
+	}
 	if !strings.HasSuffix(strings.Join(actions, ","), want) {
 		t.Fatalf("class changes are audited: %v", actions)
 	}
@@ -614,7 +647,7 @@ func TestSignInToTheWebInterface(t *testing.T) {
 	}
 	code, ses, _ := getJSON(t, browser, "GET", base+"/v1/session", nil)
 	csrf, _ := ses["csrf"].(string)
-	if code != 200 || ses["user"] != "alice" || len(csrf) != 43 || len(ses) != 4 || len(ses["groups"].([]any)) != 2 {
+	if code != 200 || ses["user"] != "alice" || len(csrf) != 43 || len(ses) != 5 || ses["security"] != true || len(ses["groups"].([]any)) != 2 {
 		t.Fatalf("session: %d %v", code, ses)
 	}
 	if code, _, _ := getJSON(t, browser, "GET", base+"/v1/audit", nil); code != 200 {
@@ -1198,7 +1231,7 @@ func TestChangeRulesDecideWhatAppliesAndWhatWaits(t *testing.T) {
 		t.Fatalf("%+v", recs)
 	}
 	// Lowering goes to the security review, as before; alice is security, so it applies.
-	if code, out := class(carol, "internal"); code != http.StatusAccepted || out["review"] == nil {
+	if code, out := class(carol, "internal"); code != http.StatusAccepted || out["waiting"] == nil {
 		t.Fatalf("%d %v", code, out)
 	}
 	// Without MODIFY the answer is the same as before the rules existed.

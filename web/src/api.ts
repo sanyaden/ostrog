@@ -51,6 +51,8 @@ export interface Session {
   groups: string[];
   /** The value a changing request echoes back. It is not a credential. */
   csrf?: string;
+  /** Whether the service counts this person in the security role. It checks again on every call. */
+  security: boolean;
 }
 
 export async function session(): Promise<Session> {
@@ -61,6 +63,7 @@ export async function session(): Promise<Session> {
     user: typeof b.user === "string" ? b.user : undefined,
     groups: Array.isArray(b.groups) ? b.groups.filter((g): g is string => typeof g === "string") : [],
     csrf: typeof b.csrf === "string" ? b.csrf : undefined,
+    security: b.security === true,
   };
 }
 
@@ -280,7 +283,9 @@ export async function changeClass(csrf: string, object: string, dataClass: strin
   if (await ruled(res.clone())) return "ruled";
   if (res.status === 200) return "applied";
   if (res.status !== 202) throw new ApiError(res.status);
-  return (await answerBody(res)).review ? "review" : "waiting";
+  const waiting = (await answerBody(res)).waiting;
+  const first = Array.isArray(waiting) ? (waiting[0] as Record<string, unknown> | undefined) : undefined;
+  return first?.approver === "security" ? "review" : "waiting";
 }
 
 /** One field of a version: its value before and after. null means "not there". */
@@ -320,6 +325,7 @@ export async function compareVersions(name: string, from: string, to: string): P
 /** A proposal to change an object's description or one tag, for whoever may decide. */
 export interface ChangeRequest {
   id: number;
+  object: string;
   field: string;
   /** The proposed value; null proposes to remove what is there. */
   value: string | null;
@@ -350,6 +356,7 @@ function request(v: unknown): ChangeRequest {
   if (!r || typeof r.id !== "number" || typeof r.status !== "string") throw new ApiError(200);
   return {
     id: r.id,
+    object: str(r.object),
     field: str(r.field),
     value: orNull(r.value),
     base: orNull(r.base),
@@ -371,6 +378,14 @@ function request(v: unknown): ChangeRequest {
 export async function objectRequests(name: string): Promise<ChangeRequest[]> {
   const { body } = await getJSON("/v1/catalog/objects/" + encodeURIComponent(name) + "/requests", [200]);
   const list = (body as Record<string, unknown>).requests;
+  if (!Array.isArray(list)) throw new ApiError(200);
+  return list.map(request);
+}
+
+/** What waits for the security role, oldest first. Only that role gets an answer. */
+export async function reviewQueue(): Promise<ChangeRequest[]> {
+  const { body } = await getJSON("/v1/reviews", [200]);
+  const list = (body as Record<string, unknown>).reviews;
   if (!Array.isArray(list)) throw new ApiError(200);
   return list.map(request);
 }

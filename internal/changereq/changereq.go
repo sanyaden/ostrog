@@ -391,13 +391,56 @@ func (s *Service) open(ctx context.Context, p model.Principal, id int64) (Reques
 	}
 	res, ok := s.Authz.Browse(p, r.Object)
 	if !ok {
-		return Request{}, model.Resource{}, ErrNotFound
+		// Security decides the requests sent to it without holding a grant on the object.
+		if r.Approver != changerules.ApproverSecurity || !s.reviewer(p) {
+			return Request{}, model.Resource{}, ErrNotFound
+		}
+		if res, ok = s.Authz.Objects.Get(r.Object); !ok {
+			return Request{}, model.Resource{}, ErrNotFound
+		}
 	}
 	r.Current = valueOf(res, r.Field)
 	if r.Status != Open {
 		return r, res, ErrClosed
 	}
 	return r, res, nil
+}
+
+// reviewer reports whether p is a person in the security group.
+func (s *Service) reviewer(p model.Principal) bool {
+	return p.Kind == model.KindUser && p.OnBehalfOf == nil && p.InGroup(s.Authz.Objects.SecurityGroup())
+}
+
+// Queue returns the open requests that wait for security, oldest first, each with the
+// field's current value. Only a person in the security group gets it.
+func (s *Service) Queue(ctx context.Context, p model.Principal) ([]Request, error) {
+	if !s.reviewer(p) {
+		return nil, ErrForbidden
+	}
+	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+columns+` FROM change_requests WHERE status = ? AND approver = ? ORDER BY id LIMIT `+strconv.Itoa(MaxListed)), Open, changerules.ApproverSecurity)
+	if err != nil {
+		return nil, fmt.Errorf("change requests: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := []Request{}
+	for rows.Next() {
+		r, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if res, ok := s.Authz.Objects.Get(out[i].Object); ok {
+			out[i].Current = valueOf(res, out[i].Field)
+		}
+		out[i].MayDecide = s.mayDecide(p, out[i]) == ""
+		out[i].MayWithdraw = p.Ref() == out[i].Requester
+	}
+	return out, nil
 }
 
 // mayDecide says why p may not decide the request, or "" when p may: a person in the
@@ -502,8 +545,9 @@ func (s *Service) Approve(ctx context.Context, p model.Principal, id int64) (Req
 	var newTags map[string]string
 	switch r.Field {
 	case tags.FieldClass:
-		// Only a raise is ever requested here; the base check above keeps it one.
-		if r.Value == nil || !s.Authz.Objects.Raises(r.Object, *r.Value) {
+		// The owner role approves only a raise; a lowering is decided by security. The
+		// base check above keeps the request what it was when it was filed.
+		if r.Value == nil || (!s.Authz.Objects.Raises(r.Object, *r.Value) && r.Approver != changerules.ApproverSecurity) {
 			return r, ErrStale
 		}
 	case tags.FieldDescription:

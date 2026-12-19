@@ -107,9 +107,9 @@ func TestWithoutRulesAHolderOfModifyChangesAtOnce(t *testing.T) {
 	if out, err := s.SetClass(ctx, editor, pages, "internal"); err != nil || out.Changed {
 		t.Fatalf("the same class: %+v %v", out, err)
 	}
-	// Lowering still goes to the security review.
+	// Lowering waits for security as a stored request.
 	out, err = s.SetClass(ctx, editor, pages, "public")
-	if err != nil || out.Changed || out.Review == nil {
+	if err != nil || out.Changed || len(out.Waiting) != 1 || out.Waiting[0].Approver != "security" || out.Waiting[0].SelfApproval {
 		t.Fatalf("%+v %v", out, err)
 	}
 	if got, _ := reg.Get(pages); got.DataClass != "internal" || got.Comment != "New" {

@@ -418,7 +418,7 @@ describe("Allowed actions per object", () => {
   });
 
   it("says that lowering a class waits for security", async () => {
-    openOrders({ [ORDERS]: { status: 200, body: orders }, "/v1/objects/class": { status: 202, body: { applied: false, review: { id: 1 } } } });
+    openOrders({ [ORDERS]: { status: 200, body: orders }, "/v1/objects/class": { status: 202, body: { applied: false, waiting: [{ id: 1, status: "open", field: "data_class", approver: "security" }] } } });
     fireEvent.change(await screen.findByRole("combobox", { name: "Новий клас даних" }), { target: { value: "public" } });
     fireEvent.click(screen.getByRole("button", { name: "Змінити клас" }));
     expect(await screen.findByText(/чекає на схвалення служби безпеки/)).toBeTruthy();
@@ -1063,5 +1063,84 @@ describe("Deleting data", () => {
     openDeleted({ "/v1/files/deleted": { status: 503, body: {} } });
     expect((await screen.findByRole("alert")).textContent).toContain("503");
     expect(screen.queryByText(/Видалених файлів, які ви можете відновити, немає/)).toBeNull();
+  });
+});
+
+describe("review queue", () => {
+  const guard = { status: 200, body: { sign_in: true, user: "alice", groups: ["security"], csrf: "c-1", security: true } };
+  const lowering = { id: 7, object: "main.web.pages", field: "data_class", value: "public", base: "internal", current: "internal", reason: "", requester: "user:eve", assignee: "group:security", approver: "security", status: "open", created: "2026-12-19T10:00:00Z", may_decide: true };
+
+  function openQueue(routes: Record<string, { status: number; body: unknown }>, ses = guard) {
+    const live: Record<string, { status: number; body: unknown }> = { ...up, "/v1/session": ses, "/v1/uploads/config": { status: 200, body: { enabled: false } }, ...routes };
+    answer(live);
+    window.history.replaceState(null, "", BASE + "reviews");
+    render(<App />);
+    return live;
+  }
+
+  it("Scenario: Approve - lists what waits for security and applies an approval", async () => {
+    const routes = openQueue({ "/v1/reviews": { status: 200, body: { reviews: [lowering] } }, "/v1/requests/7/approve": { status: 200, body: { ...lowering, status: "approved" } } });
+    expect((await screen.findByRole("link", { name: "Перевірка" })).getAttribute("aria-current")).toBe("page");
+    const row = await screen.findByRole("row", { name: /^7/ });
+    expect(row.textContent).toContain("main.web.pages");
+    expect(row.textContent).toContain("«internal» → «public»");
+    expect(row.textContent).toContain("user:eve");
+    routes["/v1/reviews"] = { status: 200, body: { reviews: [] } };
+    fireEvent.click(within(row).getByRole("button", { name: "Схвалити" }));
+    expect(await screen.findByText(/Схвалено, зміну застосовано/)).toBeTruthy();
+    const call = calls.find((c) => c.path === "/v1/requests/7/approve");
+    expect(call?.method).toBe("POST");
+    expect(call?.headers["X-Ostrog-CSRF"]).toBe("c-1");
+    expect(await screen.findByText(/Черга порожня/)).toBeTruthy();
+  });
+
+  it("Scenario: Reject - asks for a reason and sends it", async () => {
+    openQueue({ "/v1/reviews": { status: 200, body: { reviews: [lowering] } }, "/v1/requests/7/reject": { status: 200, body: { ...lowering, status: "rejected" } } });
+    const row = await screen.findByRole("row", { name: /^7/ });
+    fireEvent.click(within(row).getByRole("button", { name: "Відхилити" }));
+    expect((await screen.findByText("Щоб відхилити, вкажіть причину.")).getAttribute("role")).toBe("alert");
+    expect(calls.some((c) => c.path === "/v1/requests/7/reject")).toBe(false);
+    fireEvent.change(within(row).getByRole("textbox", { name: "Причина відхилення запиту 7" }), { target: { value: "це внутрішні дані" } });
+    fireEvent.click(within(row).getByRole("button", { name: "Відхилити" }));
+    expect(await screen.findByText(/заявник побачить причину/)).toBeTruthy();
+    expect(JSON.parse(calls.find((c) => c.path === "/v1/requests/7/reject")?.body ?? "{}")).toEqual({ reason: "це внутрішні дані" });
+  });
+
+  it("does not offer an approval when the object changed, and says when nothing was applied", async () => {
+    const moved = { ...lowering, current: "personal" };
+    const routes = openQueue({ "/v1/reviews": { status: 200, body: { reviews: [moved, { ...lowering, id: 8, may_decide: false }] } }, "/v1/requests/8/approve": { status: 409, body: {} } });
+    const row = await screen.findByRole("row", { name: /^7/ });
+    expect((within(row).getByRole("button", { name: "Схвалити" }) as HTMLButtonElement).disabled).toBe(true);
+    const own = screen.getByRole("row", { name: /^8/ });
+    expect(own.textContent).toContain("Це ваш запит");
+    expect(within(own).queryByRole("button")).toBeNull();
+    routes["/v1/reviews"] = { status: 200, body: { reviews: [{ ...lowering, id: 8 }] } };
+    routes["/v1/requests/8/approve"] = { status: 409, body: {} };
+    cleanup();
+    render(<App />);
+    fireEvent.click(within(await screen.findByRole("row", { name: /^8/ })).getByRole("button", { name: "Схвалити" }));
+    expect((await screen.findByText(/Нічого не застосовано/)).getAttribute("role")).toBe("alert");
+    routes["/v1/requests/8/approve"] = { status: 403, body: {} };
+    fireEvent.click(within(await screen.findByRole("row", { name: /^8/ })).getByRole("button", { name: "Схвалити" }));
+    expect(await screen.findByText(/Це рішення вам не дозволено/)).toBeTruthy();
+    routes["/v1/requests/8/approve"] = { status: 403, body: { refused_by_rule: true } };
+    fireEvent.click(within(await screen.findByRole("row", { name: /^8/ })).getByRole("button", { name: "Схвалити" }));
+    expect(await screen.findByText(/Правила змін не дозволяють/)).toBeTruthy();
+    routes["/v1/requests/8/approve"] = { status: 503, body: {} };
+    fireEvent.click(within(await screen.findByRole("row", { name: /^8/ })).getByRole("button", { name: "Схвалити" }));
+    expect(await screen.findByText(/503/)).toBeTruthy();
+  });
+
+  it("Scenario: Hidden route called directly - nobody outside security gets the link or the queue", async () => {
+    openQueue({ "/v1/reviews": { status: 403, body: {} } }, { status: 200, body: { sign_in: true, user: "bob", groups: ["staff"], csrf: "c-2", security: false } });
+    expect((await screen.findByText("Чергу бачить лише служба безпеки.")).getAttribute("role")).toBe("alert");
+    expect(screen.queryByRole("link", { name: "Перевірка" })).toBeNull();
+    expect(screen.queryByText(/Черга порожня/)).toBeNull();
+  });
+
+  it("shows a queue that cannot be read as an error, not as an empty queue", async () => {
+    openQueue({ "/v1/reviews": { status: 503, body: {} } });
+    expect((await screen.findByRole("alert")).textContent).toContain("503");
+    expect(screen.queryByText(/Черга порожня/)).toBeNull();
   });
 });
