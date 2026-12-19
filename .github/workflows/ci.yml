@@ -57,7 +57,7 @@ jobs:
         run: |
           go run ./cmd/ostrog validate-policies examples/policies.yaml
           go run ./cmd/ostrog validate-config -config examples/ostrog.yaml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: coverage
           path: coverage.out
@@ -140,7 +140,7 @@ jobs:
       - name: Logs
         if: failure()
         run: docker compose --project-directory deploy -f deploy/compose.yaml logs --no-color --tail 300
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: load-test
