@@ -201,6 +201,7 @@ func serve(args []string) error {
 		}
 		g := gateway.NewGuard(up, rt.Authz, rt.Audit)
 		g.AllowPathCredentials = cfg.AllowPathCredentials
+		g.Shared = rt.Shared
 		servers = append(servers, newServer(cfg.GuardListen, metrics.HTTP(rt.Metrics, "guard", g), 5*time.Minute))
 	}
 	if cfg.MCPListen != "" {

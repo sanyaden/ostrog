@@ -18,7 +18,9 @@ import (
 	"github.com/sanyaden/ostrog/internal/grants"
 	"github.com/sanyaden/ostrog/internal/model"
 	"github.com/sanyaden/ostrog/internal/policy"
+	"github.com/sanyaden/ostrog/internal/shared"
 	"github.com/sanyaden/ostrog/internal/tags"
+	"time"
 )
 
 type fixture struct {
@@ -761,5 +763,54 @@ func TestMaskKeepsColumnType(t *testing.T) {
 		if got := castTo("x", in); got != want {
 			t.Errorf("castTo(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// Two guards over one shared store, as two processes behind a load balancer: an object
+// looked up through one may have its credentials asked for through the other.
+func TestGuardsShareTheIdsTheyHaveSeen(t *testing.T) {
+	f := newFixture(t)
+	f.authz.GatewayOnlyClass = "personal"
+	up := fakeCatalog(t)
+	u, _ := url.Parse(up.URL)
+	st := shared.Memory()
+	start := func() (*Guard, string) {
+		g := NewGuard(u, f.authz, f.log)
+		g.Shared = st
+		srv := httptest.NewServer(g)
+		t.Cleanup(srv.Close)
+		return g, srv.URL + apiBase
+	}
+	_, one := start()
+	second, two := start()
+	ask := `{"table_id":"id-pages","operation":"READ"}`
+	if code, _ := do(t, http.MethodPost, two+"/temporary-table-credentials", ask); code != http.StatusForbidden {
+		t.Fatalf("an id nobody has seen: %d", code)
+	}
+	if code, _ := do(t, http.MethodGet, one+"/tables?catalog_name=main&schema_name=web", ""); code != http.StatusOK {
+		t.Fatal("list")
+	}
+	if code, body := do(t, http.MethodPost, two+"/temporary-table-credentials", ask); code != http.StatusOK || !leaked(body) {
+		t.Fatalf("an id the other process has seen: %d", code)
+	}
+	// What the other process learned does not open what the rules close.
+	if code, body := do(t, http.MethodPost, two+"/temporary-table-credentials", `{"table_id":"id-orders","operation":"READ"}`); code != http.StatusForbidden || leaked(body) {
+		t.Fatalf("a protected table through the other process: %d", code)
+	}
+	// The second process now holds the id itself; a shared entry that is no object name is ignored.
+	if second.ids["id-pages"].name == "" {
+		t.Fatal("the id was not kept")
+	}
+	_ = st.Put(context.Background(), kindGuardID, "id-odd", "not a name", time.Now().Add(time.Hour))
+	if code, _ := do(t, http.MethodPost, two+"/temporary-table-credentials", `{"table_id":"id-odd"}`); code != http.StatusForbidden {
+		t.Fatalf("a malformed shared entry: %d", code)
+	}
+	// An id is told to the others once, not on every lookup.
+	first := second.ids["id-pages"].told
+	if code, _ := do(t, http.MethodGet, two+"/tables?catalog_name=main&schema_name=web", ""); code != http.StatusOK {
+		t.Fatal("list")
+	}
+	if !second.ids["id-pages"].told.Equal(first) {
+		t.Fatal("the id was shared again at once")
 	}
 }

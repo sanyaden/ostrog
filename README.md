@@ -85,7 +85,7 @@ Every decision on both paths, and every MCP call, is written to the audit log fi
 | Part | What it does | What it keeps |
 | --- | --- | --- |
 | Policy service and API, port 8181 | Answers Trino's access-control calls, serves the admin and security API and the web interface | Grants, classes, tags and policies, read from the governance files into memory at start and on reload, with the stored changes applied on top: for a field that was changed through the API, the stored value wins over the file |
-| Credential guard, port 8082 | Stands in front of Unity Catalog for every engine that is not the gateway | A map of table and volume ids it has seen, in memory |
+| Credential guard, port 8082 | Stands in front of Unity Catalog for every engine that is not the gateway | A map of table and volume ids it has seen, in memory and in a table beside the audit log |
 | MCP server, port 8090 | Gives agents search, object lookup and governed queries | Nothing of its own: it calls the same decision code and runs queries through Trino as the user |
 | Audit log | One hash-chained record per decision, written before the decision takes effect | A SQLite file, or PostgreSQL when several processes share the log |
 | Versions of objects | Every accepted change to a description, tags or a data class, numbered, with who made it and when. A change is stored before it takes effect; if it cannot be stored, it is refused | A table in the same database as the audit log |
@@ -484,7 +484,7 @@ scrape_configs:
 | Append-only | Triggers refuse `UPDATE` and `DELETE` | Triggers refuse `UPDATE`, `DELETE` and `TRUNCATE`, and the service can run as a role that cannot remove them |
 | Verify | `ostrog audit-verify -db FILE` | `ostrog audit-verify -postgres-dsn-env ENV_NAME` |
 
-For PostgreSQL, keep owning the table and writing to it apart. Let an owner role create the table once (start ostrog as that role, or run `audit-verify`), then run the service as a role that holds only `USAGE` on the schema `SELECT, INSERT` on `audit` and on `object_versions`, the table beside it that keeps accepted changes to objects, and `SELECT, INSERT, UPDATE` on `change_requests`, which keeps change requests and their decisions, and `SELECT, INSERT, UPDATE, DELETE` on `uploads` when uploads are configured (DELETE takes back the row of an upload whose audit record could not be written), and `SELECT, INSERT, UPDATE, DELETE` on `shared_state`, which keeps sign-ins in progress and the sessions of the web interface. When the tables and the triggers exist, ostrog changes nothing in the schema, so that role is enough, and it cannot update, delete or truncate audit records or versions, or drop the triggers. After an upgrade that adds a table or a column, start ostrog once as the owner role again, then grant the service's role its rights on the new table. The local stack keeps the audit log in PostgreSQL; see [`deploy/postgres/init`](deploy/postgres/init).
+For PostgreSQL, keep owning the table and writing to it apart. Let an owner role create the table once (start ostrog as that role, or run `audit-verify`), then run the service as a role that holds only `USAGE` on the schema `SELECT, INSERT` on `audit` and on `object_versions`, the table beside it that keeps accepted changes to objects, and `SELECT, INSERT, UPDATE` on `change_requests`, which keeps change requests and their decisions, and `SELECT, INSERT, UPDATE, DELETE` on `uploads` when uploads are configured (DELETE takes back the row of an upload whose audit record could not be written), and `SELECT, INSERT, UPDATE, DELETE` on `shared_state`, which keeps sign-ins in progress, the sessions of the web interface, the hashes of issued tokens, the people created at first sign-in and the object ids the guard has seen. When the tables and the triggers exist, ostrog changes nothing in the schema, so that role is enough, and it cannot update, delete or truncate audit records or versions, or drop the triggers. After an upgrade that adds a table or a column, start ostrog once as the owner role again, then grant the service's role its rights on the new table. The local stack keeps the audit log in PostgreSQL; see [`deploy/postgres/init`](deploy/postgres/init).
 
 Whichever storage you use, a database administrator can still rewrite history, and nobody can see from the chain alone that its newest records were cut off. The hash chain makes a rewrite detectable only against a head you kept elsewhere: export the head that `audit-verify` prints, on a schedule, to a system the database's administrators do not control.
 
@@ -494,21 +494,23 @@ With the audit log in PostgreSQL, several ostrog processes can run from the same
 
 | Shared | Per process |
 | --- | --- |
-| The audit log: one chain, written and read by all of them | Tokens issued by `POST /v1/tokens`: a token works only on the process that issued it |
-| Access tokens of the identity provider: every process validates them by itself | People created at first sign-in: each process has its own |
+| The audit log: one chain, written and read by all of them | |
+| Tokens issued by `POST /v1/tokens`: only their hashes are stored, and a token works on every process until it expires. When a principal's tokens are revoked on one process, the others stop taking them within 30 seconds; a suspended agent or a disabled person is refused at once everywhere the directory knows it | |
+| Access tokens of the identity provider: every process validates them by itself | |
+| People created at first sign-in: created and recorded once, and known to every process from then on | |
 | Sessions of the web interface and sign-ins in progress: one table beside the audit log. A person who signed in through one process is signed in on all of them, the provider's answer may reach any process, and signing out ends the session everywhere at once. The cookie value itself is never stored, only its hash | |
 | Grants, classes, policies, change rules and connectors, as long as every process reads the same files | |
 | Descriptions, tags and classes changed through the API or the interface: stored as versions beside the audit log; every process picks them up within five seconds | |
 | Change requests and their decisions, among them the lowerings of a class that wait for security: one table beside the audit log; a request is decided once, whichever process takes the call, and it survives a restart | |
 | Uploaded files: what they are is one table beside the audit log, picked up by every process within five seconds | The bytes of uploaded files with the `disk` store, unless every process uses the same directory (the `s3` store is shared) |
 | The identity provider and Unity Catalog | Identity sync and table discovery: each process runs its own, so for up to one interval two processes can answer differently |
-| | The guard's map of table and volume ids: a client has to look an object up and ask for its credentials through the same process |
+| The guard's map of table and volume ids: an object looked up through one process may have its credentials asked for through another. An id no process has seen is refused, as before | |
 
 What this gives you now:
 
 - **An audit log that outlives the host**, and a second process that can take over, or run alongside, without forking or losing the chain.
 - **Trino's access-control calls can be spread over several processes.** A class changed through the API on one process reaches the others within five seconds; until then they decide by the old one, so raise a class before the data that needs it arrives, not after.
-- **The guard, MCP and the security API need each caller pinned to one process** when callers use Ostrog's own tokens. A process that has not issued a token or seen an id refuses the request; it does not let it through. With provider tokens, MCP and the security API accept a caller on any process; the guard's ids are still per process.
+- **The guard, MCP, the API and the web interface accept a caller on any process**, with provider tokens and with Ostrog's own. When the shared table cannot be read, a process refuses what it cannot check: it does not let it through.
 
 There is no leader election and no shared cache. Running every listener on several processes behind a plain load balancer is the first item on the roadmap below, not something to rely on yet.
 
