@@ -44,7 +44,8 @@ body { margin: 0; background: var(--bg); color: var(--text); }
   background: var(--surface);
   border-bottom: 1px solid var(--line);
 }
-.wordmark { font-size: 1.25rem; font-weight: 700; letter-spacing: 0.02em; color: var(--text); text-decoration: none; }
+.wordmark { display: inline-flex; align-items: center; gap: 0.5rem; font-size: 1.25rem; font-weight: 700; letter-spacing: 0.02em; color: var(--text); text-decoration: none; }
+.logo { color: var(--accent); flex: none; }
 .top-right { display: flex; align-items: center; gap: 1rem; }
 .muted { color: var(--muted); font-size: 0.875rem; }
 .side { grid-area: side; background: var(--surface); border-right: 1px solid var(--line); padding: 0.75rem 0; }

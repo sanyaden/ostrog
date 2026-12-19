@@ -284,7 +284,7 @@ Later phases add lineage capture from the gateway, permission-aware search, auto
 
 ## Web interface (skeleton)
 
-`ostrog` serves a web interface under `/ui/` on the API listener. Today it is a skeleton: the frame, the navigation in Ukrainian and English, and one live page that shows the service state. Sign-in, search, the object page, adding and deleting data, reviews, the access explainer and the audit screen are not built yet, and the pages say so.
+`ostrog` serves a web interface under `/ui/` on the API listener. Today it is a skeleton: the frame with the logo, the navigation in Ukrainian and English, and one live page that shows the service state. Sign-in, search, the object page, adding and deleting data, reviews, the access explainer and the audit screen are not built yet, and the pages say so.
 
 The interface is static files embedded in the binary. It loads nothing from another origin, is sent with a Content-Security-Policy that forbids inline scripts and framing, holds no token, and shows a failed request as an error, never as an empty result.
 
@@ -302,6 +302,7 @@ The interface is static files embedded in the binary. It loads nothing from anot
 | `deploy/` | Docker Compose stack: PostgreSQL, Unity Catalog, Trino, ostrog |
 | `test/integration/`, `scripts/`, `loadtest/` | Integration tests, seed and smoke scripts, Locust scenarios |
 | `docs/PRD.md` | Product requirements and the feature comparison |
+| `docs/logo/` | The Ostrog mark and wordmark |
 
 ## Contributing
 

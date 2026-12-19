@@ -3,6 +3,7 @@
 import { type MouseEvent, useCallback, useEffect, useState } from "react";
 import { ApiError, type ServiceState, serviceState } from "./api";
 import { type Key, type Lang, initialLang, saveLang, translate } from "./i18n";
+import { Logo } from "./Logo";
 
 export const BASE = "/ui/";
 
@@ -133,7 +134,8 @@ export function App() {
     <div className="shell">
       <header className="top">
         <a className="wordmark" href={BASE} onClick={(e) => go(e, "")}>
-          Ostrog
+          <Logo />
+          <span>Ostrog</span>
         </a>
         <div className="top-right">
           <span className="muted">{t("signin.pending")}</span>

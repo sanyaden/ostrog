@@ -25,9 +25,10 @@ afterEach(() => {
 });
 
 describe("skeleton", () => {
-  it("shows the Ostrog wordmark and every section of the first version", () => {
+  it("shows the Ostrog logo with its name and every section of the first version", () => {
     render(<App />);
-    expect(screen.getByRole("link", { name: "Ostrog" })).toBeTruthy();
+    const home = screen.getByRole("link", { name: "Ostrog" });
+    expect(home.querySelector("svg.logo path")).toBeTruthy();
     expect(screen.getAllByRole("listitem")).toHaveLength(SECTIONS.length);
     expect(screen.getByRole("link", { name: "Пошук" }).getAttribute("aria-current")).toBe("page");
   });
