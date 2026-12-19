@@ -43,14 +43,14 @@ services:
       retries: 60
 
   # An S3-compatible object store, so that the integration tests check ostrog's S3 store
-  # for uploaded files against a real one. Development keys; the bucket is the directory
+  # for uploaded files against a server that checks request signatures. Development keys; the bucket is the directory
   # made before the server starts. ostrog in this stack does not use it.
   objectstore:
-    image: minio/minio:${MINIO_VERSION:-latest}
-    environment:
-      MINIO_ROOT_USER: ostrog-dev
-      MINIO_ROOT_PASSWORD: ostrog-dev-only
-    entrypoint: ["sh", "-c", "mkdir -p /data/ostrog-uploads && exec minio server /data"]
+    image: versity/versitygw:${VERSITYGW_VERSION:-latest}
+    entrypoint:
+      - sh
+      - -c
+      - mkdir -p /data/ostrog-uploads && exec /usr/local/bin/versitygw --access ostrog-dev --secret ostrog-dev-only --port :9000 posix /data
     ports:
       - "127.0.0.1:9000:9000"
 
