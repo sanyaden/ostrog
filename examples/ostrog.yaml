@@ -50,8 +50,9 @@ identity:
   # own_tokens: false   # POST /v1/tokens; on without oidc, off with it unless set here
 
 admin_token_env: OSTROG_ADMIN_TOKEN
-# uploads:                 # let people add files; off until a directory is named
-#   dir: /var/lib/ostrog/uploads
+# uploads:                 # let people add files; off until a store is configured
+#   dir: /var/lib/ostrog/uploads          # the server's disk, or an S3-compatible store:
+#   s3: {endpoint: 'https://minio.example.com:9000', bucket: ostrog-uploads, access_key_env: OSTROG_S3_ACCESS_KEY, secret_key_env: OSTROG_S3_SECRET_KEY}
 #   max_bytes: 104857600
 #   grace: 168h           # how long a deleted file can be restored
 # descriptions_import: {max_bytes: 1048576, max_rows: 5000}   # limits of a CSV of descriptions that a person imports

@@ -3,6 +3,7 @@ package config
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -628,5 +629,48 @@ func TestChangeRulesAreLoadedAndAnInvalidSetIsRefused(t *testing.T) {
 	_ = rt.Audit.Close()
 	if _, err := rt.ReloadChangeRules(); err == nil || !strings.Contains(err.Error(), "audit log is unavailable") {
 		t.Fatalf("%v", err)
+	}
+}
+
+// Pluggable storage for uploaded files: the store is chosen in configuration.
+func TestUploadStoreIsChosenInConfiguration(t *testing.T) {
+	const anchor = "admin_token_env: OSTROG_ADMIN_TOKEN"
+	t.Setenv("TEST_S3_ACCESS", "tester")
+	t.Setenv("TEST_S3_SECRET", "s3cr3t")
+	s3 := "\nuploads:\n  s3: {endpoint: 'http://127.0.0.1:9', bucket: ostrog-files, prefix: up/, access_key_env: TEST_S3_ACCESS, secret_key_env: TEST_S3_SECRET}"
+	for name, c := range map[string]struct{ yaml, kind string }{
+		"nothing":                        {"", ""},
+		"a directory":                    {"\nuploads: {dir: files}", "*uploads.Dir"},
+		"disk by name":                   {"\nuploads: {store: disk, dir: files}", "*uploads.Dir"},
+		"an s3 store":                    {s3, "*uploads.S3"},
+		"both, s3 named":                 {strings.Replace(s3, "uploads:", "uploads:\n  store: s3\n  dir: files", 1), "*uploads.S3"},
+		"both, disk wins without a name": {strings.Replace(s3, "uploads:", "uploads:\n  dir: files", 1), "*uploads.Dir"},
+	} {
+		rt := build(t, anchor, anchor+c.yaml)
+		got := ""
+		if rt.Uploads != nil {
+			got = fmt.Sprintf("%T", rt.Uploads.Store)
+		}
+		if got != c.kind {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+	for name, c := range map[string]struct{ yaml, want string }{
+		"unknown store":  {"\nuploads: {store: tape, dir: files}", "must be disk or s3"},
+		"disk, no dir":   {"\nuploads: {store: disk}", "uploads.dir"},
+		"no key names":   {"\nuploads: {s3: {endpoint: 'http://x', bucket: ostrog-files}}", "access_key_env"},
+		"empty variable": {strings.Replace(s3, "TEST_S3_SECRET", "TEST_S3_MISSING", 1), "TEST_S3_MISSING is empty"},
+		"empty access":   {strings.Replace(s3, "TEST_S3_ACCESS", "TEST_S3_MISSING", 1), "TEST_S3_MISSING is empty"},
+		"bad bucket":     {strings.Replace(s3, "ostrog-files", "Bad_Bucket", 1), "not a bucket name"},
+		// Scenario: Secret in configuration - a key written into the file is refused.
+		"a secret in the file": {strings.Replace(s3, "secret_key_env: TEST_S3_SECRET", "secret_key: s3cr3t", 1), "secret_key"},
+	} {
+		cfg, err := Load(testenv.Examples(t, "../..", anchor, anchor+c.yaml))
+		if err == nil {
+			_, err = cfg.Build(ctx)
+		}
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }

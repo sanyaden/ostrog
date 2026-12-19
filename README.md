@@ -292,11 +292,25 @@ Today the rules decide changes of description, tags and data class, made by peop
 
 ### Uploaded files
 
-Open-source Unity Catalog keeps no file contents: a client writes to a volume's storage itself. So when a person adds a file through Ostrog, Ostrog keeps the bytes. It is off until `uploads.dir` in `ostrog.yaml` names a directory:
+Open-source Unity Catalog keeps no file contents: a client writes to a volume's storage itself. So when a person adds a file through Ostrog, Ostrog keeps the bytes, in a store chosen in `ostrog.yaml`. Uploads are off until a store is configured. There are two:
+
+| `uploads.store` | Where the bytes are | Use it when |
+| --- | --- | --- |
+| `disk` | A directory on the machine Ostrog runs on | One server, or several that share a file system |
+| `s3` | A bucket of an S3-compatible object store: MinIO, Ceph, AWS S3 | Several servers, or files that must not depend on one machine's disk |
 
 ```yaml
 uploads:
-  dir: /var/lib/ostrog/uploads   # for ostrog alone; files are readable only by its user
+  store: s3                      # or disk; left out, it follows from what is configured below
+  s3:
+    endpoint: https://minio.example.com:9000
+    bucket: ostrog-uploads       # it has to exist; ostrog does not create buckets
+    prefix: ostrog/              # optional folder inside the bucket
+    region: us-east-1            # what requests are signed for; MinIO accepts any
+    virtual_host: false          # true addresses the bucket as a host name, as AWS S3 prefers
+    access_key_env: OSTROG_S3_ACCESS_KEY   # names of environment variables, never the keys
+    secret_key_env: OSTROG_S3_SECRET_KEY
+  dir: /var/lib/ostrog/uploads   # for store: disk; for ostrog alone, readable only by its user
   max_bytes: 104857600           # per file; 100 MiB when left out
   extensions: [csv, tsv, json, jsonl, parquet, txt, md, pdf]   # these when left out
   grace: 168h                    # how long a deleted file can be restored; 7 days when left out
@@ -306,12 +320,12 @@ uploads:
 - **What it becomes.** An object of type `file` in that schema, owned by the uploader, with the schema's default data class or a chosen one that is not above the schema's maximum. It is in the catalog, has a page, a description, tags, versions and change requests like any other object.
 - **Who may read it.** Whoever the grants and policies let read the object. A file cannot be filtered by row or masked by column, so a policy that would do either refuses the download as a whole. Every download, allowed or not, is in the audit log. The file is always sent as a download, never shown by the browser.
 - **No audit, no upload.** The upload is on record, with the file's size and SHA-256, before the object exists. When the record cannot be written, nothing is kept.
-- **Where things are.** The bytes are in the directory under names Ostrog generates. What each file is, whose it is and its checksum are a row in the table `uploads` beside the audit log, so uploads outlive a restart. Back up the directory together with that database.
+- **Where things are.** The bytes are in the directory or the bucket under names Ostrog generates, never under anything a caller sent. The S3 store uses three operations (put, get and delete an object), so its key needs only those on the bucket; requests are signed with AWS Signature Version 4, and a file is checked against its SHA-256 by the store on the way in. What each file is, whose it is and its checksum are a row in the table `uploads` beside the audit log, so uploads outlive a restart. Back up the directory or the bucket together with that database.
 
 - **Deleting is soft first.** The file's owner, or a holder of MANAGE on it, deletes it. It leaves the catalog at once and nobody can read it, but the bytes are kept for the grace period, and during it the same people can restore it with the class, description and tags it had. When the grace period ends, a separate job removes the bytes for good. Each of the three steps is in the audit log before it happens; when the record cannot be written, nothing is deleted, restored or removed.
 - **A name is used once.** While a file is deleted, and after it is removed, its name is not given to another object: the history of the old object would mix with the new one's.
 
-Today the files are on the disk of the machine Ostrog runs on, so several processes need the same directory (a shared file system). Engines do not read these files: Trino and the credential guard do not know them. Folders do not exist, so a deletion never covers more than one file, and deletions do not go through the change rules.
+With the `disk` store several processes need the same directory; with `s3` they share the bucket. The S3 store is tested on every pull request against an S3-compatible server that checks request signatures (Versity Gateway); MinIO, Ceph and AWS S3 speak the same protocol but are not part of the tests. Other kinds of storage (Azure Blob, Google Cloud Storage) are not supported. Engines do not read these files: Trino and the credential guard do not know them. Folders do not exist, so a deletion never covers more than one file, and deletions do not go through the change rules.
 
 ### People the directory does not hold
 
@@ -442,7 +456,7 @@ With the audit log in PostgreSQL, several ostrog processes can run from the same
 | Grants, classes, policies, change rules and connectors, as long as every process reads the same files | A pending review of a class lowering: only the process that took the call knows it, and it is gone when that process restarts |
 | Descriptions, tags and classes changed through the API or the interface: stored as versions beside the audit log; every process picks them up within five seconds | |
 | Change requests and their decisions: one table beside the audit log; a request is decided once, whichever process takes the call | |
-| Uploaded files: what they are is one table beside the audit log, picked up by every process within five seconds | The bytes of uploaded files, unless every process uses the same directory |
+| Uploaded files: what they are is one table beside the audit log, picked up by every process within five seconds | The bytes of uploaded files with the `disk` store, unless every process uses the same directory (the `s3` store is shared) |
 | The identity provider and Unity Catalog | Identity sync and table discovery: each process runs its own, so for up to one interval two processes can answer differently |
 | | The guard's map of table and volume ids: a client has to look an object up and ask for its credentials through the same process |
 

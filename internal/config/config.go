@@ -129,9 +129,22 @@ type Config struct {
 	} `yaml:"files"`
 
 	// Uploads lets people add files through the web interface and the API. It is off
-	// until Dir names the directory that keeps the files.
+	// until a store is configured: Dir for the server's disk, or S3 for an
+	// S3-compatible object store.
 	Uploads struct {
-		Dir        string   `yaml:"dir"`
+		// Store is "disk" or "s3". Left out, it is "disk" when Dir is set and "s3"
+		// when only S3 is.
+		Store string `yaml:"store"`
+		Dir   string `yaml:"dir"`
+		S3    struct {
+			Endpoint     string `yaml:"endpoint"`
+			Region       string `yaml:"region"`
+			Bucket       string `yaml:"bucket"`
+			Prefix       string `yaml:"prefix"`
+			VirtualHost  bool   `yaml:"virtual_host"`
+			AccessKeyEnv string `yaml:"access_key_env"`
+			SecretKeyEnv string `yaml:"secret_key_env"`
+		} `yaml:"s3"`
 		MaxBytes   int64    `yaml:"max_bytes"`  // default 100 MiB
 		Extensions []string `yaml:"extensions"` // default: csv, tsv, json, jsonl, parquet, txt, md, pdf
 		// Grace is how long a deleted file can be restored before it is removed for good.
@@ -389,6 +402,45 @@ func (rt *Runtime) RefreshStored(ctx context.Context) error {
 	return nil
 }
 
+// uploadStore says which store keeps uploaded files: "disk", "s3", or "" when uploads
+// are not configured.
+func (c *Config) uploadStore() string {
+	switch {
+	case c.Uploads.Store != "":
+		return c.Uploads.Store
+	case c.Uploads.Dir != "":
+		return "disk"
+	case c.Uploads.S3.Endpoint != "" || c.Uploads.S3.Bucket != "":
+		return "s3"
+	}
+	return ""
+}
+
+func (c *Config) openUploadStore(kind string) (uploads.Store, error) {
+	switch kind {
+	case "disk":
+		if c.Uploads.Dir == "" {
+			return nil, errors.New("uploads.store is disk, so uploads.dir must name the directory")
+		}
+		return uploads.NewDir(c.Path(c.Uploads.Dir))
+	case "s3":
+		s3 := c.Uploads.S3
+		if s3.AccessKeyEnv == "" || s3.SecretKeyEnv == "" {
+			return nil, errors.New("uploads.s3 needs access_key_env and secret_key_env: the names of the environment variables that hold the keys")
+		}
+		access, err := Secret("uploads.s3.access_key_env", s3.AccessKeyEnv, 1)
+		if err != nil {
+			return nil, err
+		}
+		secret, err := Secret("uploads.s3.secret_key_env", s3.SecretKeyEnv, 1)
+		if err != nil {
+			return nil, err
+		}
+		return uploads.NewS3(uploads.S3Config{Endpoint: s3.Endpoint, Region: s3.Region, Bucket: s3.Bucket, Prefix: s3.Prefix, VirtualHost: s3.VirtualHost, AccessKey: access, SecretKey: secret})
+	}
+	return nil, fmt.Errorf("uploads.store must be disk or s3, not %q", kind)
+}
+
 // PurgeUploads removes for good the deleted files whose grace period has ended.
 func (rt *Runtime) PurgeUploads(ctx context.Context) error {
 	if rt.Uploads == nil {
@@ -607,8 +659,8 @@ func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
 	}
 	rt.ChangeRules = changerules.NewStore(rt.Objects.Classes())
 	rt.Requests.Rules = rt.ChangeRules
-	if c.Uploads.Dir != "" {
-		store, err := uploads.NewDir(c.Path(c.Uploads.Dir))
+	if kind := c.uploadStore(); kind != "" {
+		store, err := c.openUploadStore(kind)
 		if err != nil {
 			return nil, err
 		}
