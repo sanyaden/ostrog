@@ -6,6 +6,7 @@ import { CatalogPageView } from "./Catalog";
 import { DescriptionsPage } from "./Descriptions";
 import { UploadPage } from "./Upload";
 import { DeletedPage } from "./Deleted";
+import { ReviewsPage } from "./Reviews";
 import { ObjectPageView } from "./ObjectPage";
 import { type Key, type Lang, initialLang, saveLang, translate } from "./i18n";
 import { Logo } from "./Logo";
@@ -146,6 +147,7 @@ const CATALOG = "catalog";
 const DESCRIPTIONS = "descriptions";
 const UPLOAD = "upload";
 const DELETED = "deleted";
+const REVIEWS = "reviews";
 
 function safeDecode(part: string): string | null {
   try {
@@ -225,6 +227,11 @@ export function App() {
                 {t("nav.deleted")}
               </a>
             )}
+            {ses?.security && (
+              <a href={BASE + REVIEWS} aria-current={path === REVIEWS ? "page" : undefined} onClick={(e) => go(e, REVIEWS)}>
+                {t("nav.reviews")}
+              </a>
+            )}
             <a href={BASE} aria-current={path === "" ? "page" : undefined} onClick={(e) => go(e, "")}>
               {t("nav.state")}
             </a>
@@ -280,10 +287,19 @@ export function App() {
             onOpen={(e, name) => go(e, CATALOG + "/" + encodeURIComponent(name))}
             onError={(error) => <ErrorBox error={error} t={t} />}
           />
-        ) : (path === CATALOG || path === DESCRIPTIONS || path === UPLOAD || path === DELETED || objectName !== null) && ses?.signIn ? (
+        ) : path === REVIEWS && signedIn && ses?.csrf ? (
+          <ReviewsPage
+            csrf={ses.csrf}
+            lang={lang}
+            t={t}
+            objectAddress={(name) => BASE + CATALOG + "/" + encodeURIComponent(name)}
+            onOpen={(e, name) => go(e, CATALOG + "/" + encodeURIComponent(name))}
+            onError={(error) => <ErrorBox error={error} t={t} />}
+          />
+        ) : (path === CATALOG || path === DESCRIPTIONS || path === UPLOAD || path === DELETED || path === REVIEWS || objectName !== null) && ses?.signIn ? (
           <section aria-labelledby="page-title">
-            <h1 id="page-title">{t(path === DESCRIPTIONS ? "desc.title" : path === UPLOAD ? "upload.title" : path === DELETED ? "deleted.title" : "catalog.title")}</h1>
-            <p>{t(path === DESCRIPTIONS ? "desc.signIn" : path === UPLOAD ? "upload.signIn" : path === DELETED ? "deleted.signIn" : "catalog.signIn")}</p>
+            <h1 id="page-title">{t(path === DESCRIPTIONS ? "desc.title" : path === UPLOAD ? "upload.title" : path === DELETED ? "deleted.title" : path === REVIEWS ? "reviews.title" : "catalog.title")}</h1>
+            <p>{t(path === DESCRIPTIONS ? "desc.signIn" : path === UPLOAD ? "upload.signIn" : path === DELETED ? "deleted.signIn" : path === REVIEWS ? "reviews.signIn" : "catalog.signIn")}</p>
             <p>
               <a href={signInAddress(BASE + path)}>{t("session.signIn")}</a>
             </p>

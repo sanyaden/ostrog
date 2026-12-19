@@ -77,7 +77,6 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc(m+" /v1/audit/{seq}", s.auditChangeAttempt)
 	}
 	mux.HandleFunc("GET /v1/reviews", s.security(s.listReviews))
-	mux.HandleFunc("POST /v1/reviews/{id}/approve", s.security(s.approveReview))
 	mux.HandleFunc("POST /v1/objects/class", s.user(s.setClass))
 	mux.HandleFunc("GET /v1/catalog/search", s.user(s.searchCatalog))
 	mux.HandleFunc("GET /v1/catalog/objects/{name}", s.user(s.object))
@@ -412,7 +411,7 @@ func savedAnswer(w http.ResponseWriter, saved changereq.Saved, err error) {
 	case err != nil:
 		slog.Error("saving a change failed", "err", err)
 		fail(w, http.StatusServiceUnavailable, "the change could not be stored")
-	case !saved.Changed && (len(saved.Waiting) > 0 || saved.Review != nil):
+	case !saved.Changed && len(saved.Waiting) > 0:
 		writeJSON(w, http.StatusAccepted, answerOf(saved))
 	default:
 		writeJSON(w, http.StatusOK, answerOf(saved))
@@ -426,9 +425,6 @@ func answerOf(saved changereq.Saved) map[string]any {
 	out := map[string]any{"changed": saved.Changed, "applied": saved.Changed}
 	if len(saved.Waiting) > 0 {
 		out["waiting"] = saved.Waiting
-	}
-	if saved.Review != nil {
-		out["review"] = saved.Review
 	}
 	return out
 }
@@ -647,7 +643,8 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 	if groups == nil {
 		groups = []string{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sign_in": true, "user": ses.Principal.ID, "groups": groups, "csrf": ses.CSRF})
+	writeJSON(w, http.StatusOK, map[string]any{"sign_in": true, "user": ses.Principal.ID, "groups": groups, "csrf": ses.CSRF,
+		"security": ses.Principal.InGroup(s.RT.Objects.SecurityGroup())})
 }
 
 // caller resolves who makes the request: a bearer token, or else the session of the web
@@ -941,21 +938,16 @@ func (s *Server) auditChangeAttempt(w http.ResponseWriter, r *http.Request) {
 	fail(w, http.StatusMethodNotAllowed, "the audit log is append-only")
 }
 
-func (s *Server) listReviews(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"reviews": s.RT.Objects.Reviews()})
-}
-
-func (s *Server) approveReview(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.Atoi(r.PathValue("id"))
+// listReviews lists the requests that wait for security: lowerings of a data class and
+// whatever the change rules send there. They are decided like any other request.
+func (s *Server) listReviews(w http.ResponseWriter, r *http.Request) {
+	list, err := s.RT.Requests.Queue(r.Context(), principalFrom(r))
 	if err != nil {
-		fail(w, http.StatusBadRequest, "bad review id")
+		slog.Error("reading the review queue failed", "err", err)
+		fail(w, http.StatusServiceUnavailable, "the review queue is unavailable")
 		return
 	}
-	if err := s.RT.Objects.Approve(principalFrom(r), id); err != nil {
-		fail(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"approved": id})
+	writeJSON(w, http.StatusOK, map[string]any{"reviews": list})
 }
 
 func (s *Server) setClass(w http.ResponseWriter, r *http.Request) {
@@ -971,7 +963,7 @@ func (s *Server) setClass(w http.ResponseWriter, r *http.Request) {
 		// The attempt is on record whether the object is missing or the privilege is.
 		s.refused(r, "object.class_change_refused", req.Object, map[string]string{"class": clip(req.Class, 64)})
 	}
-	if err == nil && !saved.Changed && saved.Review == nil && len(saved.Waiting) == 0 {
+	if err == nil && !saved.Changed && len(saved.Waiting) == 0 {
 		saved.Changed = true // the object already has this class: nothing to wait for
 	}
 	savedAnswer(w, saved, err)

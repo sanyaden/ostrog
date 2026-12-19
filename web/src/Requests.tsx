@@ -9,7 +9,7 @@ type Note = "filed" | "invalid" | "refused" | "approved" | "rejected" | "withdra
 
 const ALERTS: Note[] = ["invalid", "refused", "stale", "needsReason", "ruled"];
 
-function fieldName(field: string, t: T): string {
+export function fieldName(field: string, t: T): string {
   if (field === "data_class") return t("history.field.data_class");
   if (field.startsWith("column:")) return t("history.field.column", { name: field.slice(7) });
   return field.startsWith("tag:") ? t("history.field.tag", { key: field.slice(4) }) : t("history.field.description");

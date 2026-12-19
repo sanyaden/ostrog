@@ -19,8 +19,6 @@ type Saved struct {
 	Changed bool `json:"changed"`
 	// Waiting lists the requests opened for the fields that wait for approval.
 	Waiting []Request `json:"waiting,omitempty"`
-	// Review is set when lowering a class opened a security review.
-	Review *tags.Review `json:"review,omitempty"`
 }
 
 // wait opens a request for a field whose change the rules make wait.
@@ -154,7 +152,7 @@ func (s *Service) Edit(ctx context.Context, p model.Principal, object string, co
 }
 
 // SetClass changes an object's data class on behalf of p, who must hold MODIFY on it.
-// Lowering goes to the security review whatever the rules say, unless they refuse it;
+// Lowering waits for security whatever the rules say, unless they refuse it;
 // for a raise the rules decide whether it applies at once or waits.
 func (s *Service) SetClass(ctx context.Context, p model.Principal, object, class string) (Saved, error) {
 	if ok, _ := s.Authz.MayChangeClass(p, object); !ok {
@@ -168,11 +166,23 @@ func (s *Service) SetClass(ctx context.Context, p model.Principal, object, class
 		return Saved{}, nil
 	}
 	if !s.Authz.Objects.Raises(object, class) {
-		if d := s.Decide(p, res, changerules.ActionClassLower); d.Outcome == changerules.Refuse {
+		d := s.Decide(p, res, changerules.ActionClassLower)
+		if d.Outcome == changerules.Refuse {
 			return Saved{}, s.refuse(p, object, "object.class_change_refused", tags.FieldClass, d.Rule)
 		}
-		rv, err := s.Authz.SetClass(p, object, class)
-		return Saved{Changed: err == nil && rv == nil, Review: rv}, err
+		if p.InGroup(s.Authz.Objects.SecurityGroup()) {
+			// One member of the security group lowers a class alone and at once.
+			_, err := s.Authz.Objects.SetClassNoted(p, "", "rule "+d.Rule, object, class)
+			return Saved{Changed: err == nil}, err
+		}
+		// Anyone else waits for security, whatever the rule names: the request is
+		// stored, so it survives a restart, and nobody decides their own.
+		d.Outcome, d.Approver, d.SelfApproval = changerules.Wait, changerules.ApproverSecurity, false
+		r, err := s.wait(ctx, p, res, tags.FieldClass, &class, d)
+		if err != nil {
+			return Saved{}, err
+		}
+		return Saved{Waiting: []Request{r}}, nil
 	}
 	switch d := s.Decide(p, res, changerules.ActionClassRaise); d.Outcome {
 	case changerules.Refuse:
