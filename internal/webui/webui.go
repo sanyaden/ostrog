@@ -7,12 +7,15 @@
 package webui
 
 import (
+	"bytes"
 	"embed"
 	"errors"
 	"io/fs"
+	"mime"
 	"net/http"
 	"path"
 	"strings"
+	"time"
 )
 
 // Prefix is the path the interface is served under.
@@ -40,7 +43,11 @@ func Handler() http.Handler {
 // New serves an interface build from fsys under Prefix. Files under assets/ carry a
 // content hash in their name and may be cached for good; every other path answers with
 // the page itself, so that an address inside the interface can be opened directly.
+//
+// The assets are read once, here. A request can only pick one of them by its exact
+// name; no part of a request is ever used as a path into fsys.
 func New(fsys fs.FS) http.Handler {
+	assets := loadAssets(fsys)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Content-Security-Policy", contentSecurityPolicy)
@@ -61,12 +68,16 @@ func New(fsys fs.FS) http.Handler {
 		}
 		name := path.Clean(strings.TrimPrefix(r.URL.Path, Prefix))
 		if name == "assets" || strings.HasPrefix(name, "assets/") {
-			if info, err := fs.Stat(fsys, name); err != nil || info.IsDir() {
+			content, ok := assets[name]
+			if !ok {
 				http.NotFound(w, r)
 				return
 			}
 			h.Set("Cache-Control", "public, max-age=31536000, immutable")
-			http.ServeFileFS(w, r, fsys, name)
+			if ct := mime.TypeByExtension(path.Ext(name)); ct != "" {
+				h.Set("Content-Type", ct)
+			}
+			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(content))
 			return
 		}
 
@@ -85,4 +96,20 @@ func New(fsys fs.FS) http.Handler {
 		}
 		_, _ = w.Write(page)
 	})
+}
+
+// loadAssets reads every file under assets/ into memory, keyed by its path in the build.
+// A build without assets, or one that cannot be read, yields none.
+func loadAssets(fsys fs.FS) map[string][]byte {
+	assets := map[string][]byte{}
+	_ = fs.WalkDir(fsys, "assets", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil //nolint:nilerr // an unreadable entry is skipped, the rest still load
+		}
+		if content, readErr := fs.ReadFile(fsys, name); readErr == nil {
+			assets[name] = content
+		}
+		return nil
+	})
+	return assets
 }

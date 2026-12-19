@@ -19,22 +19,27 @@ func build() fstest.MapFS {
 	}
 }
 
-func get(t *testing.T, h http.Handler, method, target string) *http.Response {
+// answer is a response read to the end and closed.
+type answer struct {
+	StatusCode int
+	Header     http.Header
+	Body       string
+}
+
+func get(t *testing.T, h http.Handler, method, target string) answer {
 	t.Helper()
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(method, target, nil))
-	return rec.Result()
-}
-
-func body(t *testing.T, res *http.Response) string {
-	t.Helper()
+	res := rec.Result()
 	defer res.Body.Close()
 	b, err := io.ReadAll(res.Body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return string(b)
+	return answer{StatusCode: res.StatusCode, Header: res.Header, Body: string(b)}
 }
+
+func body(_ *testing.T, res answer) string { return res.Body }
 
 // Requirement: Self-contained and closed by default.
 func TestPageForbidsInlineScriptsAndFraming(t *testing.T) {
@@ -117,9 +122,12 @@ func TestAssetsAreCachedAndMissingOnesAreNotThePage(t *testing.T) {
 }
 
 func TestPathCannotLeaveTheBuild(t *testing.T) {
-	res := get(t, New(build()), http.MethodGet, "/ui/assets/../../etc/passwd")
-	if got := body(t, res); strings.Contains(got, "root:") {
-		t.Fatal("a file outside the build was served")
+	h := New(build())
+	for _, target := range []string{"/ui/assets/../../etc/passwd", "/ui/assets/..%2f..%2fplaceholder.txt", "/ui/assets/../placeholder.txt"} {
+		res := get(t, h, http.MethodGet, target)
+		if strings.Contains(res.Body, "root:") || strings.Contains(res.Body, "kept") {
+			t.Fatalf("%s: a file outside assets was served", target)
+		}
 	}
 }
 
