@@ -25,6 +25,7 @@ import (
 	"github.com/sanyaden/ostrog/internal/config"
 	"github.com/sanyaden/ostrog/internal/gateway"
 	"github.com/sanyaden/ostrog/internal/mcpserver"
+	"github.com/sanyaden/ostrog/internal/metrics"
 	"github.com/sanyaden/ostrog/internal/model"
 	"github.com/sanyaden/ostrog/internal/policy"
 )
@@ -34,11 +35,11 @@ var version = "dev"
 const usage = `ostrog: open governance layer for Unity Catalog OSS
 
 Usage:
-  ostrog serve -config ostrog.yaml [-audit-db FILE]
+  ostrog serve -config ostrog.yaml [-audit-db FILE | -audit-postgres-dsn-env ENV_NAME]
   ostrog mcp-stdio -config ostrog.yaml -agent AGENT_ID -user USER_ID
   ostrog validate-policies [-classes c1,c2,...] FILE
   ostrog validate-config -config ostrog.yaml
-  ostrog audit-verify -db FILE
+  ostrog audit-verify -db FILE | -postgres-dsn-env ENV_NAME
   ostrog healthcheck [-url http://127.0.0.1:8181/readyz]
   ostrog version
 `
@@ -134,6 +135,7 @@ func serve(args []string) error {
 	fs := flags("serve")
 	cfgPath := fs.String("config", "ostrog.yaml", "configuration file")
 	auditDB := fs.String("audit-db", "", "audit database path (overrides audit_db in the configuration)")
+	auditPG := fs.String("audit-postgres-dsn-env", "", "environment variable holding a PostgreSQL connection string for the audit log (overrides audit_postgres_dsn_env)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -144,7 +146,13 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
+	if *auditPG != "" {
+		cfg.AuditPostgresDSNEnv = *auditPG
+	}
 	if *auditDB != "" {
+		if cfg.AuditPostgresDSNEnv != "" {
+			return errors.New("serve: the audit log is in PostgreSQL (audit_postgres_dsn_env or -audit-postgres-dsn-env), so -audit-db cannot be used as well")
+		}
 		cfg.AuditDB = *auditDB
 	}
 	adminToken, err := config.Secret("admin_token_env", cfg.AdminTokenEnv, config.MinSecretLength)
@@ -152,6 +160,10 @@ func serve(args []string) error {
 		return err
 	}
 	opaKey, err := config.Secret("trino.opa_path_key_env", cfg.Trino.OPAPathKeyEnv, config.MinSecretLength)
+	if err != nil {
+		return err
+	}
+	metricsToken, err := config.Secret("metrics_token_env", cfg.MetricsTokenEnv, config.MinSecretLength)
 	if err != nil {
 		return err
 	}
@@ -179,7 +191,9 @@ func serve(args []string) error {
 		slog.Warn("trino.opa_path_key_env is not set; anything that can reach the API port can ask for access decisions")
 	}
 
-	servers := []*http.Server{newServer(cfg.Listen, (&api.Server{RT: rt, AdminToken: adminToken, OPAPathKey: opaKey}).Handler(), 60*time.Second)}
+	rt.Metrics.Gauge("ostrog_build_info", "The running version, as a label. The value is always 1.", "version").Set(1, version)
+	apiHandler := (&api.Server{RT: rt, AdminToken: adminToken, OPAPathKey: opaKey, MetricsToken: metricsToken}).Handler()
+	servers := []*http.Server{newServer(cfg.Listen, metrics.HTTP(rt.Metrics, "api", apiHandler), 60*time.Second)}
 	if cfg.GuardListen != "" {
 		up, err := url.Parse(cfg.UnityCatalog.URL)
 		if err != nil {
@@ -187,11 +201,11 @@ func serve(args []string) error {
 		}
 		g := gateway.NewGuard(up, rt.Authz, rt.Audit)
 		g.AllowPathCredentials = cfg.AllowPathCredentials
-		servers = append(servers, newServer(cfg.GuardListen, g, 5*time.Minute))
+		servers = append(servers, newServer(cfg.GuardListen, metrics.HTTP(rt.Metrics, "guard", g), 5*time.Minute))
 	}
 	if cfg.MCPListen != "" {
 		svc := &brain.Service{Authz: rt.Authz, Audit: rt.Audit, Querier: q}
-		servers = append(servers, newServer(cfg.MCPListen, mcpserver.HTTPHandler(svc, rt.Directory.Authenticate, cfg.ToolsFor), 5*time.Minute))
+		servers = append(servers, newServer(cfg.MCPListen, metrics.HTTP(rt.Metrics, "mcp", mcpserver.HTTPHandler(svc, rt.Directory.Authenticate, cfg.ToolsFor)), 5*time.Minute))
 	}
 
 	if len(cfg.UnityCatalog.DiscoverCatalogs) > 0 {
@@ -346,7 +360,8 @@ func validateConfig(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	cfg.AuditDB = ":memory:"
+	// Validation never touches the real audit log, wherever it lives.
+	cfg.AuditDB, cfg.AuditPostgresDSNEnv = ":memory:", ""
 	rt, err := cfg.Build(context.Background())
 	if err != nil {
 		return err
@@ -359,16 +374,28 @@ func validateConfig(args []string, stdout io.Writer) error {
 
 func auditVerify(args []string, stdout io.Writer) error {
 	fs := flags("audit-verify")
-	db := fs.String("db", "ostrog-audit.db", "audit database")
+	db := fs.String("db", "ostrog-audit.db", "audit database file (SQLite)")
+	pgEnv := fs.String("postgres-dsn-env", "", "environment variable holding the PostgreSQL connection string, when the log lives there")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if _, err := os.Stat(*db); err != nil {
-		return err
-	}
-	l, err := audit.Open(*db)
-	if err != nil {
-		return err
+	var l *audit.Log
+	if *pgEnv != "" {
+		dsn, err := config.Secret("-postgres-dsn-env", *pgEnv, 1)
+		if err != nil {
+			return err
+		}
+		if l, err = audit.OpenPostgres(context.Background(), dsn); err != nil {
+			return err
+		}
+	} else {
+		if _, err := os.Stat(*db); err != nil {
+			return err
+		}
+		var err error
+		if l, err = audit.Open(*db); err != nil {
+			return err
+		}
 	}
 	defer func() { _ = l.Close() }()
 	res, err := l.Verify(context.Background())

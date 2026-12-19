@@ -32,6 +32,9 @@ type Server struct {
 	RT         *config.Runtime
 	AdminToken string // empty disables admin endpoints
 	OPAPathKey string // see gateway.Trino.PathKey
+	// MetricsToken, when set, is the bearer token GET /metrics requires. Without it the
+	// endpoint is open, like the health checks: it carries counts, never names.
+	MetricsToken string
 }
 
 type ctxKey struct{}
@@ -41,6 +44,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /readyz", s.ready)
+	mux.HandleFunc("GET /metrics", s.metrics)
 	(&gateway.Trino{
 		Authz: s.RT.Authz, Users: s.RT.Directory.User, Agents: s.RT.Directory.Agent, Audit: s.RT.Audit,
 		Catalogs: s.RT.Config.Trino.Catalogs, PathKey: s.OPAPathKey, ServiceUsers: serviceUsers(s.RT.Config),
@@ -169,6 +173,16 @@ func details(v any) json.RawMessage {
 	return b
 }
 
+// metrics serves the Prometheus metrics.
+func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
+	if s.MetricsToken != "" && subtle.ConstantTimeCompare([]byte(bearer(r)), []byte(s.MetricsToken)) != 1 {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="ostrog"`)
+		fail(w, http.StatusUnauthorized, "metrics token required")
+		return
+	}
+	s.RT.Metrics.Handler().ServeHTTP(w, r)
+}
+
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
@@ -182,7 +196,8 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "audit log unavailable"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "policies": s.RT.Policies.Current().Version(), "objects": s.RT.Objects.Len()})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "policies": s.RT.Policies.Current().Version(),
+		"objects": s.RT.Objects.Len(), "audit": s.RT.Audit.Backend()})
 }
 
 func (s *Server) resolvePair(principal, onBehalfOf string) (model.Principal, error) {

@@ -18,6 +18,8 @@ services:
       POSTGRES_PASSWORD: uc-dev-only
     volumes:
       - pgdata:/var/lib/postgresql/data
+      # Creates the database and role for ostrog's audit log on first start.
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U uc -d ucdb"]
       interval: 3s
@@ -44,15 +46,18 @@ services:
     build:
       context: ..
     depends_on:
+      postgres:
+        condition: service_healthy
       unitycatalog:
         condition: service_healthy
     environment:
       OSTROG_ADMIN_TOKEN: ${OSTROG_ADMIN_TOKEN:?run "make env" first}
       OSTROG_OPA_PATH_KEY: ${OSTROG_OPA_PATH_KEY:?run "make env" first}
+      # The audit log lives in PostgreSQL. Development password, see postgres/init.
+      OSTROG_AUDIT_DSN: postgres://ostrog:ostrog-dev-only@postgres:5432/ostrog_audit?sslmode=disable
     volumes:
       - ../examples:/etc/ostrog:ro
-      - ostrog-data:/var/lib/ostrog
-    command: ["serve", "-config", "/etc/ostrog/ostrog.yaml", "-audit-db", "/var/lib/ostrog/audit.db"]
+    command: ["serve", "-config", "/etc/ostrog/ostrog.yaml", "-audit-postgres-dsn-env", "OSTROG_AUDIT_DSN"]
     ports:
       - "127.0.0.1:8181:8181"   # admin API and Trino's access-control endpoints
       - "127.0.0.1:8082:8082"   # credential guard in front of Unity Catalog
@@ -71,7 +76,13 @@ services:
       - ./trino/etc/catalog/lake.properties:/etc/trino/catalog/lake.properties:ro
     ports:
       - "127.0.0.1:8081:8080"
+    # Trino can take a minute to start on a small machine; the image's own check gives up sooner.
+    healthcheck:
+      test: ["CMD-SHELL", "/usr/lib/trino/bin/health-check"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
 
 volumes:
   pgdata:
-  ostrog-data:

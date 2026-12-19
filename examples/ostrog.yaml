@@ -4,7 +4,9 @@
 listen: ":8181"          # admin API and Trino's access-control endpoints (keep on an internal network)
 guard_listen: ":8082"    # credential guard: point engines here instead of at Unity Catalog
 mcp_listen: ":8090"      # MCP for AI agents, over streamable HTTP
-audit_db: ostrog-audit.db
+audit_db: ostrog-audit.db   # the audit log as a SQLite file: one ostrog process
+# audit_postgres_dsn_env: OSTROG_AUDIT_DSN   # or in PostgreSQL 14+: several processes share one log
+# metrics_token_env: OSTROG_METRICS_TOKEN    # make GET /metrics on the API port require this bearer token
 
 # tls:                   # serve every listener over HTTPS
 #   cert_file: tls/server.crt

@@ -25,6 +25,7 @@ import (
 	"github.com/sanyaden/ostrog/internal/grants"
 	"github.com/sanyaden/ostrog/internal/identity"
 	"github.com/sanyaden/ostrog/internal/mcpserver"
+	"github.com/sanyaden/ostrog/internal/metrics"
 	"github.com/sanyaden/ostrog/internal/model"
 	"github.com/sanyaden/ostrog/internal/policy"
 	"github.com/sanyaden/ostrog/internal/tags"
@@ -55,6 +56,12 @@ type Config struct {
 	GuardListen string `yaml:"guard_listen"` // credential guard in front of Unity Catalog
 	MCPListen   string `yaml:"mcp_listen"`   // MCP over streamable HTTP
 	AuditDB     string `yaml:"audit_db"`
+	// AuditPostgresDSNEnv names the environment variable that holds a PostgreSQL connection
+	// string. When set, the audit log lives there instead of in the SQLite file audit_db,
+	// and several ostrog processes may share it.
+	AuditPostgresDSNEnv string `yaml:"audit_postgres_dsn_env"`
+	// MetricsTokenEnv, when set, makes GET /metrics require this bearer token.
+	MetricsTokenEnv string `yaml:"metrics_token_env"`
 
 	// TLS, when set, serves every listener over HTTPS.
 	TLS struct {
@@ -254,6 +261,10 @@ type Runtime struct {
 	Connectors *connectors.Registry
 	Authz      *authz.Authorizer
 	Catalog    *catalog.Client // nil when no Unity Catalog is configured
+	Metrics    *metrics.Registry
+
+	operations  *metrics.Counter
+	lastSuccess *metrics.Gauge
 
 	provider identity.Provider // nil for the file provider
 	syncMu   sync.Mutex
@@ -277,9 +288,91 @@ func (rt *Runtime) sys(action, actor, object, detail string) {
 	}
 }
 
+// openAudit opens the audit log where the configuration says it lives.
+func (c *Config) openAudit(ctx context.Context) (*audit.Log, error) {
+	if c.AuditPostgresDSNEnv == "" {
+		return audit.Open(c.Path(c.AuditDB))
+	}
+	dsn, err := Secret("audit_postgres_dsn_env", c.AuditPostgresDSNEnv, 1)
+	if err != nil {
+		return nil, err
+	}
+	return audit.OpenPostgres(ctx, dsn)
+}
+
+// component is the part of an audit action before its first dot: gateway, guard, mcp and
+// so on. Anything unexpected is counted as "other", so the label stays small.
+func component(action string) string {
+	name, _, _ := strings.Cut(action, ".")
+	if name == "" || len(name) > 24 {
+		return "other"
+	}
+	for _, c := range name {
+		if (c < 'a' || c > 'z') && c != '_' {
+			return "other"
+		}
+	}
+	return name
+}
+
+// instrument registers the service's metrics. Labels never carry a user, an object or
+// a query: metrics are for operating the service, the audit log is for who did what.
+func (rt *Runtime) instrument() {
+	m := rt.Metrics
+	records := m.Counter("ostrog_audit_records_total", "Audit records written, by component (the part of the action before the dot) and decision.", "component", "decision")
+	failures := m.Counter("ostrog_audit_append_errors_total",
+		"Audit records that were not written, so the action was refused. reason is canceled when the caller went away or timed out, failed for everything else: alert on failed.", "reason")
+	failures.Add(0, "failed")
+	failures.Add(0, "canceled")
+	took := m.Histogram("ostrog_audit_append_duration_seconds", "Time to write one audit record.", nil)
+	rt.Audit.Observe(func(r audit.Record, d time.Duration, err error) {
+		took.Observe(d.Seconds())
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				failures.Inc("canceled")
+			} else {
+				failures.Inc("failed")
+			}
+			return
+		}
+		decision := r.Decision
+		switch decision {
+		case "allow", "deny", "error":
+		default:
+			decision = "none"
+		}
+		records.Inc(component(r.Action), decision)
+	})
+	rt.operations = m.Counter("ostrog_operations_total", "Background and administrative operations, by operation and result.", "operation", "result")
+	rt.lastSuccess = m.Gauge("ostrog_operation_last_success_timestamp_seconds", "Unix time of the last successful run of an operation.", "operation")
+	m.Gauge("ostrog_audit_backend", "Where the audit log is stored, as a label. The value is always 1.", "backend").Set(1, rt.Audit.Backend())
+	m.GaugeFunc("ostrog_registered_objects", "Objects registered with a data class.", func() float64 {
+		if rt.Objects == nil {
+			return 0
+		}
+		return float64(rt.Objects.Len())
+	})
+	m.GaugeFunc("ostrog_policies", "Policies in the active policy set.", func() float64 {
+		if rt.Policies == nil || rt.Policies.Current() == nil {
+			return 0
+		}
+		return float64(len(rt.Policies.Current().Policies()))
+	})
+}
+
+// ran counts one run of an operation.
+func (rt *Runtime) ran(operation string, err error) {
+	if err != nil {
+		rt.operations.Inc(operation, "error")
+		return
+	}
+	rt.operations.Inc(operation, "ok")
+	rt.lastSuccess.Set(float64(time.Now().Unix()), operation)
+}
+
 // Build loads every governance file and wires the services. Any invalid file stops startup.
 func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
-	log, err := audit.Open(c.Path(c.AuditDB))
+	log, err := c.openAudit(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -288,7 +381,8 @@ func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
 			_ = log.Close()
 		}
 	}()
-	rt = &Runtime{Config: c, Audit: log}
+	rt = &Runtime{Config: c, Audit: log, Metrics: metrics.New()}
+	rt.instrument()
 
 	var tcfg tags.Config
 	if c.Files.Tags != "" {
@@ -385,6 +479,12 @@ func (rt *Runtime) Close() error { return rt.Audit.Close() }
 // SyncDirectory syncs users and groups from the identity provider (or the directory file)
 // and then registers the service principals from the directory file.
 func (rt *Runtime) SyncDirectory(ctx context.Context, force bool) (identity.SyncResult, error) {
+	res, err := rt.syncDirectory(ctx, force)
+	rt.ran("identity_sync", err)
+	return res, err
+}
+
+func (rt *Runtime) syncDirectory(ctx context.Context, force bool) (identity.SyncResult, error) {
 	rt.syncMu.Lock()
 	defer rt.syncMu.Unlock()
 	var df DirectoryFile
@@ -419,6 +519,12 @@ func (rt *Runtime) SyncDirectory(ctx context.Context, force bool) (identity.Sync
 // ReloadPolicies re-reads the policy file. An invalid file leaves the active set in force.
 // Both outcomes are written to the audit log.
 func (rt *Runtime) ReloadPolicies() (*policy.Set, error) {
+	set, err := rt.reloadPolicies()
+	rt.ran("policy_reload", err)
+	return set, err
+}
+
+func (rt *Runtime) reloadPolicies() (*policy.Set, error) {
 	src, err := os.ReadFile(rt.Config.Path(rt.Config.Files.Policies))
 	if err != nil {
 		return nil, err
@@ -465,6 +571,12 @@ type DiscoveryResult struct {
 // is registered already, discovery only adds columns that were not known and fills in
 // types; classes, tags and owners are never changed by discovery.
 func (rt *Runtime) Discover(ctx context.Context) (DiscoveryResult, error) {
+	res, err := rt.discover(ctx)
+	rt.ran("catalog_discovery", err)
+	return res, err
+}
+
+func (rt *Runtime) discover(ctx context.Context) (DiscoveryResult, error) {
 	var res DiscoveryResult
 	if rt.Catalog == nil {
 		return res, errors.New("unity catalog is not configured")
