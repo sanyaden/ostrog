@@ -979,3 +979,89 @@ describe("Adding data", () => {
     expect(screen.queryByRole("link", { name: "Завантажити файл" })).toBeNull();
   });
 });
+
+const gone = { ...stored, deleted: "2026-12-04T09:00:00Z", deleted_by: "user:alice", purge_after: "2026-12-11T09:00:00Z" };
+
+describe("Deleting data", () => {
+  const filePage = { ...owned, type: "file", columns: [], file: stored, actions: [...owned.actions, { action: "download", allowed: true }, { action: "delete", allowed: true }] };
+
+  it("Scenario: Owner deletes - asks first, then says until when the file can be restored", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: filePage }, "/v1/files/tpch.tiny.orders": { status: 200, body: { deleted: true, purge_after: "not-a-date" } } });
+    fireEvent.click(await screen.findByRole("button", { name: "Видалити файл" }));
+    expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+    expect(screen.getByText(/Файл одразу зникне з каталогу/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Скасувати" }));
+    expect(screen.queryByRole("button", { name: "Так, видалити" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Видалити файл" }));
+    fireEvent.click(screen.getByRole("button", { name: "Так, видалити" }));
+    expect(await screen.findByText("Файл видалено. Його можна відновити до not-a-date на екрані «Видалені файли».")).toBeTruthy();
+    const call = calls.find((c) => c.method === "DELETE");
+    expect(call?.path).toBe("/v1/files/tpch.tiny.orders");
+    expect(call?.headers["X-Ostrog-CSRF"]).toBe("c-1");
+    // Nothing of the deleted object is offered any more.
+    expect(screen.queryByRole("link", { name: "Завантажити файл" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Зберегти" })).toBeNull();
+  });
+
+  it("Scenario: Not the owner - offers no deletion, and a refused one says so", async () => {
+    const routes = openOrders({ [ORDERS]: { status: 200, body: { ...filePage, actions: [...owned.actions, { action: "delete", allowed: false, reason: "not_owner" }] } } });
+    await screen.findByText("prices.csv");
+    expect(screen.queryByRole("button", { name: "Видалити файл" })).toBeNull();
+    cleanup();
+    routes[ORDERS] = { status: 200, body: filePage };
+    routes["/v1/files/tpch.tiny.orders"] = { status: 403, body: {} };
+    openOrders(routes);
+    fireEvent.click(await screen.findByRole("button", { name: "Видалити файл" }));
+    fireEvent.click(screen.getByRole("button", { name: "Так, видалити" }));
+    expect((await screen.findByText("Видалити цей файл ви не можете. Дії оновлено.")).getAttribute("role")).toBe("alert");
+  });
+
+  it("Scenario: Audit storage is down - shows the error and keeps the file's page", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: filePage }, "/v1/files/tpch.tiny.orders": { status: 503, body: {} } });
+    fireEvent.click(await screen.findByRole("button", { name: "Видалити файл" }));
+    fireEvent.click(screen.getByRole("button", { name: "Так, видалити" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("503");
+    expect(screen.getByText("prices.csv")).toBeTruthy();
+  });
+
+  function openDeleted(routes: Record<string, { status: number; body: unknown }>) {
+    const live: Record<string, { status: number; body: unknown }> = { ...up, "/v1/session": alice, "/v1/uploads/config": uploadsOn, ...routes };
+    answer(live);
+    window.history.replaceState(null, "", BASE + "deleted");
+    render(<App />);
+    return live;
+  }
+
+  it("Scenario: Restore within the grace period - restores and leads to the object", async () => {
+    const routes = openDeleted({ "/v1/files/deleted": { status: 200, body: { files: [gone] } }, "/v1/files/main.web.prices/restore": { status: 200, body: stored } });
+    expect((await screen.findByRole("link", { name: "Видалені файли" })).getAttribute("aria-current")).toBe("page");
+    const row = await screen.findByRole("row", { name: /^main\.web\.prices/ });
+    expect(row.textContent).toContain("prices.csv");
+    expect(row.textContent).toContain("user:alice");
+    routes["/v1/files/deleted"] = { status: 200, body: { files: [] } };
+    fireEvent.click(within(row).getByRole("button", { name: "Відновити" }));
+    const link = await screen.findByRole("link", { name: "main.web.prices" });
+    expect(calls.find((c) => c.path === "/v1/files/main.web.prices/restore")?.headers["X-Ostrog-CSRF"]).toBe("c-1");
+    expect(await screen.findByText("Видалених файлів, які ви можете відновити, немає.")).toBeTruthy();
+    fireEvent.click(link);
+    expect(window.location.pathname).toBe(BASE + "catalog/main.web.prices");
+  });
+
+  it("Scenario: Grace period ends - says the file can no longer be restored", async () => {
+    const routes = openDeleted({ "/v1/files/deleted": { status: 200, body: { files: [gone] } }, "/v1/files/main.web.prices/restore": { status: 410, body: {} } });
+    fireEvent.click(within(await screen.findByRole("row", { name: /^main\.web\.prices/ })).getByRole("button", { name: "Відновити" }));
+    expect((await screen.findByText(/Строк відновлення минув/)).getAttribute("role")).toBe("alert");
+    routes["/v1/files/main.web.prices/restore"] = { status: 404, body: {} };
+    fireEvent.click(within(await screen.findByRole("row", { name: /^main\.web\.prices/ })).getByRole("button", { name: "Відновити" }));
+    expect(await screen.findByText(/Цей файл ви відновити не можете/)).toBeTruthy();
+    routes["/v1/files/main.web.prices/restore"] = { status: 503, body: {} };
+    fireEvent.click(within(await screen.findByRole("row", { name: /^main\.web\.prices/ })).getByRole("button", { name: "Відновити" }));
+    expect(await screen.findByText(/503/)).toBeTruthy();
+  });
+
+  it("shows a list that cannot be read as an error, not as an empty list", async () => {
+    openDeleted({ "/v1/files/deleted": { status: 503, body: {} } });
+    expect((await screen.findByRole("alert")).textContent).toContain("503");
+    expect(screen.queryByText(/Видалених файлів, які ви можете відновити, немає/)).toBeNull();
+  });
+});

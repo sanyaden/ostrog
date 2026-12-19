@@ -95,6 +95,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/uploads/config", s.user(s.uploadsConfig))
 	mux.HandleFunc("POST /v1/uploads", s.user(s.upload))
 	mux.HandleFunc("GET /v1/files/{name}", s.user(s.download))
+	mux.HandleFunc("GET /v1/files/deleted", s.user(s.deletedFiles))
+	mux.HandleFunc("DELETE /v1/files/{name}", s.user(s.deleteFile))
+	mux.HandleFunc("POST /v1/files/{name}/restore", s.user(s.restoreFile))
 	mux.HandleFunc("POST /v1/requests", s.user(s.fileRequest))
 	mux.HandleFunc("POST /v1/requests/{id}/{decision}", s.user(s.decideRequest))
 
@@ -229,6 +232,11 @@ func (s *Server) object(w http.ResponseWriter, r *http.Request) {
 			if out.Actions[len(out.Actions)-1].Allowed {
 				out.Actions[len(out.Actions)-1].Reason = ""
 			}
+			del := brain.Action{Name: "delete", Allowed: s.RT.Uploads.MayDelete(r.Context(), principalFrom(r), page.Name)}
+			if !del.Allowed {
+				del.Reason = "not_owner"
+			}
+			out.Actions = append(out.Actions, del)
 		}
 		writeJSON(w, http.StatusOK, out)
 	default:
@@ -301,6 +309,58 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.FormatInt(f.Size, 10))
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": f.FileName}))
 	_, _ = io.Copy(w, body)
+}
+
+// fileAnswer writes the outcome of deleting or restoring an uploaded file.
+func fileAnswer(w http.ResponseWriter, v any, err error) {
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, v)
+	case errors.Is(err, uploads.ErrNotFound):
+		fail(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, uploads.ErrNotYours):
+		fail(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, uploads.ErrGone):
+		fail(w, http.StatusGone, err.Error())
+	default:
+		slog.Error("deleting or restoring a file failed", "err", err)
+		fail(w, http.StatusServiceUnavailable, "nothing was done: the change could not be recorded or stored")
+	}
+}
+
+// deleteFile closes an uploaded file at once. It can be restored until purge_after.
+func (s *Server) deleteFile(w http.ResponseWriter, r *http.Request) {
+	if s.RT.Uploads == nil {
+		fail(w, http.StatusNotFound, uploads.ErrNotFound.Error())
+		return
+	}
+	until, err := s.RT.Uploads.Delete(r.Context(), principalFrom(r), r.PathValue("name"))
+	fileAnswer(w, map[string]any{"deleted": true, "purge_after": until}, err)
+}
+
+// restoreFile brings a deleted file back within the grace period.
+func (s *Server) restoreFile(w http.ResponseWriter, r *http.Request) {
+	if s.RT.Uploads == nil {
+		fail(w, http.StatusNotFound, uploads.ErrNotFound.Error())
+		return
+	}
+	f, err := s.RT.Uploads.Restore(r.Context(), principalFrom(r), r.PathValue("name"))
+	fileAnswer(w, f, err)
+}
+
+// deletedFiles lists the deleted files the caller may still restore.
+func (s *Server) deletedFiles(w http.ResponseWriter, r *http.Request) {
+	if s.RT.Uploads == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"files": []any{}})
+		return
+	}
+	list, err := s.RT.Uploads.ListDeleted(r.Context(), principalFrom(r))
+	if err != nil {
+		slog.Error("listing deleted files failed", "err", err)
+		fail(w, http.StatusServiceUnavailable, "the list of deleted files is unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"files": list})
 }
 
 // refused records a change that was not allowed. The answer to the caller is the same

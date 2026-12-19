@@ -227,6 +227,9 @@ func serve(args []string) error {
 	}
 	// Changes other processes stored in the shared database reach this one here.
 	every(ctx, config.StoredRefreshInterval, "refresh of stored changes", rt.RefreshStored)
+	if rt.Uploads != nil {
+		every(ctx, config.PurgeInterval, "removal of deleted files", rt.PurgeUploads)
+	}
 	every(ctx, time.Duration(cfg.Identity.SyncInterval), "identity sync", func(ctx context.Context) error {
 		_, err := rt.SyncDirectory(ctx, false)
 		return err

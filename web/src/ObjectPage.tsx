@@ -1,7 +1,7 @@
 // Copyright 2026 The Ostrog Authors
 // SPDX-License-Identifier: Apache-2.0
 import { type FormEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useState } from "react";
-import { ApiError, type ObjectPage, changeClass, fileAddress, objectPage } from "./api";
+import { ApiError, type ObjectPage, changeClass, deleteFile, fileAddress, objectPage } from "./api";
 import type { Key } from "./i18n";
 import { EditForm, History, RuleHint } from "./ObjectEdit";
 import { Requests } from "./Requests";
@@ -81,6 +81,47 @@ function ClassChange({ page, csrf, t, outcome, setOutcome, onDone, onError }: { 
   );
 }
 
+/** Deleting an uploaded file takes two presses: the second one says what will happen. */
+function DeleteFile({ name, csrf, lang, t, onDeleted, onRefused, onError }: { name: string; csrf: string; lang: string; t: T; onDeleted: (until: string) => void; onRefused: () => void; onError: (e: ApiError) => void }) {
+  const [asked, setAsked] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [refused, setRefused] = useState(false);
+  const confirm = () => {
+    setBusy(true);
+    deleteFile(csrf, name)
+      .then((until) => onDeleted(Number.isNaN(Date.parse(until)) ? until : new Date(until).toLocaleString(lang)))
+      .catch((e: unknown) => {
+        const error = e instanceof ApiError ? e : new ApiError(null);
+        if (error.status === 403 || error.status === 404) {
+          setRefused(true);
+          setAsked(false);
+          onRefused(); // the answer on the page was stale: load the allowed actions again
+        } else onError(error);
+      })
+      .finally(() => setBusy(false));
+  };
+  return (
+    <div>
+      {!asked ? (
+        <button type="button" onClick={() => setAsked(true)}>
+          {t("file.delete")}
+        </button>
+      ) : (
+        <>
+          <p>{t("file.deleteAsk")}</p>
+          <button type="button" disabled={busy} onClick={confirm}>
+            {t("file.deleteConfirm")}
+          </button>{" "}
+          <button type="button" disabled={busy} onClick={() => setAsked(false)}>
+            {t("file.deleteCancel")}
+          </button>
+        </>
+      )}
+      {refused && <p role="alert">{t("file.deleteRefused")}</p>}
+    </div>
+  );
+}
+
 export function ObjectPageView({ name, csrf, lang, t, back, onBack, onError }: { name: string; csrf: string; lang: string; t: T; back: string; onBack: (e: MouseEvent<HTMLAnchorElement>) => void; onError: (error: ApiError) => ReactNode }) {
   const [page, setPage] = useState<ObjectPage | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
@@ -88,6 +129,8 @@ export function ObjectPageView({ name, csrf, lang, t, back, onBack, onError }: {
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   // Counts the saves on this page: the list of requests reads again after each.
   const [saves, setSaves] = useState(0);
+  // Set once the file on this page was deleted: until when it can be restored.
+  const [deletedUntil, setDeletedUntil] = useState<string | null>(null);
 
   const load = useCallback(() => {
     setError(null);
@@ -103,6 +146,7 @@ export function ObjectPageView({ name, csrf, lang, t, back, onBack, onError }: {
     setLoading(true);
     setPage(null);
     setOutcome(null);
+    setDeletedUntil(null);
     load();
   }, [load]);
   const saved = () => {
@@ -127,7 +171,8 @@ export function ObjectPageView({ name, csrf, lang, t, back, onBack, onError }: {
         ) : (
           onError(error)
         ))}
-      {page && (
+      {deletedUntil !== null && <p role="status">{t("file.deleted", { until: deletedUntil })}</p>}
+      {page && deletedUntil === null && (
         <>
           <dl className="facts">
             <dt>{t("catalog.type")}</dt>
@@ -166,6 +211,9 @@ export function ObjectPageView({ name, csrf, lang, t, back, onBack, onError }: {
                 </p>
               ) : (
                 <p>{t("file.noDownload")}</p>
+              )}
+              {page.actions.some((a) => a.action === "delete" && a.allowed) && (
+                <DeleteFile name={page.name} csrf={csrf} lang={lang} t={t} onDeleted={setDeletedUntil} onRefused={load} onError={setError} />
               )}
             </section>
           )}

@@ -245,6 +245,16 @@ func (s *Store) AdoptOwner(securable, owner string) error {
 	return nil
 }
 
+// ForgetOwner undoes AdoptOwner for a securable that no longer exists, if owner is
+// still its owner.
+func (s *Store) ForgetOwner(securable, owner string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.owners[securable] == owner {
+		delete(s.owners, securable)
+	}
+}
+
 // Grants lists grantee -> privileges on one securable, sorted.
 func (s *Store) Grants(securable string) map[string][]Privilege {
 	s.mu.RLock()

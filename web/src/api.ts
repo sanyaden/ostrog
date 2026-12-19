@@ -516,3 +516,40 @@ export async function uploadFile(csrf: string, what: { schema: string; name: str
 export function fileAddress(object: string): string {
   return "/v1/files/" + encodeURIComponent(object);
 }
+
+/** A deleted file that can still be restored. */
+export interface DeletedFile extends UploadedFile {
+  deleted: string;
+  deletedBy: string;
+  /** When the file is removed for good. */
+  purgeAfter: string;
+}
+
+/** The deleted files the signed-in person may still restore. */
+export async function deletedFiles(): Promise<DeletedFile[]> {
+  const { body } = await getJSON("/v1/files/deleted", [200]);
+  const list = (body as Record<string, unknown>).files;
+  if (!Array.isArray(list)) throw new ApiError(200);
+  return list.flatMap((v: Record<string, unknown>) => {
+    const f = uploaded(v);
+    return f ? [{ ...f, deleted: str(v.deleted), deletedBy: str(v.deleted_by), purgeAfter: str(v.purge_after) }] : [];
+  });
+}
+
+/** Deletes an uploaded file. It can be restored until the time returned. */
+export async function deleteFile(csrf: string, object: string): Promise<string> {
+  let res: Response;
+  try {
+    res = await fetch(fileAddress(object), { method: "DELETE", headers: { "X-Ostrog-CSRF": csrf }, credentials: "same-origin" });
+  } catch {
+    throw new ApiError(null);
+  }
+  if (res.status !== 200) throw new ApiError(res.status);
+  return str((await answerBody(res)).purge_after);
+}
+
+/** Brings a deleted file back. */
+export async function restoreFile(csrf: string, object: string): Promise<void> {
+  const res = await post(fileAddress(object) + "/restore", csrf, {});
+  if (res.status !== 200) throw new ApiError(res.status);
+}
