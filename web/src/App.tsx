@@ -1,7 +1,7 @@
 // Copyright 2026 The Ostrog Authors
 // SPDX-License-Identifier: Apache-2.0
 import { type MouseEvent, useCallback, useEffect, useState } from "react";
-import { ApiError, type ServiceState, serviceState } from "./api";
+import { ApiError, type ServiceState, type Session, serviceState, session, signInAddress, signOut } from "./api";
 import { type Key, type Lang, initialLang, saveLang, translate } from "./i18n";
 import { Logo } from "./Logo";
 
@@ -79,6 +79,71 @@ function StatePage({ t }: { t: T }) {
   );
 }
 
+const REFUSED = "sign-in-refused";
+const REASONS = ["state", "provider", "token", "person"] as const;
+
+function RefusedPage({ t }: { t: T }) {
+  const given = new URLSearchParams(window.location.search).get("reason");
+  const reason = REASONS.find((r) => r === given);
+  return (
+    <section aria-labelledby="page-title">
+      <h1 id="page-title">{t("refused.title")}</h1>
+      <div className="error" role="alert">
+        <p>{t(reason ? `refused.${reason}` : "refused.other")}</p>
+      </div>
+      <p>
+        <a href={signInAddress(BASE)}>{t("refused.retry")}</a>
+      </p>
+    </section>
+  );
+}
+
+/** Who is signed in, with the way in or out. Nothing is shown when sign-in is not offered. */
+function Account({ t }: { t: T }) {
+  const [ses, setSes] = useState<Session | null>(null);
+  const [failed, setFailed] = useState<"unknown" | "signOutFailed" | null>(null);
+
+  const load = useCallback(() => {
+    session()
+      .then((s) => {
+        setSes(s);
+        setFailed(null);
+      })
+      .catch(() => setFailed("unknown"));
+  }, []);
+  useEffect(load, [load]);
+
+  if (failed === "unknown") return <span role="status">{t("session.unknown")}</span>;
+  if (!ses || !ses.signIn) return null;
+  if (!ses.user || !ses.csrf) {
+    return (
+      <a className="account-action" href={signInAddress(window.location.pathname)}>
+        {t("session.signIn")}
+      </a>
+    );
+  }
+  const csrf = ses.csrf;
+  return (
+    <span className="account">
+      <span className="account-who" title={ses.groups.length ? t("session.groups", { groups: ses.groups.join(", ") }) : t("session.noGroups")}>
+        {ses.user}
+      </span>
+      <span className="account-groups">{ses.groups.length ? t("session.groups", { groups: ses.groups.join(", ") }) : t("session.noGroups")}</span>
+      <button
+        type="button"
+        onClick={() => {
+          signOut(csrf)
+            .then(load)
+            .catch(() => setFailed("signOutFailed"));
+        }}
+      >
+        {t("session.signOut")}
+      </button>
+      {failed === "signOutFailed" && <span role="alert">{t("session.signOutFailed")}</span>}
+    </span>
+  );
+}
+
 export function App() {
   const [lang, setLang] = useState<Lang>(initialLang);
   const [path, setPath] = useState(currentPath);
@@ -108,6 +173,7 @@ export function App() {
           <Logo />
           <span>Ostrog</span>
         </a>
+        <Account t={t} />
         <label>
           <span className="visually-hidden">{t("lang.label")}</span>
           <select value={lang} onChange={(e) => setLang(e.target.value === "en" ? "en" : "uk")}>
@@ -119,6 +185,8 @@ export function App() {
       <main className="main">
         {path === "" ? (
           <StatePage t={t} />
+        ) : path === REFUSED ? (
+          <RefusedPage t={t} />
         ) : (
           <section aria-labelledby="page-title">
             <h1 id="page-title">{t("notfound.title")}</h1>

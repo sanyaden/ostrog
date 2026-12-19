@@ -43,3 +43,39 @@ export async function serviceState(): Promise<ServiceState> {
     audit: typeof b.audit === "string" ? b.audit : undefined,
   };
 }
+
+/** Whether sign-in is offered and who is signed in. The page never gets a token. */
+export interface Session {
+  signIn: boolean;
+  user?: string;
+  groups: string[];
+  /** The value a changing request echoes back. It is not a credential. */
+  csrf?: string;
+}
+
+export async function session(): Promise<Session> {
+  const { body } = await getJSON("/v1/session", [200]);
+  const b = body as Record<string, unknown>;
+  return {
+    signIn: b.sign_in === true,
+    user: typeof b.user === "string" ? b.user : undefined,
+    groups: Array.isArray(b.groups) ? b.groups.filter((g): g is string => typeof g === "string") : [],
+    csrf: typeof b.csrf === "string" ? b.csrf : undefined,
+  };
+}
+
+/** Ends the session on the server. */
+export async function signOut(csrf: string): Promise<void> {
+  let res: Response;
+  try {
+    res = await fetch("/ui/auth/logout", { method: "POST", headers: { "X-Ostrog-CSRF": csrf }, credentials: "same-origin" });
+  } catch {
+    throw new ApiError(null);
+  }
+  if (res.status !== 204) throw new ApiError(res.status);
+}
+
+/** Where the browser goes to sign in; it comes back to the page it left. */
+export function signInAddress(path: string): string {
+  return "/ui/auth/login?return=" + encodeURIComponent(path);
+}

@@ -30,6 +30,7 @@ import (
 	"github.com/sanyaden/ostrog/internal/oidctoken"
 	"github.com/sanyaden/ostrog/internal/policy"
 	"github.com/sanyaden/ostrog/internal/tags"
+	"github.com/sanyaden/ostrog/internal/websession"
 )
 
 // Duration is a time.Duration written as text ("15m", "1h").
@@ -278,6 +279,8 @@ type Runtime struct {
 
 	provider identity.Provider   // nil for the file provider
 	verifier *oidctoken.Verifier // nil when no OpenID Connect provider is configured
+	// Sessions signs people in to the web interface. Nil when that is not configured.
+	Sessions *websession.Manager
 	syncMu   sync.Mutex
 }
 
@@ -413,6 +416,9 @@ func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
 	rt.Directory = identity.NewDirectory(func(e identity.Event) { rt.sys(e.Action, "", e.Object, e.Detail) })
 	rt.Directory.TokenTTL = time.Duration(c.Identity.TokenTTL)
 	rt.verifier = c.Identity.OIDC.verifier()
+	if rt.Sessions, err = rt.sessions(); err != nil {
+		return nil, err
+	}
 	if c.Identity.Provider == "scim" {
 		tok, err := Secret("identity.scim.token_env", c.Identity.SCIM.TokenEnv, 1)
 		if err != nil {

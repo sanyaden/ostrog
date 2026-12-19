@@ -43,6 +43,10 @@ identity:
   #   issuer: https://idp.example.com/realms/data   # exactly as in the tokens' "iss"
   #   audience: ostrog                              # tokens for other services are refused
   #   groups_source: directory                      # or "token": groups from the "groups" claim
+  #   unknown_users: create                         # a person the directory does not hold: "create" or "refuse"
+  #   browser:                                      # sign-in to the web interface
+  #     client_id: ostrog-web
+  #     public_url: https://ostrog.example.com      # the provider must allow <public_url>/ui/auth/callback
   # own_tokens: false   # POST /v1/tokens; on without oidc, off with it unless set here
 
 admin_token_env: OSTROG_ADMIN_TOKEN

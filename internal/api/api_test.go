@@ -15,6 +15,7 @@ import (
 	"github.com/sanyaden/ostrog/internal/config"
 	"github.com/sanyaden/ostrog/internal/model"
 	"github.com/sanyaden/ostrog/internal/testenv"
+	"net/http/cookiejar"
 )
 
 const adminToken = "admin-token-0123456789abcdef"
@@ -521,13 +522,20 @@ func TestProviderTokensOnTheAPI(t *testing.T) {
 		t.Fatalf("bob: %d", code)
 	}
 	for name, tok := range map[string]string{
-		"expired":  p.Token(t, map[string]any{"preferred_username": "alice", "exp": 1}),
-		"audience": p.Token(t, map[string]any{"preferred_username": "alice", "aud": "elsewhere"}),
-		"stranger": p.Token(t, map[string]any{"preferred_username": "mallory"}),
+		"expired":   p.Token(t, map[string]any{"preferred_username": "alice", "exp": 1}),
+		"audience":  p.Token(t, map[string]any{"preferred_username": "alice", "aud": "elsewhere"}),
+		"no person": p.Token(t, map[string]any{"sub": "x"}),
 	} {
 		if code, _ := e.do("GET", "/v1/audit", tok, ""); code != http.StatusUnauthorized {
 			t.Errorf("%s: %d", name, code)
 		}
+	}
+	// A person the provider knows and the directory does not is created, with no rights.
+	if code, _ := e.do("GET", "/v1/audit", p.Token(t, map[string]any{"preferred_username": "mallory"}), ""); code != http.StatusForbidden {
+		t.Errorf("a person created at sign-in is signed in and holds no role: %d", code)
+	}
+	if recs := e.audit(audit.Filter{Action: "identity.user_created_at_sign_in"}); len(recs) != 1 || recs[0].Object != "user:mallory" {
+		t.Fatalf("the creation is recorded: %+v", recs)
 	}
 	if recs := e.audit(audit.Filter{Action: "identity.token_refused"}); len(recs) != 3 {
 		t.Fatalf("refusals are recorded: %+v", recs)
@@ -538,5 +546,142 @@ func TestProviderTokensOnTheAPI(t *testing.T) {
 	}
 	if recs := e.audit(audit.Filter{Action: "token.issue"}); len(recs) != 0 {
 		t.Fatalf("nothing was issued: %+v", recs)
+	}
+}
+
+// signInEnv is the service with sign-in to the web interface configured. The public
+// address has to be known before the configuration is loaded, so the listener comes first.
+func signInEnv(t *testing.T, p *testenv.OIDCProvider, extra string) (*env, *http.Client) {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(nil)
+	public := "http://" + srv.Listener.Addr().String()
+	cfg, err := config.Load(testenv.Examples(t, "../..", "  token_ttl: 1h\n",
+		"  token_ttl: 1h\n"+p.YAML(extra+"    browser: {client_id: ostrog-web, public_url: '"+public+"'}\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := cfg.Build(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Config.Handler = (&Server{RT: rt, AdminToken: adminToken}).Handler()
+	srv.Start()
+	t.Cleanup(func() { srv.Close(); _ = rt.Close() })
+	jar, _ := cookiejar.New(nil)
+	return &env{t: t, rt: rt, srv: srv}, &http.Client{Jar: jar}
+}
+
+func getJSON(t *testing.T, c *http.Client, method, target string, hdr map[string]string) (int, map[string]any, string) {
+	t.Helper()
+	req, _ := http.NewRequest(method, target, strings.NewReader("{}"))
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	out := map[string]any{}
+	_ = json.Unmarshal(raw, &out)
+	return resp.StatusCode, out, resp.Request.URL.Path + "?" + resp.Request.URL.RawQuery
+}
+
+// Scenarios: returning from the provider opens a session; the page never holds a token;
+// a session reaches the security API; a forged request is refused; sign-out.
+func TestSignInToTheWebInterface(t *testing.T) {
+	p := testenv.NewOIDCProvider(t)
+	p.SignInAs = "alice"
+	e, browser := signInEnv(t, p, "")
+	base := e.srv.URL
+
+	if code, out, _ := getJSON(t, browser, "GET", base+"/v1/session", nil); code != 200 || out["sign_in"] != true || out["user"] != nil {
+		t.Fatalf("before sign-in: %d %v", code, out)
+	}
+	if code, _, _ := getJSON(t, browser, "GET", base+"/v1/audit", nil); code != http.StatusUnauthorized {
+		t.Fatalf("no session, no audit log: %d", code)
+	}
+	// The whole flow: to the provider and back, landing on the page that was asked for.
+	// (What the page itself answers is the interface's business: a binary built without
+	// it says so there. Only where the browser lands matters here.)
+	_, _, landed := getJSON(t, browser, "GET", base+"/ui/auth/login?return=/ui/audit", nil)
+	if landed != "/ui/audit?" {
+		t.Fatalf("sign-in landed on %s", landed)
+	}
+	code, ses, _ := getJSON(t, browser, "GET", base+"/v1/session", nil)
+	csrf, _ := ses["csrf"].(string)
+	if code != 200 || ses["user"] != "alice" || len(csrf) != 43 || len(ses) != 4 || len(ses["groups"].([]any)) != 2 {
+		t.Fatalf("session: %d %v", code, ses)
+	}
+	if code, _, _ := getJSON(t, browser, "GET", base+"/v1/audit", nil); code != 200 {
+		t.Fatalf("security reads the audit log from the interface: %d", code)
+	}
+	// A changing request needs the interface's header and origin; without them it is anonymous.
+	if code, _, _ := getJSON(t, browser, "POST", base+"/v1/objects/class", nil); code != http.StatusUnauthorized {
+		t.Fatalf("forged: %d", code)
+	}
+	own := map[string]string{"X-Ostrog-CSRF": csrf, "Origin": base}
+	if code, _, _ := getJSON(t, browser, "POST", base+"/v1/objects/class", own); code == http.StatusUnauthorized {
+		t.Fatal("the interface's own request must be authenticated")
+	}
+	if recs := e.audit(audit.Filter{Action: "web.sign_in"}); len(recs) != 1 || recs[0].Actor != "alice" {
+		t.Fatalf("sign-in is recorded: %+v", recs)
+	}
+	// Sign-out ends it.
+	if code, _, _ := getJSON(t, browser, "POST", base+"/ui/auth/logout", own); code != http.StatusNoContent {
+		t.Fatalf("sign-out: %d", code)
+	}
+	if code, out, _ := getJSON(t, browser, "GET", base+"/v1/session", nil); code != 200 || out["user"] != nil {
+		t.Fatalf("after sign-out: %v", out)
+	}
+	if recs := e.audit(audit.Filter{Action: "web.sign_out"}); len(recs) != 1 {
+		t.Fatalf("sign-out is recorded: %+v", recs)
+	}
+}
+
+// Scenarios: a person created at first sign-in; and the same person refused when configured so.
+func TestFirstSignInToTheWebInterface(t *testing.T) {
+	p := testenv.NewOIDCProvider(t)
+	p.SignInAs = "mallory"
+	e, browser := signInEnv(t, p, "")
+	if _, _, landed := getJSON(t, browser, "GET", e.srv.URL+"/ui/auth/login", nil); landed != "/ui/?" {
+		t.Fatalf("landed on %s", landed)
+	}
+	code, ses, _ := getJSON(t, browser, "GET", e.srv.URL+"/v1/session", nil)
+	if code != 200 || ses["user"] != "mallory" || len(ses["groups"].([]any)) != 0 {
+		t.Fatalf("created with no groups: %v", ses)
+	}
+	if code, _, _ := getJSON(t, browser, "GET", e.srv.URL+"/v1/audit", nil); code != http.StatusForbidden {
+		t.Fatalf("and with no role: %d", code)
+	}
+	if recs := e.audit(audit.Filter{Action: "identity.user_created_at_sign_in"}); len(recs) != 1 || recs[0].Object != "user:mallory" {
+		t.Fatalf("%+v", recs)
+	}
+
+	strict, browser2 := signInEnv(t, p, "    unknown_users: refuse\n")
+	if _, _, landed := getJSON(t, browser2, "GET", strict.srv.URL+"/ui/auth/login", nil); landed != "/ui/sign-in-refused?reason=person" {
+		t.Fatalf("%s", landed)
+	}
+	if recs := strict.audit(audit.Filter{Action: "web.sign_in_refused"}); len(recs) != 1 || recs[0].Actor != "mallory" {
+		t.Fatalf("%+v", recs)
+	}
+}
+
+// Scenario: No provider configured.
+func TestNoSignInWithoutConfiguration(t *testing.T) {
+	e := newEnv(t)
+	if code, out := e.do("GET", "/v1/session", "", ""); code != 200 || out["sign_in"] != false || len(out) != 1 {
+		t.Fatalf("%d %v", code, out)
+	}
+	for _, path := range []string{"/ui/auth/login", "/ui/auth/callback", "/ui/auth/anything"} {
+		resp, err := http.Get(e.srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("%s: %d", path, resp.StatusCode)
+		}
 	}
 }

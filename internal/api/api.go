@@ -20,6 +20,7 @@ import (
 	"github.com/sanyaden/ostrog/internal/gateway"
 	"github.com/sanyaden/ostrog/internal/model"
 	"github.com/sanyaden/ostrog/internal/policy"
+	"github.com/sanyaden/ostrog/internal/websession"
 	"github.com/sanyaden/ostrog/internal/webui"
 )
 
@@ -68,6 +69,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/reviews", s.security(s.listReviews))
 	mux.HandleFunc("POST /v1/reviews/{id}/approve", s.security(s.approveReview))
 	mux.HandleFunc("POST /v1/objects/class", s.user(s.setClass))
+
+	// Sign-in to the web interface, when it is configured. Without it the routes do not
+	// exist, and the interface offers no sign-in.
+	mux.HandleFunc("GET /v1/session", s.session)
+	if m := s.RT.Sessions; m != nil {
+		mux.HandleFunc("GET "+websession.LoginPath, m.Login)
+		mux.HandleFunc("GET "+websession.CallbackPath, m.Callback)
+		mux.HandleFunc("POST "+websession.LogoutPath, m.Logout)
+	} else {
+		mux.Handle("/ui/auth/", http.NotFoundHandler())
+	}
 
 	// The web interface: static files only. It gets no token and no rights of its own.
 	mux.Handle(webui.Prefix, webui.Handler())
@@ -133,10 +145,46 @@ func (s *Server) admin(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// user requires the token of an active user.
+// session tells the web interface whether sign-in is offered and who is signed in. It
+// never returns a token: the value it gives is the one a changing request must echo.
+func (s *Server) session(w http.ResponseWriter, r *http.Request) {
+	m := s.RT.Sessions
+	if m == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"sign_in": false})
+		return
+	}
+	ses, err := m.Session(r)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"sign_in": true})
+		return
+	}
+	groups := ses.Principal.Groups
+	if groups == nil {
+		groups = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sign_in": true, "user": ses.Principal.ID, "groups": groups, "csrf": ses.CSRF})
+}
+
+// caller resolves who makes the request: a bearer token, or else the session of the web
+// interface. A session request that is not a read must come from the interface itself.
+func (s *Server) caller(r *http.Request) (model.Principal, error) {
+	if tok := bearer(r); tok != "" || s.RT.Sessions == nil {
+		return s.RT.Authenticate(tok)
+	}
+	ses, err := s.RT.Sessions.Session(r)
+	if err != nil {
+		return model.Principal{}, err
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && !s.RT.Sessions.MayChange(r, ses) {
+		return model.Principal{}, errors.New("the request does not come from the interface")
+	}
+	return ses.Principal, nil
+}
+
+// user requires the token of an active user, or their session in the web interface.
 func (s *Server) user(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		p, err := s.RT.Authenticate(bearer(r))
+		p, err := s.caller(r)
 		if err != nil || p.Kind != model.KindUser {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="ostrog"`)
 			fail(w, http.StatusUnauthorized, "user token required")
@@ -384,7 +432,7 @@ func (s *Server) verifyAudit(w http.ResponseWriter, r *http.Request) {
 // auditChangeAttempt refuses every attempt to change the log and records the attempt.
 func (s *Server) auditChangeAttempt(w http.ResponseWriter, r *http.Request) {
 	actor := "anonymous"
-	if p, err := s.RT.Authenticate(bearer(r)); err == nil {
+	if p, err := s.caller(r); err == nil {
 		actor = p.Ref()
 	} else if s.isAdmin(r) {
 		actor = "admin"
