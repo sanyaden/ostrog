@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,10 +14,13 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sanyaden/ostrog/internal/audit"
 	"github.com/sanyaden/ostrog/internal/authz"
 	"github.com/sanyaden/ostrog/internal/catalog"
+	"github.com/sanyaden/ostrog/internal/model"
+	"github.com/sanyaden/ostrog/internal/shared"
 )
 
 // Guard is a reverse proxy in front of Unity Catalog. Engines talk to the guard
@@ -46,9 +50,48 @@ type Guard struct {
 	// because a path can point into protected storage.
 	AllowPathCredentials bool
 
+	// Shared, when set, makes the ids this guard has seen known to the other processes,
+	// so a client may look an object up through one and ask for credentials through another.
+	Shared *shared.Store
+
 	proxy *httputil.ReverseProxy
 	mu    sync.RWMutex
-	ids   map[string]string // table_id / volume_id -> full name
+	ids   map[string]seenID // table_id / volume_id -> full name
+}
+
+// seenID is an object's full name and when this process last told the others about it.
+type seenID struct {
+	name string
+	told time.Time
+}
+
+// kindGuardID is the kind of the shared entries that map an id to a full name. They
+// live for idsFor and are written again when half of that has passed.
+const (
+	kindGuardID = "guard_id"
+	idsFor      = 24 * time.Hour
+)
+
+// nameOf returns the full name behind an id: from this process's map, or from what
+// another process has seen. An id nobody has seen has no name, and is refused.
+func (g *Guard) nameOf(ctx context.Context, id string) string {
+	g.mu.RLock()
+	name := g.ids[id].name
+	g.mu.RUnlock()
+	if name != "" || g.Shared == nil || id == "" {
+		return name
+	}
+	name, ok, err := g.Shared.Get(ctx, kindGuardID, id)
+	if err != nil || !ok || !model.ValidName(name, 3, 3) {
+		return ""
+	}
+	g.mu.Lock()
+	if len(g.ids) >= maxIDs {
+		g.ids = map[string]seenID{}
+	}
+	g.ids[id] = seenID{name: name, told: time.Now()}
+	g.mu.Unlock()
+	return name
 }
 
 // maxIDs bounds the id map. When it is full it is emptied; clients then look
@@ -57,7 +100,7 @@ const maxIDs = 200000
 
 // NewGuard returns a guard proxying to the catalog at upstream.
 func NewGuard(upstream *url.URL, a *authz.Authorizer, log *audit.Log) *Guard {
-	g := &Guard{Authz: a, Audit: log, ids: map[string]string{}}
+	g := &Guard{Authz: a, Audit: log, ids: map[string]seenID{}}
 	g.proxy = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(upstream)
@@ -164,9 +207,7 @@ func (g *Guard) byID(w http.ResponseWriter, r *http.Request, key string) {
 	var req map[string]any
 	_ = json.Unmarshal(body, &req)
 	id, _ := req[key].(string)
-	g.mu.RLock()
-	name := g.ids[id]
-	g.mu.RUnlock()
+	name := g.nameOf(r.Context(), id)
 	if name == "" {
 		g.refuse(w, r, key, "unknown "+key+"; look the object up through this endpoint first")
 		return
@@ -306,14 +347,30 @@ func (g *Guard) remember(m map[string]any) {
 	if c == "" || s == "" || n == "" {
 		return
 	}
+	name, now := c+"."+s+"."+n, time.Now()
+	var tell []string
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	for _, k := range []string{"table_id", "volume_id"} {
 		if id, _ := m[k].(string); id != "" {
 			if len(g.ids) >= maxIDs {
-				g.ids = map[string]string{}
+				g.ids = map[string]seenID{}
 			}
-			g.ids[id] = c + "." + s + "." + n
+			was := g.ids[id]
+			if g.Shared != nil && (was.name != name || now.Sub(was.told) >= idsFor/2) {
+				tell = append(tell, id)
+				was.told = now
+			}
+			g.ids[id] = seenID{name: name, told: was.told}
 		}
+	}
+	g.mu.Unlock()
+	for _, id := range tell {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if err := g.Shared.Put(ctx, kindGuardID, id, name, now.Add(idsFor)); err != nil {
+			// The other processes will refuse this id until a client looks the object up
+			// through them: closed, not open.
+			slog.Warn("the guard could not share an object id", "err", err)
+		}
+		cancel()
 	}
 }

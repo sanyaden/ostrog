@@ -599,6 +599,7 @@ func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
 
 	rt.Directory = identity.NewDirectory(func(e identity.Event) { rt.sys(e.Action, "", e.Object, e.Detail) })
 	rt.Directory.TokenTTL = time.Duration(c.Identity.TokenTTL)
+	rt.Directory.Shared = rt.Shared
 	rt.verifier = c.Identity.OIDC.verifier()
 	if rt.Sessions, err = rt.sessions(); err != nil {
 		return nil, err

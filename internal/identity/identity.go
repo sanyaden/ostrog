@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sanyaden/ostrog/internal/model"
+	"github.com/sanyaden/ostrog/internal/shared"
 )
 
 // SnapshotUser is one user as the identity provider reports it.
@@ -67,6 +68,10 @@ type ServicePrincipal struct {
 type token struct {
 	principal model.Ref
 	expires   time.Time
+	// checked is when this process last read the token's state from the shared store;
+	// shared marks a token that lives there.
+	checked time.Time
+	shared  bool
 }
 
 // DefaultTokenTTL is how long an issued token stays valid.
@@ -91,6 +96,10 @@ type Directory struct {
 	onEvent  func(Event)
 	runs     []SyncResult
 	now      func() time.Time
+
+	// Shared, when set, makes issued tokens, their revocation and the people created at
+	// first sign-in known to every process that uses the same store. Set it before use.
+	Shared *shared.Store
 
 	// TokenTTL is the lifetime of issued tokens. Zero means DefaultTokenTTL.
 	TokenTTL time.Duration
@@ -262,6 +271,7 @@ func (d *Directory) revokeLocked(ref model.Ref) {
 			delete(d.tokens, h)
 		}
 	}
+	d.shareRevocation(ref)
 }
 
 // Runs returns the recorded sync runs, oldest first.
@@ -382,6 +392,7 @@ func (d *Directory) ServicePrincipal(id string) (ServicePrincipal, bool) {
 
 // User resolves an active user by id.
 func (d *Directory) User(id string) (model.Principal, error) {
+	d.adopt(id)
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	return d.userLocked(id)
@@ -412,6 +423,7 @@ func (d *Directory) AdmitUser(id string) (bool, error) {
 	if !model.ValidID(id) {
 		return false, fmt.Errorf("%q is not a valid user id", id)
 	}
+	d.adopt(id) // another process may have created this person already
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if u, ok := d.users[id]; ok {
@@ -425,6 +437,7 @@ func (d *Directory) AdmitUser(id string) (bool, error) {
 	}
 	d.users[id] = &SnapshotUser{ID: id, Active: true}
 	d.admitted[id] = true
+	d.shareAdmitted(id)
 	d.onEvent(Event{Action: "identity.user_created_at_sign_in", Object: model.PrefixUser + id,
 		Detail: "signed in by the identity provider and not in the directory; created with no groups and no attributes"})
 	return true, nil
@@ -435,6 +448,7 @@ func (d *Directory) AdmitUser(id string) (bool, error) {
 // groups come from their token: the two sources are never merged. Group names that are
 // not valid ids are dropped.
 func (d *Directory) UserWithGroups(id string, groups []string) (model.Principal, error) {
+	d.adopt(id)
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	p, err := d.userLocked(id)
@@ -482,6 +496,9 @@ func (d *Directory) Resolve(ref string) (model.Principal, error) {
 	if err != nil {
 		return model.Principal{}, err
 	}
+	if r.Kind == model.KindUser {
+		d.adopt(r.ID)
+	}
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	return d.resolveLocked(r)
@@ -514,6 +531,9 @@ func (d *Directory) IssueToken(ref string) (string, time.Time, error) {
 		return "", time.Time{}, err
 	}
 	tok := hex.EncodeToString(b)
+	if r.Kind == model.KindUser {
+		d.adopt(r.ID)
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if _, err := d.resolveLocked(r); err != nil {
@@ -533,7 +553,11 @@ func (d *Directory) IssueToken(ref string) (string, time.Time, error) {
 		}
 	}
 	exp := now.Add(ttl)
-	d.tokens[hashToken(tok)] = token{principal: r, expires: exp}
+	t := token{principal: r, expires: exp, checked: now, shared: d.Shared != nil}
+	if err := d.shareToken(hashToken(tok), t, now); err != nil {
+		return "", time.Time{}, fmt.Errorf("the token could not be stored, so it was not issued: %w", err)
+	}
+	d.tokens[hashToken(tok)] = t
 	return tok, exp, nil
 }
 
@@ -546,12 +570,37 @@ func (d *Directory) Authenticate(tok string) (model.Principal, error) {
 	if tok == "" {
 		return model.Principal{}, ErrBadToken
 	}
+	h := hashToken(tok)
 	d.mu.RLock()
-	defer d.mu.RUnlock()
-	t, ok := d.tokens[hashToken(tok)]
-	if !ok || !d.now().Before(t.expires) {
+	t, ok := d.tokens[h]
+	d.mu.RUnlock()
+	now := d.now()
+	if ok && !now.Before(t.expires) {
 		return model.Principal{}, ErrBadToken
 	}
+	if d.Shared != nil && (!ok || (t.shared && now.Sub(t.checked) >= recheck)) {
+		// Issued by another process, or due for another look at what the others know.
+		fresh, live := d.sharedToken(h)
+		d.mu.Lock()
+		if live && now.Before(fresh.expires) {
+			d.tokens[h] = fresh
+		} else {
+			live = false
+			delete(d.tokens, h)
+		}
+		d.mu.Unlock()
+		if !live {
+			return model.Principal{}, ErrBadToken
+		}
+		t = fresh
+	} else if !ok {
+		return model.Principal{}, ErrBadToken
+	}
+	if t.principal.Kind == model.KindUser {
+		d.adopt(t.principal.ID)
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	return d.resolveLocked(t.principal)
 }
 
