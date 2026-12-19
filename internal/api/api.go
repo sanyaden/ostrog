@@ -71,6 +71,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/reviews/{id}/approve", s.security(s.approveReview))
 	mux.HandleFunc("POST /v1/objects/class", s.user(s.setClass))
 	mux.HandleFunc("GET /v1/catalog/search", s.user(s.searchCatalog))
+	mux.HandleFunc("GET /v1/catalog/objects/{name}", s.user(s.object))
 
 	// Sign-in to the web interface, when it is configured. Without it the routes do not
 	// exist, and the interface offers no sign-in.
@@ -179,6 +180,21 @@ func (s *Server) searchCatalog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, page)
+}
+
+// object returns one object's page: its metadata and the actions the caller is allowed.
+// An object the caller may not browse answers like one that does not exist.
+func (s *Server) object(w http.ResponseWriter, r *http.Request) {
+	svc := &brain.Service{Authz: s.RT.Authz, Audit: s.RT.Audit}
+	page, err := svc.Object(r.Context(), brain.Caller{Principal: principalFrom(r)}, r.PathValue("name"))
+	switch {
+	case errors.Is(err, brain.ErrNotFound):
+		fail(w, http.StatusNotFound, "there is no such object, or you may not see it")
+	case err != nil:
+		fail(w, http.StatusServiceUnavailable, err.Error())
+	default:
+		writeJSON(w, http.StatusOK, page)
+	}
 }
 
 // session tells the web interface whether sign-in is offered and who is signed in. It
@@ -509,7 +525,17 @@ func (s *Server) setClass(w http.ResponseWriter, r *http.Request) {
 	rv, err := s.RT.Authz.SetClass(principalFrom(r), req.Object, req.Class)
 	switch {
 	case errors.Is(err, authz.ErrForbidden):
-		// The same answer for a missing object and for a missing privilege.
+		// The same answer for a missing object and for a missing privilege. The attempt
+		// is on record either way.
+		object := req.Object
+		if !model.ValidName(object, 3, 3) {
+			object = "(invalid name)"
+		}
+		rec := audit.Record{Actor: principalFrom(r).Ref(), Action: "object.class_change_refused", Object: object, Decision: "deny",
+			Details: details(map[string]string{"class": clip(req.Class, 64)})}
+		if err := s.RT.Audit.Write(r.Context(), rec); err != nil {
+			slog.Error("audit write failed", "action", rec.Action, "err", err)
+		}
 		fail(w, http.StatusForbidden, "you need MODIFY on this object")
 	case err != nil:
 		fail(w, http.StatusBadRequest, err.Error())

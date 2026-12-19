@@ -163,3 +163,67 @@ export async function searchCatalog(query: CatalogQuery): Promise<CatalogPage> {
     owners: countList(b.owners),
   };
 }
+
+export interface ObjectColumn {
+  name: string;
+  type: string;
+  masked: boolean;
+  tags: Record<string, string>;
+}
+
+export interface ObjectAction {
+  action: string;
+  allowed: boolean;
+  reason: string;
+}
+
+export interface ObjectPage extends CatalogItem {
+  rowFiltered: boolean;
+  columns: ObjectColumn[];
+  classes: string[];
+  maxClass: string;
+  actions: ObjectAction[];
+}
+
+function tagMap(v: unknown): Record<string, string> {
+  return v && typeof v === "object" ? (v as Record<string, string>) : {};
+}
+
+/** One object's page. A hidden object answers 404, exactly like a missing one. */
+export async function objectPage(name: string): Promise<ObjectPage> {
+  const { body } = await getJSON("/v1/catalog/objects/" + encodeURIComponent(name), [200]);
+  const b = body as Record<string, unknown>;
+  if (typeof b.name !== "string" || !Array.isArray(b.columns) || !Array.isArray(b.actions) || !Array.isArray(b.classes)) throw new ApiError(200);
+  return {
+    name: b.name,
+    type: str(b.type),
+    dataClass: str(b.data_class),
+    owner: str(b.owner),
+    comment: str(b.comment),
+    tags: tagMap(b.tags),
+    readable: b.readable === true,
+    rowFiltered: b.row_filtered === true,
+    columns: b.columns.map((c: Record<string, unknown>) => ({ name: str(c.name), type: str(c.type), masked: c.masked === true, tags: tagMap(c.tags) })),
+    classes: b.classes.filter((c): c is string => typeof c === "string"),
+    maxClass: str(b.max_class),
+    actions: b.actions.map((a: Record<string, unknown>) => ({ action: str(a.action), allowed: a.allowed === true, reason: str(a.reason) })),
+  };
+}
+
+/** Changes an object's data class. "review" means the change waits for security. */
+export async function changeClass(csrf: string, object: string, dataClass: string): Promise<"applied" | "review"> {
+  let res: Response;
+  try {
+    res = await fetch("/v1/objects/class", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Ostrog-CSRF": csrf },
+      credentials: "same-origin",
+      body: JSON.stringify({ object, class: dataClass }),
+    });
+  } catch {
+    throw new ApiError(null);
+  }
+  if (res.status === 200) return "applied";
+  if (res.status === 202) return "review";
+  throw new ApiError(res.status);
+}

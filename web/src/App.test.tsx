@@ -4,13 +4,13 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App, BASE } from "./App";
 
-let calls: { path: string; method: string; headers: Record<string, string> }[] = [];
+let calls: { path: string; method: string; headers: Record<string, string>; body: string }[] = [];
 
 function answer(routes: Record<string, { status: number; body: unknown } | "down">) {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (path: string, init?: RequestInit) => {
-      calls.push({ path, method: init?.method ?? "GET", headers: (init?.headers ?? {}) as Record<string, string> });
+      calls.push({ path, method: init?.method ?? "GET", headers: (init?.headers ?? {}) as Record<string, string>, body: typeof init?.body === "string" ? init.body : "" });
       const r = routes[path] ?? routes[path.split("?")[0]];
       if (r === undefined || r === "down") throw new TypeError("network");
       return new Response(r.status === 204 ? null : JSON.stringify(r.body), { status: r.status });
@@ -312,5 +312,133 @@ describe("Catalog", () => {
     window.history.replaceState(null, "", BASE + "catalog");
     render(<App />);
     expect(await screen.findByRole("alert")).toBeTruthy();
+  });
+});
+
+const orders = {
+  name: "tpch.tiny.orders",
+  type: "table",
+  data_class: "internal",
+  owner: "user:alice",
+  comment: "Customer orders",
+  tags: { domain: "sales" },
+  readable: true,
+  row_filtered: true,
+  columns: [
+    { name: "orderkey", type: "bigint" },
+    { name: "clerk", masked: true },
+    { name: "comment", type: "varchar", tags: { pii: "name" } },
+  ],
+  classes: ["public", "internal", "personal", "confidential"],
+  max_class: "personal",
+  actions: [{ action: "change_class", allowed: true }],
+};
+const reader = { ...orders, row_filtered: false, actions: [{ action: "change_class", allowed: false, reason: "needs_modify" }] };
+const ORDERS = "/v1/catalog/objects/tpch.tiny.orders";
+
+/** Opens the object page. The routes returned are the live ones: a test may change them. */
+function openOrders(routes: Record<string, { status: number; body: unknown }>) {
+  const live: Record<string, { status: number; body: unknown }> = { ...up, "/v1/session": alice, ...routes };
+  answer(live);
+  window.history.replaceState(null, "", BASE + "catalog/tpch.tiny.orders");
+  render(<App />);
+  return live;
+}
+
+describe("Allowed actions per object", () => {
+  it("opens an object from the catalog and leads back", async () => {
+    answer({ ...up, "/v1/session": alice, "/v1/catalog/search": { status: 200, body: found }, [ORDERS]: { status: 200, body: orders } });
+    window.history.replaceState(null, "", BASE + "catalog");
+    render(<App />);
+    fireEvent.click(await screen.findByRole("link", { name: "tpch.tiny.orders" }));
+    expect(window.location.pathname).toBe(BASE + "catalog/tpch.tiny.orders");
+    expect(await screen.findByText("Customer orders")).toBeTruthy();
+    fireEvent.click(screen.getByRole("link", { name: "До каталогу" }));
+    expect(window.location.pathname).toBe(BASE + "catalog");
+  });
+
+  it("shows what the object is, and masked columns by name only", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: orders } });
+    expect(await screen.findByRole("heading", { name: "tpch.tiny.orders" })).toBeTruthy();
+    expect(screen.getByText("user:alice")).toBeTruthy();
+    expect(screen.getByText("domain=sales")).toBeTruthy();
+    expect(screen.getByText("дозволено, частину рядків приховано політикою")).toBeTruthy();
+    expect(screen.getByRole("row", { name: /clerk/ }).textContent).toBe("clerkзначення замасковано");
+    expect(screen.getByRole("row", { name: /comment/ }).textContent).toContain("pii=name");
+  });
+
+  it("Scenario: Reader opens an object page - offers no change and says why", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: reader } });
+    expect(await screen.findByText("Щоб змінити клас даних, потрібне право MODIFY на цей об'єкт.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Змінити клас" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Новий клас даних" })).toBeNull();
+  });
+
+  it("Scenario: Owner opens their object - changes the class and sees the new one", async () => {
+    const routes = openOrders({ [ORDERS]: { status: 200, body: orders }, "/v1/objects/class": { status: 200, body: { applied: true } } });
+    const pick = await screen.findByRole("combobox", { name: "Новий клас даних" });
+    const save = screen.getByRole("button", { name: "Змінити клас" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    expect(screen.getByText("Найвищий клас для цієї схеми: personal.")).toBeTruthy();
+    routes[ORDERS] = { status: 200, body: { ...orders, data_class: "personal" } };
+    fireEvent.change(pick, { target: { value: "personal" } });
+    fireEvent.click(save);
+    expect(await screen.findByText("Клас змінено.")).toBeTruthy();
+    const call = calls.find((c) => c.path === "/v1/objects/class");
+    expect(call?.method).toBe("POST");
+    expect(call?.headers["X-Ostrog-CSRF"]).toBe("c-1");
+    expect(JSON.parse(call?.body ?? "{}")).toEqual({ object: "tpch.tiny.orders", class: "personal" });
+    await waitFor(() => expect((screen.getByRole("combobox", { name: "Новий клас даних" }) as HTMLSelectElement).value).toBe("personal"));
+  });
+
+  it("says that lowering a class waits for security", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: orders }, "/v1/objects/class": { status: 202, body: { applied: false } } });
+    fireEvent.change(await screen.findByRole("combobox", { name: "Новий клас даних" }), { target: { value: "public" } });
+    fireEvent.click(screen.getByRole("button", { name: "Змінити клас" }));
+    expect(await screen.findByText(/чекає на схвалення служби безпеки/)).toBeTruthy();
+  });
+
+  it("Scenario: Stale answer - a refused save says so and reloads the allowed actions", async () => {
+    const routes = openOrders({ [ORDERS]: { status: 200, body: orders }, "/v1/objects/class": { status: 403, body: {} } });
+    fireEvent.change(await screen.findByRole("combobox", { name: "Новий клас даних" }), { target: { value: "personal" } });
+    routes[ORDERS] = { status: 200, body: reader };
+    fireEvent.click(screen.getByRole("button", { name: "Змінити клас" }));
+    expect((await screen.findByText(/Змінити клас уже не можна/)).getAttribute("role")).toBe("alert");
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Змінити клас" })).toBeNull());
+    expect(calls.filter((c) => c.path === ORDERS)).toHaveLength(2);
+  });
+
+  it("says so when the service does not accept the class", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: orders }, "/v1/objects/class": { status: 400, body: {} } });
+    fireEvent.change(await screen.findByRole("combobox", { name: "Новий клас даних" }), { target: { value: "confidential" } });
+    fireEvent.click(screen.getByRole("button", { name: "Змінити клас" }));
+    expect(await screen.findByText("Сервіс не прийняв цей клас для цього об'єкта.")).toBeTruthy();
+  });
+
+  it("shows a failed save as an error", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: orders }, "/v1/objects/class": { status: 503, body: {} } });
+    fireEvent.change(await screen.findByRole("combobox", { name: "Новий клас даних" }), { target: { value: "personal" } });
+    fireEvent.click(screen.getByRole("button", { name: "Змінити клас" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("503");
+  });
+
+  it("Scenario: Object without BROWSE - the same page as for an object that does not exist", async () => {
+    openOrders({ [ORDERS]: { status: 404, body: {} } });
+    expect((await screen.findByRole("alert")).textContent).toBe("Такого об'єкта немає або ви не маєте права його бачити.");
+    expect(screen.queryByRole("table")).toBeNull();
+  });
+
+  it("shows another failure as an error, and an answer of the wrong shape too", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: { name: "tpch.tiny.orders" } } });
+    expect(await screen.findByRole("alert")).toBeTruthy();
+  });
+
+  it("asks a person who is not signed in to sign in and come back to the object", async () => {
+    answer({ ...up, "/v1/session": { status: 200, body: { sign_in: true } } });
+    window.history.replaceState(null, "", BASE + "catalog/tpch.tiny.orders");
+    render(<App />);
+    await screen.findByText(/спершу увійдіть/);
+    expect(screen.getAllByRole("link", { name: "Увійти" }).some((a) => a.getAttribute("href") === "/ui/auth/login?return=%2Fui%2Fcatalog%2Ftpch.tiny.orders")).toBe(true);
+    expect(calls.some((c) => c.path.startsWith("/v1/catalog"))).toBe(false);
   });
 });

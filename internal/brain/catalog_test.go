@@ -196,3 +196,109 @@ func TestCatalogWithoutAuditIsRefused(t *testing.T) {
 		t.Fatalf("%+v %v", p, err)
 	}
 }
+
+func actionOf(p ObjectPage, name string) Action {
+	for _, a := range p.Actions {
+		if a.Name == name {
+			return a
+		}
+	}
+	return Action{Name: "(missing)"}
+}
+
+// Requirement: Allowed actions per object. Scenario: Reader opens an object page.
+func TestReaderSeesTheObjectAndNoChangeActions(t *testing.T) {
+	svc, log := catalogService(t)
+	p, err := svc.Object(ctx, staff, "shop.open.orders0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Name != "shop.open.orders0" || p.DataClass != "public" || p.Owner != "user:root" || p.Tags["tier"] != "gold" || p.Comment != "Orders" || p.Readable {
+		t.Fatalf("%+v", p)
+	}
+	if a := actionOf(p, ActionChangeClass); a.Allowed || a.Reason != authz.ReasonNeedsModify {
+		t.Fatalf("a reader is not offered a class change, and is told why: %+v", a)
+	}
+	if len(p.Actions) != 1 {
+		t.Fatalf("only actions that exist are listed: %+v", p.Actions)
+	}
+	if strings.Join(p.Classes, ",") != strings.Join(model.DefaultLadder, ",") {
+		t.Fatalf("classes: %v", p.Classes)
+	}
+	// Columns of an object the person can read are described; of one they cannot, only named.
+	pages, _ := svc.Object(ctx, staff, "shop.open.pages")
+	if !pages.Readable || len(pages.Columns) != 1 || pages.Columns[0].Type != "string" {
+		t.Fatalf("%+v", pages)
+	}
+	recs := records(t, log, audit.Filter{Action: "catalog.object"})
+	if len(recs) != 2 || recs[0].Actor != "user:sam" || recs[0].Object != "shop.open.orders0" || recs[0].Decision != "allow" {
+		t.Fatalf("%+v", recs)
+	}
+}
+
+// Scenario: Owner opens their object.
+func TestOwnerIsOfferedTheClassChange(t *testing.T) {
+	svc, _ := catalogService(t)
+	dora := Caller{Principal: model.Principal{ID: "dora", Kind: model.KindUser, Groups: []string{"staff"}}}
+	p, err := svc.Object(ctx, dora, "shop.docs.manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := actionOf(p, ActionChangeClass); !a.Allowed || a.Reason != "" {
+		t.Fatalf("%+v", a)
+	}
+	// The answer comes from the check the change itself applies.
+	if _, err := svc.Authz.SetClass(dora.Principal, "shop.docs.manual", "internal"); err != nil {
+		t.Fatalf("what the page allows, the action accepts: %v", err)
+	}
+	if _, err := svc.Authz.SetClass(staff.Principal, "shop.docs.manual", "personal"); err == nil {
+		t.Fatal("what the page denies, the action refuses")
+	}
+	// An agent acting for the owner is not a person.
+	agent := Caller{Principal: model.Principal{ID: "bot", Kind: model.KindServicePrincipal, Groups: []string{"staff"}, OnBehalfOf: &dora.Principal}}
+	if p, err := svc.Object(ctx, agent, "shop.docs.manual"); err != nil || actionOf(p, ActionChangeClass).Reason != authz.ReasonNotAPerson {
+		t.Fatalf("%+v %v", p.Actions, err)
+	}
+}
+
+// Scenario: Object without BROWSE.
+func TestHiddenObjectAnswersLikeAMissingOne(t *testing.T) {
+	svc, log := catalogService(t)
+	_, hidden := svc.Object(ctx, staff, "shop.closed.orders1")
+	_, missing := svc.Object(ctx, staff, "shop.closed.nothing")
+	_, invalid := svc.Object(ctx, staff, "not a name")
+	if !errors.Is(hidden, ErrNotFound) || hidden.Error() != missing.Error() || !errors.Is(invalid, ErrNotFound) {
+		t.Fatalf("%v / %v / %v", hidden, missing, invalid)
+	}
+	recs := records(t, log, audit.Filter{Action: "catalog.object"})
+	if len(recs) != 3 || recs[0].Decision != "deny" || recs[2].Object != "(invalid name)" {
+		t.Fatalf("%+v", recs)
+	}
+	_ = log.Close()
+	if _, err := svc.Object(ctx, staff, "shop.open.pages"); !errors.Is(err, ErrAudit) {
+		t.Fatalf("no audit, no page: %v", err)
+	}
+	if _, err := svc.Object(ctx, staff, "shop.closed.orders1"); !errors.Is(err, ErrAudit) {
+		t.Fatalf("no audit, no answer at all: %v", err)
+	}
+}
+
+func TestMaskedColumnsOnTheObjectPage(t *testing.T) {
+	svc, _ := service(t)
+	p, err := svc.Object(ctx, Caller{Principal: hrUser}, "main.hr.candidates")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Readable || len(p.Columns) != 2 {
+		t.Fatalf("%+v", p)
+	}
+	for _, c := range p.Columns {
+		if c.Masked && (c.Type != "" || c.Tags != nil) {
+			t.Fatalf("a masked column is named only: %+v", c)
+		}
+	}
+	svc.Audit = nil
+	if _, err := svc.Object(ctx, Caller{Principal: hrUser}, "main.hr.candidates"); err != nil {
+		t.Fatal(err)
+	}
+}

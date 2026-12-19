@@ -3,6 +3,7 @@
 import { type MouseEvent, useCallback, useEffect, useState } from "react";
 import { ApiError, type ServiceState, type Session, serviceState, session, signInAddress, signOut } from "./api";
 import { CatalogPageView } from "./Catalog";
+import { ObjectPageView } from "./ObjectPage";
 import { type Key, type Lang, initialLang, saveLang, translate } from "./i18n";
 import { Logo } from "./Logo";
 
@@ -140,6 +141,14 @@ function Account({ state, t }: { state: SessionState; t: T }) {
 
 const CATALOG = "catalog";
 
+function safeDecode(part: string): string | null {
+  try {
+    return decodeURIComponent(part);
+  } catch {
+    return null;
+  }
+}
+
 export function App() {
   const [lang, setLang] = useState<Lang>(initialLang);
   const [path, setPath] = useState(currentPath);
@@ -167,6 +176,8 @@ export function App() {
     document.documentElement.lang = lang;
     saveLang(lang);
   }, [lang]);
+
+  const objectName = path.startsWith(CATALOG + "/") && !path.slice(CATALOG.length + 1).includes("/") ? safeDecode(path.slice(CATALOG.length + 1)) : null;
 
   const go = (event: MouseEvent<HTMLAnchorElement>, to: string) => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
@@ -207,13 +218,27 @@ export function App() {
         ) : path === REFUSED ? (
           <RefusedPage t={t} />
         ) : path === CATALOG && signedIn ? (
-          <CatalogPageView t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
-        ) : path === CATALOG && ses?.signIn ? (
+          <CatalogPageView
+            t={t}
+            onError={(error) => <ErrorBox error={error} t={t} />}
+            objectAddress={(name) => BASE + CATALOG + "/" + encodeURIComponent(name)}
+            onOpen={(e, name) => go(e, CATALOG + "/" + encodeURIComponent(name))}
+          />
+        ) : objectName !== null && signedIn && ses?.csrf ? (
+          <ObjectPageView
+            name={objectName}
+            csrf={ses.csrf}
+            t={t}
+            back={BASE + CATALOG}
+            onBack={(e) => go(e, CATALOG)}
+            onError={(error) => <ErrorBox error={error} t={t} />}
+          />
+        ) : (path === CATALOG || objectName !== null) && ses?.signIn ? (
           <section aria-labelledby="page-title">
             <h1 id="page-title">{t("catalog.title")}</h1>
             <p>{t("catalog.signIn")}</p>
             <p>
-              <a href={signInAddress(BASE + CATALOG)}>{t("session.signIn")}</a>
+              <a href={signInAddress(BASE + path)}>{t("session.signIn")}</a>
             </p>
           </section>
         ) : (

@@ -96,9 +96,11 @@ func TestEmbeddedBuildLoadsNothingFromAnotherOrigin(t *testing.T) {
 }
 
 func TestAddressInsideTheInterfaceOpensThePage(t *testing.T) {
-	res := get(t, New(build()), http.MethodGet, "/ui/audit")
-	if res.StatusCode != http.StatusOK || !strings.HasPrefix(res.Header.Get("Content-Type"), "text/html") {
-		t.Fatalf("status %d, type %q", res.StatusCode, res.Header.Get("Content-Type"))
+	for _, path := range []string{"/ui/audit", "/ui/catalog/tpch.tiny.orders"} {
+		res := get(t, New(build()), http.MethodGet, path)
+		if res.StatusCode != http.StatusOK || !strings.HasPrefix(res.Header.Get("Content-Type"), "text/html") {
+			t.Fatalf("%s: status %d, type %q", path, res.StatusCode, res.Header.Get("Content-Type"))
+		}
 	}
 }
 

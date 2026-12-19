@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"fmt"
 	"github.com/sanyaden/ostrog/internal/audit"
 	"github.com/sanyaden/ostrog/internal/config"
 	"github.com/sanyaden/ostrog/internal/model"
@@ -728,5 +729,70 @@ func TestCatalogSearchRoute(t *testing.T) {
 	_ = e.rt.Audit.Close()
 	if code, out, _ := getJSON(t, http.DefaultClient, "GET", base+"/v1/catalog/search", bob); code != http.StatusServiceUnavailable || out["items"] != nil {
 		t.Fatalf("%d %v", code, out)
+	}
+}
+
+// Requirement: Allowed actions per object, over HTTP. Scenarios: reader, owner, stale
+// answer, object without BROWSE.
+func TestObjectPageRoute(t *testing.T) {
+	p := testenv.NewOIDCProvider(t)
+	e, _ := signInEnv(t, p, "")
+	base := e.srv.URL
+	as := func(user string) map[string]string {
+		return map[string]string{"Authorization": "Bearer " + p.Token(t, map[string]any{"sub": "u-" + user, "preferred_username": user})}
+	}
+	action := func(out map[string]any) map[string]any { return out["actions"].([]any)[0].(map[string]any) }
+
+	if code, _, _ := getJSON(t, http.DefaultClient, "GET", base+"/v1/catalog/objects/tpch.tiny.orders", nil); code != http.StatusUnauthorized {
+		t.Fatalf("nobody signed in: %d", code)
+	}
+	code, out, _ := getJSON(t, http.DefaultClient, "GET", base+"/v1/catalog/objects/tpch.tiny.orders", as("bob"))
+	if code != 200 || out["name"] != "tpch.tiny.orders" || out["owner"] != "user:alice" || len(out["columns"].([]any)) == 0 || len(out["classes"].([]any)) < 3 {
+		t.Fatalf("%d %v", code, out)
+	}
+	if a := action(out); a["action"] != "change_class" || a["allowed"] != false || a["reason"] != "needs_modify" {
+		t.Fatalf("a reader: %v", a)
+	}
+	// A person with no grants, a missing object and a malformed name all look the same.
+	var answers []string
+	for _, c := range []struct{ user, object string }{{"mallory", "tpch.tiny.orders"}, {"bob", "tpch.tiny.missing"}, {"bob", "x"}} {
+		code, out, _ := getJSON(t, http.DefaultClient, "GET", base+"/v1/catalog/objects/"+c.object, as(c.user))
+		answers = append(answers, fmt.Sprint(code, out))
+	}
+	if answers[0] != answers[1] || answers[1] != answers[2] || !strings.HasPrefix(answers[0], "404 ") {
+		t.Fatalf("%v", answers)
+	}
+	// The owner is offered the change, and it works.
+	_, out, _ = getJSON(t, http.DefaultClient, "GET", base+"/v1/catalog/objects/tpch.tiny.orders", as("alice"))
+	if a := action(out); a["allowed"] != true || a["reason"] != nil {
+		t.Fatalf("the owner: %v", a)
+	}
+	// Stale answer: dave is made owner, loads the page, then loses the object before saving.
+	if err := e.rt.Grants.TransferOwnership(mustUser(t, e, "alice"), "tpch.tiny.orders", "user:dave"); err != nil {
+		t.Fatal(err)
+	}
+	_, out, _ = getJSON(t, http.DefaultClient, "GET", base+"/v1/catalog/objects/tpch.tiny.orders", as("dave"))
+	if action(out)["allowed"] != true {
+		t.Fatalf("dave owns it now: %v", out["actions"])
+	}
+	if err := e.rt.Grants.TransferOwnership(mustUser(t, e, "dave"), "tpch.tiny.orders", "user:carol"); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := e.do("POST", "/v1/objects/class", as("dave")["Authorization"][7:], `{"object":"tpch.tiny.orders","class":"personal"}`); code != http.StatusForbidden {
+		t.Fatalf("the save is checked again and refused: %d", code)
+	}
+	if recs := e.audit(audit.Filter{Action: "object.class_change_refused"}); len(recs) != 1 || recs[0].Actor != "user:dave" || recs[0].Object != "tpch.tiny.orders" || recs[0].Decision != "deny" {
+		t.Fatalf("the refused save is recorded: %+v", recs)
+	}
+	_, out, _ = getJSON(t, http.DefaultClient, "GET", base+"/v1/catalog/objects/tpch.tiny.orders", as("dave"))
+	if action(out)["allowed"] != false {
+		t.Fatal("the reloaded page no longer offers the change")
+	}
+	if res, _ := e.rt.Objects.Get("tpch.tiny.orders"); res.DataClass != "internal" {
+		t.Fatalf("nothing changed: %s", res.DataClass)
+	}
+	_ = e.rt.Audit.Close()
+	if code, _, _ := getJSON(t, http.DefaultClient, "GET", base+"/v1/catalog/objects/tpch.tiny.orders", as("bob")); code != http.StatusServiceUnavailable {
+		t.Fatalf("no audit, no page: %d", code)
 	}
 }
