@@ -133,6 +133,22 @@ func (a *Authorizer) MayChangeClass(p model.Principal, name string) (bool, strin
 	return true, ""
 }
 
+// MayEdit reports whether p may change the object's description and tags, and if not,
+// why. It is the check Edit itself applies, and the same one a class change needs.
+func (a *Authorizer) MayEdit(p model.Principal, name string) (bool, string) {
+	return a.MayChangeClass(p, name)
+}
+
+// Edit changes an object's description and tags on behalf of p, who must hold MODIFY on
+// it. A nil comment or nil tags leaves that part as it is. It reports whether anything
+// changed.
+func (a *Authorizer) Edit(p model.Principal, name string, comment *string, newTags map[string]string) (bool, error) {
+	if ok, _ := a.MayEdit(p, name); !ok {
+		return false, ErrForbidden
+	}
+	return a.Objects.Edit(p, name, comment, newTags)
+}
+
 // SetClass changes an object's data class on behalf of p, who must hold MODIFY on it
 // (or own it). Raising applies at once; lowering opens a review unless p is in the
 // security group. An agent may not change classes.

@@ -207,8 +207,13 @@ type Action struct {
 	Reason  string `json:"reason,omitempty"` // why not, when denied
 }
 
-// ActionChangeClass is changing an object's data class.
-const ActionChangeClass = "change_class"
+// The actions that exist.
+const (
+	ActionChangeClass     = "change_class"
+	ActionEditDescription = "edit_description"
+	ActionChangeTags      = "change_tags"
+	ActionSeeHistory      = "see_history"
+)
 
 // ObjectPage is everything the interface shows about one object.
 type ObjectPage struct {
@@ -220,6 +225,8 @@ type ObjectPage struct {
 	Classes  []string `json:"classes"`
 	MaxClass string   `json:"max_class,omitempty"`
 	Actions  []Action `json:"actions"`
+	// TagDictionary lists the governed tags a person may choose from: key to values.
+	TagDictionary map[string][]string `json:"tag_dictionary"`
 }
 
 // Object returns the page of one object the person holds BROWSE on. An object they may
@@ -282,7 +289,14 @@ func (s *Service) Object(ctx context.Context, c Caller, name string) (ObjectPage
 		page.Columns = append(page.Columns, oc)
 	}
 	allowed, reason := s.Authz.MayChangeClass(c.Principal, res.Name)
-	page.Actions = []Action{{Name: ActionChangeClass, Allowed: allowed, Reason: reason}}
+	edit, why := s.Authz.MayEdit(c.Principal, res.Name)
+	page.Actions = []Action{
+		{Name: ActionEditDescription, Allowed: edit, Reason: why},
+		{Name: ActionChangeTags, Allowed: edit, Reason: why},
+		{Name: ActionChangeClass, Allowed: allowed, Reason: reason},
+		{Name: ActionSeeHistory, Allowed: true}, // whoever may browse the object may see its history
+	}
+	page.TagDictionary = s.Authz.Objects.TagDictionary()
 	if err := record(res.Name, "allow"); err != nil {
 		return ObjectPage{}, err
 	}

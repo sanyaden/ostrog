@@ -183,6 +183,8 @@ export interface ObjectPage extends CatalogItem {
   classes: string[];
   maxClass: string;
   actions: ObjectAction[];
+  /** The governed tags a person may choose from: key to allowed values. */
+  tagDictionary: Record<string, string[]>;
 }
 
 function tagMap(v: unknown): Record<string, string> {
@@ -207,6 +209,7 @@ export async function objectPage(name: string): Promise<ObjectPage> {
     classes: b.classes.filter((c): c is string => typeof c === "string"),
     maxClass: str(b.max_class),
     actions: b.actions.map((a: Record<string, unknown>) => ({ action: str(a.action), allowed: a.allowed === true, reason: str(a.reason) })),
+    tagDictionary: b.tag_dictionary && typeof b.tag_dictionary === "object" ? (b.tag_dictionary as Record<string, string[]>) : {},
   };
 }
 
@@ -226,4 +229,63 @@ export async function changeClass(csrf: string, object: string, dataClass: strin
   if (res.status === 200) return "applied";
   if (res.status === 202) return "review";
   throw new ApiError(res.status);
+}
+
+async function post(path: string, csrf: string, body: unknown): Promise<Response> {
+  try {
+    return await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Ostrog-CSRF": csrf },
+      credentials: "same-origin",
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new ApiError(null);
+  }
+}
+
+/** Saves a description, tags, or both. "same" means the save changed nothing. */
+export async function editObject(csrf: string, object: string, change: { description?: string; tags?: Record<string, string> }): Promise<"changed" | "same"> {
+  const res = await post("/v1/objects/edit", csrf, { object, ...change });
+  if (res.status !== 200) throw new ApiError(res.status);
+  try {
+    const b = (await res.json()) as Record<string, unknown>;
+    return b.changed === true ? "changed" : "same";
+  } catch {
+    throw new ApiError(res.status);
+  }
+}
+
+/** One field of a version: its value before and after. null means "not there". */
+export interface FieldChange {
+  field: string;
+  old: string | null;
+  new: string | null;
+}
+
+export interface ObjectVersion {
+  number: string;
+  time: string;
+  actor: string;
+  changes: FieldChange[];
+}
+
+function changeList(v: unknown): FieldChange[] {
+  if (!Array.isArray(v)) throw new ApiError(200);
+  return v.map((c: Record<string, unknown>) => ({ field: str(c.field), old: typeof c.old === "string" ? c.old : null, new: typeof c.new === "string" ? c.new : null }));
+}
+
+/** The object's versions, oldest first. The starting state, 1.0, is not in the list. */
+export async function objectVersions(name: string): Promise<ObjectVersion[]> {
+  const { body } = await getJSON("/v1/catalog/objects/" + encodeURIComponent(name) + "/versions", [200]);
+  const list = (body as Record<string, unknown>).versions;
+  if (!Array.isArray(list)) throw new ApiError(200);
+  return list.map((v: Record<string, unknown>) => ({ number: str(v.number), time: str(v.time), actor: str(v.actor), changes: changeList(v.changes) }));
+}
+
+/** Every field that differs between two versions, once, with both values. */
+export async function compareVersions(name: string, from: string, to: string): Promise<FieldChange[]> {
+  const q = new URLSearchParams({ from, to }).toString();
+  const { body } = await getJSON("/v1/catalog/objects/" + encodeURIComponent(name) + "/versions/compare?" + q, [200]);
+  return changeList((body as Record<string, unknown>).changes);
 }

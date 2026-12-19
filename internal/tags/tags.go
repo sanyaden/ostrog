@@ -2,6 +2,8 @@
 package tags
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sort"
@@ -29,7 +31,30 @@ type Config struct {
 }
 
 // Event is a change the audit log should record.
-type Event struct{ Action, Actor, Object, Detail string }
+type Event struct {
+	Action, Actor, Object, Detail string
+	// RequestID ties the audit record of a change to its stored version.
+	RequestID string
+	// Changes lists the fields an accepted change touches, with old and new values.
+	Changes []FieldChange
+}
+
+// FieldChange is one field of an accepted change. Old is nil when the field was added,
+// New is nil when it was removed.
+type FieldChange struct {
+	Field    string
+	Old, New *string
+}
+
+// Fields a change can name. A tag is FieldTagPrefix followed by its key.
+const (
+	FieldDescription = "description"
+	FieldClass       = "data_class"
+	FieldTagPrefix   = "tag:"
+)
+
+// ErrNotStored is returned when an accepted change could not be stored. Nothing changed.
+var ErrNotStored = errors.New("the change could not be stored; nothing was changed")
 
 // Review is a pending request to lower a data class.
 type Review struct {
@@ -49,6 +74,182 @@ type Registry struct {
 	reviews map[int]Review
 	nextID  int
 	onEvent func(Event)
+	// persist, when set, stores an accepted change before it takes effect. An error
+	// refuses the change.
+	persist func(Event) error
+	// stored holds, per object and field, the value of the latest stored change. It is
+	// applied over whatever a registration brings.
+	stored map[string]map[string]*string
+}
+
+// PersistWith makes the registry store every accepted change with f before applying it.
+func (r *Registry) PersistWith(f func(Event) error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.persist = f
+}
+
+func str(s string) *string { return &s }
+
+func requestID() string {
+	b := make([]byte, 12)
+	if _, err := rand.Read(b); err != nil {
+		panic(err) // the system's random source is broken; nothing sensible can continue
+	}
+	return hex.EncodeToString(b)
+}
+
+// commitLocked stores an accepted change, if a store is set. The caller applies the
+// change only when this returns nil.
+func (r *Registry) commitLocked(e Event) error {
+	if r.persist == nil {
+		return nil
+	}
+	if err := r.persist(e); err != nil {
+		return fmt.Errorf("%w: %w", ErrNotStored, err)
+	}
+	r.rememberLocked(e.Object, e.Changes)
+	return nil
+}
+
+func (r *Registry) rememberLocked(object string, changes []FieldChange) {
+	if r.stored == nil {
+		r.stored = map[string]map[string]*string{}
+	}
+	if r.stored[object] == nil {
+		r.stored[object] = map[string]*string{}
+	}
+	for _, c := range changes {
+		r.stored[object][c.Field] = c.New
+	}
+}
+
+// overlayLocked brings an object to the state of its stored changes.
+func (r *Registry) overlayLocked(o *model.Resource) {
+	for field, v := range r.stored[o.Name] {
+		switch {
+		case field == FieldDescription:
+			o.Comment = ""
+			if v != nil {
+				o.Comment = *v
+			}
+		case field == FieldClass:
+			if v != nil && r.cfg.Classes.Check(*v) == nil {
+				o.DataClass = *v
+			}
+		case strings.HasPrefix(field, FieldTagPrefix):
+			key := strings.TrimPrefix(field, FieldTagPrefix)
+			if v == nil {
+				delete(o.Tags, key)
+			} else {
+				if o.Tags == nil {
+					o.Tags = map[string]string{}
+				}
+				o.Tags[key] = *v
+			}
+		}
+	}
+}
+
+// ApplyStored takes changes read from the store, in the order they were stored, and
+// brings the registered objects to their state. Objects registered later get it too.
+// It records no events: these changes were recorded when they were accepted.
+func (r *Registry) ApplyStored(object string, changes []FieldChange) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rememberLocked(object, changes)
+	if o, ok := r.objects[object]; ok {
+		r.overlayLocked(o)
+	}
+}
+
+// Edit changes an object's description and tags. A nil comment or nil tags leaves that
+// part as it is; tags, when given, replace the object's tags and must come from the
+// dictionary. It reports whether anything changed. The caller is responsible for
+// checking that by may modify the object.
+func (r *Registry) Edit(by model.Principal, name string, comment *string, newTags map[string]string) (bool, error) {
+	if newTags != nil {
+		if err := r.ValidateTags(newTags); err != nil {
+			return false, err
+		}
+	}
+	if comment != nil && len(*comment) > MaxDescription {
+		return false, fmt.Errorf("a description is at most %d characters", MaxDescription)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	o, ok := r.objects[name]
+	if !ok {
+		return false, fmt.Errorf("unknown object %q", name)
+	}
+	var changes []FieldChange
+	if comment != nil && *comment != o.Comment {
+		c := FieldChange{Field: FieldDescription, New: comment}
+		if o.Comment != "" {
+			c.Old = str(o.Comment)
+		}
+		if *comment == "" {
+			c.New = nil
+		}
+		changes = append(changes, c)
+	}
+	if newTags != nil {
+		keys := map[string]bool{}
+		for k := range o.Tags {
+			keys[k] = true
+		}
+		for k := range newTags {
+			keys[k] = true
+		}
+		sorted := make([]string, 0, len(keys))
+		for k := range keys {
+			sorted = append(sorted, k)
+		}
+		sort.Strings(sorted)
+		for _, k := range sorted {
+			old, had := o.Tags[k]
+			now, has := newTags[k]
+			switch {
+			case had && !has:
+				changes = append(changes, FieldChange{Field: FieldTagPrefix + k, Old: str(old)})
+			case !had && has:
+				changes = append(changes, FieldChange{Field: FieldTagPrefix + k, New: str(now)})
+			case old != now:
+				changes = append(changes, FieldChange{Field: FieldTagPrefix + k, Old: str(old), New: str(now)})
+			}
+		}
+	}
+	if len(changes) == 0 {
+		return false, nil // a save that changes nothing is not a change
+	}
+	e := Event{Action: "object.edit", Actor: by.Ref(), Object: name, RequestID: requestID(), Changes: changes}
+	fields := make([]string, len(changes))
+	for i, c := range changes {
+		fields[i] = c.Field
+	}
+	e.Detail = strings.Join(fields, ", ")
+	if err := r.commitLocked(e); err != nil {
+		return false, err
+	}
+	r.rememberLocked(name, changes)
+	r.overlayLocked(o)
+	r.onEvent(e)
+	return true, nil
+}
+
+// MaxDescription bounds an object's description.
+const MaxDescription = 4000
+
+// TagDictionary returns the governed tags: every key with its allowed values, sorted.
+func (r *Registry) TagDictionary() map[string][]string {
+	out := map[string][]string{}
+	for k, vals := range r.dict {
+		for v := range vals {
+			out[k] = append(out[k], v)
+		}
+		sort.Strings(out[k])
+	}
+	return out
 }
 
 // ErrNoClass is returned when an object is registered without a data class.
@@ -185,6 +386,7 @@ func (r *Registry) Register(res model.Resource) (model.Resource, error) {
 		cp.DataClass = old.DataClass
 	}
 	r.objects[res.Name] = &cp
+	r.overlayLocked(&cp) // stored changes win over what a registration brings
 	out := cp.Clone()
 	r.mu.Unlock()
 	detail := "class " + out.DataClass
@@ -246,8 +448,13 @@ func (r *Registry) SetClass(by model.Principal, name, class string) (*Review, er
 		return nil, nil
 	}
 	if r.cfg.Classes.Rank(class) > r.cfg.Classes.Rank(from) || by.InGroup(r.cfg.SecurityGroup) {
+		e := Event{Action: "object.class_change", Actor: by.Ref(), Object: name, Detail: from + " -> " + class, RequestID: requestID(),
+			Changes: []FieldChange{{Field: FieldClass, Old: str(from), New: str(class)}}}
+		if err := r.commitLocked(e); err != nil {
+			return nil, err
+		}
 		o.DataClass = class
-		r.onEvent(Event{Action: "object.class_change", Actor: by.Ref(), Object: name, Detail: from + " -> " + class})
+		r.onEvent(e)
 		return nil, nil
 	}
 	rv := Review{ID: r.nextID, Object: name, From: from, To: class, Requester: by.Ref()}
@@ -278,8 +485,14 @@ func (r *Registry) Approve(by model.Principal, id int) error {
 	if o.DataClass != rv.From {
 		return fmt.Errorf("review %d is stale: class of %s is now %s, not %s", id, rv.Object, o.DataClass, rv.From)
 	}
+	e := Event{Action: "object.class_change", Actor: by.Ref(), Object: rv.Object, Detail: rv.From + " -> " + rv.To + " (review " + fmt.Sprint(id) + ")",
+		RequestID: requestID(), Changes: []FieldChange{{Field: FieldClass, Old: str(rv.From), New: str(rv.To)}}}
+	if err := r.commitLocked(e); err != nil {
+		r.reviews[id] = rv // the review stays open: nothing was decided
+		return err
+	}
 	o.DataClass = rv.To
-	r.onEvent(Event{Action: "object.class_change", Actor: by.Ref(), Object: rv.Object, Detail: rv.From + " -> " + rv.To + " (review " + fmt.Sprint(id) + ")"})
+	r.onEvent(e)
 	return nil
 }
 

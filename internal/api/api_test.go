@@ -741,7 +741,15 @@ func TestObjectPageRoute(t *testing.T) {
 	as := func(user string) map[string]string {
 		return map[string]string{"Authorization": "Bearer " + p.Token(t, map[string]any{"sub": "u-" + user, "preferred_username": user})}
 	}
-	action := func(out map[string]any) map[string]any { return out["actions"].([]any)[0].(map[string]any) }
+	action := func(out map[string]any) map[string]any {
+		for _, a := range out["actions"].([]any) {
+			if m := a.(map[string]any); m["action"] == "change_class" {
+				return m
+			}
+		}
+		t.Fatalf("no class action in %v", out["actions"])
+		return nil
+	}
 
 	if code, _, _ := getJSON(t, http.DefaultClient, "GET", base+"/v1/catalog/objects/tpch.tiny.orders", nil); code != http.StatusUnauthorized {
 		t.Fatalf("nobody signed in: %d", code)
@@ -794,5 +802,114 @@ func TestObjectPageRoute(t *testing.T) {
 	_ = e.rt.Audit.Close()
 	if code, _, _ := getJSON(t, http.DefaultClient, "GET", base+"/v1/catalog/objects/tpch.tiny.orders", as("bob")); code != http.StatusServiceUnavailable {
 		t.Fatalf("no audit, no page: %d", code)
+	}
+}
+
+// Requirements: Editing a description and tags; Version history of an object.
+func TestEditAndVersionHistoryRoutes(t *testing.T) {
+	p := testenv.NewOIDCProvider(t)
+	e, _ := signInEnv(t, p, "")
+	tok := func(user string) string {
+		return p.Token(t, map[string]any{"sub": "u-" + user, "preferred_username": user})
+	}
+	alice, bob := tok("alice"), tok("bob")
+	const obj = "tpch.tiny.orders"
+
+	// Scenario: No MODIFY - refused and recorded, exactly as for an object that does not exist.
+	for _, o := range []string{obj, "tpch.tiny.missing"} {
+		if code, _ := e.do("POST", "/v1/objects/edit", bob, `{"object":"`+o+`","description":"x"}`); code != http.StatusForbidden {
+			t.Errorf("%s: %d", o, code)
+		}
+	}
+	if recs := e.audit(audit.Filter{Action: "object.edit_refused"}); len(recs) != 2 || recs[0].Actor != "user:bob" || recs[0].Decision != "deny" {
+		t.Fatalf("%+v", recs)
+	}
+	// Scenario: Description edited.
+	code, out := e.do("POST", "/v1/objects/edit", alice, `{"object":"`+obj+`","description":"Orders of customers","tags":{"domain":"sales"}}`)
+	if code != 200 || out["changed"] != true {
+		t.Fatalf("%d %v", code, out)
+	}
+	// Scenario: Nothing changed.
+	if code, out := e.do("POST", "/v1/objects/edit", alice, `{"object":"`+obj+`","description":"Orders of customers"}`); code != 200 || out["changed"] != false {
+		t.Fatalf("%d %v", code, out)
+	}
+	// Scenario: Tag outside the dictionary; and malformed saves.
+	for name, body := range map[string]string{"tag": `{"object":"` + obj + `","tags":{"colour":"red"}}`, "nothing": `{"object":"` + obj + `"}`, "junk": `[`} {
+		if code, _ := e.do("POST", "/v1/objects/edit", alice, body); code != http.StatusBadRequest {
+			t.Errorf("%s: %d", name, code)
+		}
+	}
+	// Scenario: Class raised - a major version with the audit record's request id.
+	if code, _ := e.do("POST", "/v1/objects/class", alice, `{"object":"`+obj+`","class":"personal"}`); code != 200 {
+		t.Fatalf("raise: %d", code)
+	}
+	// Anyone who holds BROWSE lists the versions.
+	code, out = e.do("GET", "/v1/catalog/objects/"+obj+"/versions", bob, "")
+	vs, _ := out["versions"].([]any)
+	if code != 200 || len(vs) != 2 {
+		t.Fatalf("%d %v", code, out)
+	}
+	v1, v2 := vs[0].(map[string]any), vs[1].(map[string]any)
+	if v1["number"] != "1.1" || v1["actor"] != "user:alice" || v1["time"] == "" || len(v1["changes"].([]any)) != 2 || v2["number"] != "2.0" {
+		t.Fatalf("%v / %v", v1, v2)
+	}
+	change := v1["changes"].([]any)[0].(map[string]any)
+	if change["field"] != "description" || change["old"] != "Customer orders" || change["new"] != "Orders of customers" {
+		t.Fatalf("the version shows the field, the old text and the new text: %v", change)
+	}
+	recs := e.audit(audit.Filter{Action: "object.class_change"})
+	if len(recs) != 1 || recs[0].RequestID == "" || recs[0].RequestID != v2["request_id"] {
+		t.Fatalf("%+v vs %v", recs, v2["request_id"])
+	}
+	// Scenario: Compare.
+	code, out = e.do("GET", "/v1/catalog/objects/"+obj+"/versions/compare?from=1.0&to=2.0", bob, "")
+	if code != 200 || len(out["changes"].([]any)) != 3 {
+		t.Fatalf("description, tag and class differ, each listed once: %d %v", code, out)
+	}
+	if code, _ := e.do("GET", "/v1/catalog/objects/"+obj+"/versions/compare?from=1.0&to=7.7", bob, ""); code != http.StatusBadRequest {
+		t.Fatalf("%d", code)
+	}
+	// Without BROWSE the history answers like a missing object.
+	mallory := tok("mallory")
+	for _, path := range []string{"/versions", "/versions/compare?from=1.0&to=2.0"} {
+		a, _ := e.do("GET", "/v1/catalog/objects/"+obj+path, mallory, "")
+		b, _ := e.do("GET", "/v1/catalog/objects/tpch.tiny.missing"+path, bob, "")
+		if a != http.StatusNotFound || b != http.StatusNotFound {
+			t.Errorf("%s: %d %d", path, a, b)
+		}
+	}
+	// Scenario: Attempt to rewrite history.
+	for _, c := range [][2]string{{"DELETE", "/versions"}, {"PUT", "/versions/1.1"}, {"POST", "/versions"}, {"PATCH", "/versions/2.0/changes"}} {
+		if code, _ := e.do(c[0], "/v1/catalog/objects/"+obj+c[1], alice, `{}`); code != http.StatusMethodNotAllowed {
+			t.Errorf("%v: %d", c, code)
+		}
+	}
+	if code, _ := e.do("DELETE", "/v1/catalog/objects/bad name/versions", "", ""); code != http.StatusMethodNotAllowed {
+		t.Fatalf("%d", code)
+	}
+	attempts := e.audit(audit.Filter{Action: "object.version_modify_attempt"})
+	if len(attempts) != 5 || attempts[0].Actor != "user:alice" || attempts[0].Object != obj || attempts[4].Actor != "anonymous" || attempts[4].Object != "(invalid name)" {
+		t.Fatalf("%+v", attempts)
+	}
+	if code, out := e.do("GET", "/v1/catalog/objects/"+obj+"/versions", bob, ""); code != 200 || len(out["versions"].([]any)) != 2 {
+		t.Fatal("the history is unchanged")
+	}
+	// The object page offers the new actions to the owner.
+	_, page := e.do("GET", "/v1/catalog/objects/"+obj, alice, "")
+	if len(page["actions"].([]any)) != 4 || page["tag_dictionary"] == nil || page["comment"] != "Orders of customers" {
+		t.Fatalf("%v", page)
+	}
+	// The store cannot be written: saves are refused and the history is unavailable.
+	_ = e.rt.Audit.Close()
+	if code, _ := e.do("POST", "/v1/objects/edit", alice, `{"object":"`+obj+`","description":"y"}`); code != http.StatusServiceUnavailable {
+		t.Fatalf("edit: %d", code)
+	}
+	if code, _ := e.do("POST", "/v1/objects/class", alice, `{"object":"`+obj+`","class":"confidential"}`); code != http.StatusServiceUnavailable {
+		t.Fatalf("class: %d", code)
+	}
+	for _, path := range []string{"/versions", "/versions/compare?from=1.0&to=2.0"} {
+		if code, _ := e.do("GET", "/v1/catalog/objects/"+obj+path, bob, ""); code != http.StatusServiceUnavailable {
+			t.Errorf("%s: %d", path, code)
+		}
 	}
 }

@@ -18,7 +18,7 @@ Open-source Unity Catalog gives you the catalog core: catalogs, schemas, Delta a
 - an append-only, hash-chained audit log of every decision, in a file or in PostgreSQL;
 - Prometheus metrics for operating it;
 - an MCP server, so AI agents search and query only what the user they act for may see;
-- a web interface served by the same binary; today it signs people in, lets them search the catalog, open an object and change its data class, and shows the service state; the other screens are on the [roadmap](#web-interface);
+- a web interface served by the same binary; today it signs people in, lets them search the catalog, open an object, edit its description, tags and data class and see its version history, and shows the service state; the other screens are on the [roadmap](#web-interface);
 - a connector registry with an owner, a data class and a retention period for every source.
 
 **Status: early.** The MVP below is implemented and tested, including against real Unity Catalog and Trino, and it has not run in production yet. [Roadmap to production](#roadmap-to-production) says what is in place and what is still ahead.
@@ -61,10 +61,11 @@ Every decision on both paths, and every MCP call, is written to the audit log fi
 
 | Part | What it does | What it keeps |
 | --- | --- | --- |
-| Policy service and API, port 8181 | Answers Trino's access-control calls, serves the admin and security API and the web interface | Grants, classes, tags and policies, read from the governance files into memory at start and on reload |
+| Policy service and API, port 8181 | Answers Trino's access-control calls, serves the admin and security API and the web interface | Grants, classes, tags and policies, read from the governance files into memory at start and on reload, with the stored changes applied on top: for a field that was changed through the API, the stored value wins over the file |
 | Credential guard, port 8082 | Stands in front of Unity Catalog for every engine that is not the gateway | A map of table and volume ids it has seen, in memory |
 | MCP server, port 8090 | Gives agents search, object lookup and governed queries | Nothing of its own: it calls the same decision code and runs queries through Trino as the user |
 | Audit log | One hash-chained record per decision, written before the decision takes effect | A SQLite file, or PostgreSQL when several processes share the log |
+| Versions of objects | Every accepted change to a description, tags or a data class, numbered, with who made it and when. A change is stored before it takes effect; if it cannot be stored, it is refused | A table in the same database as the audit log |
 | Identity directory | Knows which people are active, their groups and attributes, and every service principal with its owner | In memory, from `directory.yaml` or synced from SCIM |
 
 All of it is one Go binary and one process. It needs no database of its own unless you put the audit log in PostgreSQL. Unity Catalog, Trino, the identity provider and the storage are separate services that Ostrog talks to and does not replace.
@@ -274,7 +275,7 @@ ostrog mcp-stdio -config ostrog.yaml -agent A -user U
 ostrog healthcheck                                  for container health checks
 ```
 
-API on port 8181: `POST /v1/decisions`, `GET /v1/credentials/check`, `POST /v1/policies/validate`, `POST /v1/policies/reload`, `POST /v1/identity/sync`, `POST /v1/catalog/discover`, `POST /v1/tokens` (admin token); `GET /v1/audit`, `GET /v1/audit/verify`, `GET /v1/reviews`, `POST /v1/reviews/{id}/approve` (a user in the security group); `POST /v1/objects/class` (a user with MODIFY on the object); `GET /v1/catalog/search` (any signed-in user: the objects they hold BROWSE on, with filter counts); `GET /v1/catalog/objects/{name}` (the same: one object's page with the actions this person is allowed); `GET /v1/session` (anyone: whether sign-in is offered and who is signed in); `GET /healthz`, `GET /readyz`, `GET /metrics`. Sign-in to the web interface, when configured: `GET /ui/auth/login`, `GET /ui/auth/callback`, `POST /ui/auth/logout`.
+API on port 8181: `POST /v1/decisions`, `GET /v1/credentials/check`, `POST /v1/policies/validate`, `POST /v1/policies/reload`, `POST /v1/identity/sync`, `POST /v1/catalog/discover`, `POST /v1/tokens` (admin token); `GET /v1/audit`, `GET /v1/audit/verify`, `GET /v1/reviews`, `POST /v1/reviews/{id}/approve` (a user in the security group); `POST /v1/objects/class` and `POST /v1/objects/edit` (a user with MODIFY on the object: the data class, and the description and tags); `GET /v1/catalog/search` (any signed-in user: the objects they hold BROWSE on, with filter counts); `GET /v1/catalog/objects/{name}` (the same: one object's page with the actions this person is allowed), with `/versions` and `/versions/compare?from=1.0&to=2.1` for its history; `GET /v1/session` (anyone: whether sign-in is offered and who is signed in); `GET /healthz`, `GET /readyz`, `GET /metrics`. Sign-in to the web interface, when configured: `GET /ui/auth/login`, `GET /ui/auth/callback`, `POST /ui/auth/logout`.
 
 ## Tests and checks
 
@@ -362,7 +363,7 @@ scrape_configs:
 | Append-only | Triggers refuse `UPDATE` and `DELETE` | Triggers refuse `UPDATE`, `DELETE` and `TRUNCATE`, and the service can run as a role that cannot remove them |
 | Verify | `ostrog audit-verify -db FILE` | `ostrog audit-verify -postgres-dsn-env ENV_NAME` |
 
-For PostgreSQL, keep owning the table and writing to it apart. Let an owner role create the table once (start ostrog as that role, or run `audit-verify`), then run the service as a role that holds only `USAGE` on the schema and `SELECT, INSERT` on `audit`. When the table and its triggers exist, ostrog changes nothing in the schema, so that role is enough, and it cannot update, delete or truncate records or drop the triggers. The local stack keeps the audit log in PostgreSQL; see [`deploy/postgres/init`](deploy/postgres/init).
+For PostgreSQL, keep owning the table and writing to it apart. Let an owner role create the table once (start ostrog as that role, or run `audit-verify`), then run the service as a role that holds only `USAGE` on the schema and `SELECT, INSERT` on `audit` and on `object_versions`, the table beside it that keeps accepted changes to objects. When the table and its triggers exist, ostrog changes nothing in the schema, so that role is enough, and it cannot update, delete or truncate records or drop the triggers. The local stack keeps the audit log in PostgreSQL; see [`deploy/postgres/init`](deploy/postgres/init).
 
 Whichever storage you use, a database administrator can still rewrite history, and nobody can see from the chain alone that its newest records were cut off. The hash chain makes a rewrite detectable only against a head you kept elsewhere: export the head that `audit-verify` prints, on a schedule, to a system the database's administrators do not control.
 
@@ -374,14 +375,15 @@ With the audit log in PostgreSQL, several ostrog processes can run from the same
 | --- | --- |
 | The audit log: one chain, written and read by all of them | Tokens issued by `POST /v1/tokens`: a token works only on the process that issued it |
 | Access tokens of the identity provider: every process validates them by itself | Sessions of the web interface, and people created at first sign-in: each process has its own |
-| Grants, classes, policies and connectors, as long as every process reads the same files | A class changed through the API and a pending review: only the process that took the call knows them, and they are gone when it restarts |
+| Grants, classes, policies and connectors, as long as every process reads the same files | A pending review of a class lowering: only the process that took the call knows it, and it is gone when that process restarts |
+| Descriptions, tags and classes changed through the API or the interface: stored as versions beside the audit log; every process picks them up within five seconds | |
 | The identity provider and Unity Catalog | Identity sync and table discovery: each process runs its own, so for up to one interval two processes can answer differently |
 | | The guard's map of table and volume ids: a client has to look an object up and ask for its credentials through the same process |
 
 What this gives you now:
 
 - **An audit log that outlives the host**, and a second process that can take over, or run alongside, without forking or losing the chain.
-- **Trino's access-control calls can be spread over several processes**, if classes are changed in the files and not through the API. A class raised through the API on one process is unknown to the others, and they keep deciding by the old one.
+- **Trino's access-control calls can be spread over several processes.** A class changed through the API on one process reaches the others within five seconds; until then they decide by the old one, so raise a class before the data that needs it arrives, not after.
 - **The guard, MCP and the security API need each caller pinned to one process** when callers use Ostrog's own tokens. A process that has not issued a token or seen an id refuses the request; it does not let it through. With provider tokens, MCP and the security API accept a caller on any process; class changes, reviews and the guard's ids are still per process.
 
 There is no leader election and no shared cache. Running every listener on several processes behind a plain load balancer is the first item on the roadmap below, not something to rely on yet.
@@ -395,10 +397,11 @@ In place:
 - Prometheus metrics, health and readiness checks, optional TLS on every listener, graceful shutdown.
 - Access tokens of an OpenID Connect provider for people and for machine clients, on the security API and on MCP, and sign-in to the web interface through the same provider.
 - The audit log in PostgreSQL, shared by several processes and writable by a least-privilege role.
+- Accepted changes to descriptions, tags and classes stored as numbered versions beside the audit log: they outlive a restart and reach every process.
 
 Next, in this order:
 
-1. **Shared state for tokens, sessions, class changes and reviews**, so that every listener can run on several processes and nothing set at run time is lost on restart. Today these live in memory and are rebuilt from the files at start.
+1. **Shared state for tokens, sessions and pending reviews**, so that every listener can run on several processes and nothing set at run time is lost on restart. Accepted changes to objects are stored already; these three still live in memory.
 2. **An anchor for the audit head** outside the database, written on a schedule, so that cutting records off the end of the log is detected without a manual export.
 3. **Following renames.** Objects are tracked by name: a table renamed directly in Unity Catalog, not through the guard, becomes unregistered. It stays closed, but it has to be classified again.
 4. **Retention that deletes.** The connector registry computes what has expired; deleting it is still left to the connector.
@@ -421,19 +424,20 @@ What it does today:
 - signs a person in through the identity provider, shows who they are and their groups, and signs them out, when `identity.oidc.browser` is configured; without it the interface offers no sign-in;
 - gives a signed-in person the catalog: search by name, description, column or tag, with filters by type, data class, tag and owner. Every filter value shows how many objects it would leave. Results and counts cover only objects the person holds BROWSE on, and show metadata, never data; each search is in the audit log;
 - opens an object's page: type, data class, owner, tags, description, whether this person may read the data, and the columns (a masked column, or any column of an object the person cannot read, by name only). The page offers the class change only to a person the service allows it to, and says why otherwise; raising a class applies at once, lowering waits for security. The save is checked again by the same rule, and a refused one is recorded;
+- lets a person who holds MODIFY change the description and the tags, with tags only from the governed dictionary; a save that changes nothing is not a change;
+- shows the object's version history to anyone who may see the object: every accepted change with its number, who made it and when, and which fields changed from what to what. A change of data class advances the major number, any other the minor one. Two versions can be compared. Versions are only ever added: an attempt to change or remove one is refused and recorded;
 - shows the service state: whether the service is ready, the policy version in force, the number of registered objects and where the audit log is kept;
 - works in Ukrainian and English;
 - carries the Ostrog logo and name.
 
-That is all of it. The interface offers only what works end to end: a screen is added when its API route exists and the whole path is tested. The object page lists only the actions that exist; today that is the class change.
+That is all of it. The interface offers only what works end to end: a screen is added when its API route exists and the whole path is tested. The object page lists only the actions that exist.
 
 Screens ahead, in this order:
 
-1. On the object page: editing the description and tags, and the version history of changes.
-2. Adding data and deleting it, with a soft delete that can be undone before the data is removed for good; the catalog then lets an owner list their deleted objects.
-3. Change requests for descriptions and tags, and export and import of descriptions with a trial run.
-4. For security: the review queue, the access explainer and the audit log.
-5. For operators: policies in force and operator actions.
+1. Adding data and deleting it, with a soft delete that can be undone before the data is removed for good; the catalog then lets an owner list their deleted objects.
+2. Change requests for descriptions and tags, and export and import of descriptions with a trial run.
+3. For security: the review queue, the access explainer and the audit log.
+4. For operators: policies in force and operator actions.
 
 How it is built:
 

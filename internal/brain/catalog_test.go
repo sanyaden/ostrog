@@ -219,8 +219,17 @@ func TestReaderSeesTheObjectAndNoChangeActions(t *testing.T) {
 	if a := actionOf(p, ActionChangeClass); a.Allowed || a.Reason != authz.ReasonNeedsModify {
 		t.Fatalf("a reader is not offered a class change, and is told why: %+v", a)
 	}
-	if len(p.Actions) != 1 {
-		t.Fatalf("only actions that exist are listed: %+v", p.Actions)
+	// Scenario: a reader is offered the history and no edit.
+	for _, name := range []string{ActionEditDescription, ActionChangeTags} {
+		if a := actionOf(p, name); a.Allowed || a.Reason != authz.ReasonNeedsModify {
+			t.Fatalf("%s: %+v", name, a)
+		}
+	}
+	if a := actionOf(p, ActionSeeHistory); !a.Allowed || len(p.Actions) != 4 {
+		t.Fatalf("only actions that exist are listed, and history is one of them: %+v", p.Actions)
+	}
+	if strings.Join(p.TagDictionary["domain"], ",") != "sales,web" {
+		t.Fatalf("dictionary: %v", p.TagDictionary)
 	}
 	if strings.Join(p.Classes, ",") != strings.Join(model.DefaultLadder, ",") {
 		t.Fatalf("classes: %v", p.Classes)
@@ -244,8 +253,17 @@ func TestOwnerIsOfferedTheClassChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a := actionOf(p, ActionChangeClass); !a.Allowed || a.Reason != "" {
-		t.Fatalf("%+v", a)
+	for _, name := range []string{ActionChangeClass, ActionEditDescription, ActionChangeTags, ActionSeeHistory} {
+		if a := actionOf(p, name); !a.Allowed || a.Reason != "" {
+			t.Fatalf("%s: %+v", name, a)
+		}
+	}
+	text := "The manual"
+	if changed, err := svc.Authz.Edit(dora.Principal, "shop.docs.manual", &text, nil); err != nil || !changed {
+		t.Fatalf("what the page allows, the edit accepts: %v", err)
+	}
+	if _, err := svc.Authz.Edit(staff.Principal, "shop.docs.manual", &text, nil); !errors.Is(err, authz.ErrForbidden) {
+		t.Fatalf("what the page denies, the edit refuses: %v", err)
 	}
 	// The answer comes from the check the change itself applies.
 	if _, err := svc.Authz.SetClass(dora.Principal, "shop.docs.manual", "internal"); err != nil {

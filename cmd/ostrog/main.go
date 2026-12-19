@@ -225,6 +225,8 @@ func serve(args []string) error {
 		}
 		every(ctx, interval, "catalog discovery", discover)
 	}
+	// Changes other processes stored in the shared database reach this one here.
+	every(ctx, config.StoredRefreshInterval, "refresh of stored changes", rt.RefreshStored)
 	every(ctx, time.Duration(cfg.Identity.SyncInterval), "identity sync", func(ctx context.Context) error {
 		_, err := rt.SyncDirectory(ctx, false)
 		return err
