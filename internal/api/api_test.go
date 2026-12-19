@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"fmt"
 	"github.com/sanyaden/ostrog/internal/audit"
@@ -1333,7 +1334,7 @@ func TestUploadAndDownload(t *testing.T) {
 	for _, a := range page["actions"].([]any) {
 		allowed[a.(map[string]any)["action"].(string)] = a.(map[string]any)["allowed"] == true
 	}
-	if !allowed["download"] || !allowed["edit_description"] || len(allowed) != 6 {
+	if !allowed["download"] || !allowed["delete"] || !allowed["edit_description"] || len(allowed) != 7 {
 		t.Fatalf("%v", allowed)
 	}
 	req, _ := http.NewRequest("GET", e.srv.URL+"/v1/files/main.web.Top_pages", nil)
@@ -1419,5 +1420,117 @@ func TestUploadsAreOffUntilConfigured(t *testing.T) {
 	}
 	if code, _ := e.do("GET", "/v1/files/main.web.a", alice, ""); code != http.StatusNotFound {
 		t.Fatal(code)
+	}
+}
+
+// Deleting data: soft first, restore within the grace period, removal after it.
+func TestDeleteRestoreAndRemovalOfAFile(t *testing.T) {
+	e := newEnv(t, "admin_token_env: OSTROG_ADMIN_TOKEN", "admin_token_env: OSTROG_ADMIN_TOKEN\nuploads: {dir: uploaded, grace: 1h}")
+	alice, bob, dave := e.token("user:alice"), e.token("user:bob"), e.token("user:dave")
+	if err := e.rt.Grants.Grant(model.Principal{ID: "alice", Kind: model.KindUser}, "main.web", "user:bob", grants.CreateVolume); err != nil {
+		t.Fatal(err)
+	}
+	if code, f := e.do("POST", "/v1/uploads?schema=main.web&file=pages.csv", bob, "a\n"); code != http.StatusCreated {
+		t.Fatalf("%d %v", code, f)
+	}
+	const obj = "main.web.pages"
+	may := func(tok string) bool {
+		_, page := e.do("GET", "/v1/catalog/objects/"+obj, tok, "")
+		for _, a := range page["actions"].([]any) {
+			if a.(map[string]any)["action"] == "delete" {
+				return a.(map[string]any)["allowed"] == true
+			}
+		}
+		t.Fatal("no delete action")
+		return false
+	}
+	if !may(bob) || !may(alice) || may(dave) {
+		t.Fatal("the owner and a holder of MANAGE may delete")
+	}
+	// Scenario: Not the owner.
+	if code, _ := e.do("DELETE", "/v1/files/"+obj, dave, ""); code != http.StatusForbidden {
+		t.Fatal(code)
+	}
+	if recs := e.audit(audit.Filter{Action: "upload.delete_refused"}); len(recs) != 1 || recs[0].Actor != "user:dave" {
+		t.Fatalf("%+v", recs)
+	}
+	// Scenario: Owner deletes.
+	code, out := e.do("DELETE", "/v1/files/"+obj, bob, "")
+	if code != 200 || out["deleted"] != true || out["purge_after"] == nil {
+		t.Fatalf("%d %v", code, out)
+	}
+	for name, path := range map[string]string{"page": "/v1/catalog/objects/" + obj, "bytes": "/v1/files/" + obj} {
+		if code, _ := e.do("GET", path, bob, ""); code != http.StatusNotFound {
+			t.Errorf("%s: %d", name, code)
+		}
+	}
+	if code, found := e.do("GET", "/v1/catalog/search?q=pages", bob, ""); code != 200 || found["total"] != float64(0) {
+		t.Fatalf("%d %v", code, found)
+	}
+	if recs := e.audit(audit.Filter{Action: "upload.delete"}); len(recs) != 1 || recs[0].Actor != "user:bob" {
+		t.Fatalf("%+v", recs)
+	}
+	// The owner and the catalog's owner see it among the deleted; others do not.
+	for tok, want := range map[string]int{bob: 1, alice: 1, dave: 0} {
+		code, list := e.do("GET", "/v1/files/deleted", tok, "")
+		if code != 200 || len(list["files"].([]any)) != want {
+			t.Fatalf("%d %v", code, list)
+		}
+	}
+	// Scenario: Restore within the grace period.
+	if code, _ := e.do("POST", "/v1/files/"+obj+"/restore", dave, ""); code != http.StatusNotFound {
+		t.Fatal(code)
+	}
+	if code, f := e.do("POST", "/v1/files/"+obj+"/restore", alice, ""); code != 200 || f["object"] != obj {
+		t.Fatalf("%d %v", code, f)
+	}
+	if code, _ := e.do("GET", "/v1/catalog/objects/"+obj, dave, ""); code != 200 {
+		t.Fatal(code)
+	}
+	// Scenario: Grace period ends.
+	if code, _ := e.do("DELETE", "/v1/files/"+obj, bob, ""); code != 200 {
+		t.Fatal(code)
+	}
+	e.rt.Uploads.SetClock(func() time.Time { return time.Now().Add(2 * time.Hour) })
+	if code, _ := e.do("POST", "/v1/files/"+obj+"/restore", bob, ""); code != http.StatusGone {
+		t.Fatal(code)
+	}
+	if err := e.rt.PurgeUploads(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if recs := e.audit(audit.Filter{Action: "upload.purge"}); len(recs) != 1 || recs[0].Actor != "ostrog" || recs[0].Object != obj {
+		t.Fatalf("%+v", recs)
+	}
+	left, _ := os.ReadDir(e.rt.Config.Path("uploaded"))
+	if len(left) != 0 {
+		t.Fatalf("the bytes are gone: %v", left)
+	}
+	// Scenario: Audit storage is down - nothing is deleted.
+	if code, _ := e.do("POST", "/v1/uploads?schema=main.web&file=other.csv", bob, "b\n"); code != http.StatusCreated {
+		t.Fatal(code)
+	}
+	_ = e.rt.Audit.Close()
+	if code, _ := e.do("DELETE", "/v1/files/main.web.other", bob, ""); code != http.StatusServiceUnavailable {
+		t.Fatal(code)
+	}
+	if _, ok := e.rt.Objects.Get("main.web.other"); !ok {
+		t.Fatal("still there")
+	}
+}
+
+func TestDeletedFilesWithoutUploads(t *testing.T) {
+	e := newEnv(t)
+	alice := e.token("user:alice")
+	if code, list := e.do("GET", "/v1/files/deleted", alice, ""); code != 200 || len(list["files"].([]any)) != 0 {
+		t.Fatalf("%d %v", code, list)
+	}
+	if code, _ := e.do("DELETE", "/v1/files/main.web.a", alice, ""); code != http.StatusNotFound {
+		t.Fatal(code)
+	}
+	if code, _ := e.do("POST", "/v1/files/main.web.a/restore", alice, ""); code != http.StatusNotFound {
+		t.Fatal(code)
+	}
+	if err := e.rt.PurgeUploads(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 }

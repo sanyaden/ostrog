@@ -134,6 +134,8 @@ type Config struct {
 		Dir        string   `yaml:"dir"`
 		MaxBytes   int64    `yaml:"max_bytes"`  // default 100 MiB
 		Extensions []string `yaml:"extensions"` // default: csv, tsv, json, jsonl, parquet, txt, md, pdf
+		// Grace is how long a deleted file can be restored before it is removed for good.
+		Grace Duration `yaml:"grace"` // default 168h
 	} `yaml:"uploads"`
 
 	// DescriptionsImport limits a CSV of descriptions that a person imports.
@@ -387,6 +389,19 @@ func (rt *Runtime) RefreshStored(ctx context.Context) error {
 	return nil
 }
 
+// PurgeUploads removes for good the deleted files whose grace period has ended.
+func (rt *Runtime) PurgeUploads(ctx context.Context) error {
+	if rt.Uploads == nil {
+		return nil
+	}
+	_, err := rt.Uploads.Purge(ctx)
+	rt.ran("uploads_purge", err)
+	return err
+}
+
+// PurgeInterval is how often a process looks for deleted files to remove.
+const PurgeInterval = 10 * time.Minute
+
 // StoredRefreshInterval is how often a process looks for changes other processes stored.
 const StoredRefreshInterval = 5 * time.Second
 
@@ -604,7 +619,7 @@ func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
 		if err != nil {
 			return nil, err
 		}
-		rt.Uploads.MaxBytes, rt.Uploads.Extensions = c.Uploads.MaxBytes, c.Uploads.Extensions
+		rt.Uploads.MaxBytes, rt.Uploads.Extensions, rt.Uploads.Grace = c.Uploads.MaxBytes, c.Uploads.Extensions, time.Duration(c.Uploads.Grace)
 		if err := rt.Uploads.Load(ctx); err != nil {
 			// A stored file that no longer fits the configuration stays closed; the
 			// service still starts.

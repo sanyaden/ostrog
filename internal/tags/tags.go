@@ -489,6 +489,17 @@ func (r *Registry) Get(name string) (model.Resource, bool) {
 	return o.Clone(), true
 }
 
+// Unregister takes an object out of the registry, so that it is closed like any object
+// nobody registered: it cannot be seen, read or changed. Its stored changes are kept and
+// apply again if the object is registered again. It reports whether the object was there.
+func (r *Registry) Unregister(name string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.objects[name]
+	delete(r.objects, name)
+	return ok
+}
+
 // List returns a copy of every registered object, sorted by name.
 func (r *Registry) List() []model.Resource {
 	r.mu.RLock()

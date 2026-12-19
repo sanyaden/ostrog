@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sanyaden/ostrog/internal/authz"
@@ -79,10 +80,15 @@ type Service struct {
 	Record     func(ctx context.Context, action, actor, object, decision, detail string) error
 	MaxBytes   int64
 	Extensions []string
+	// Grace is how long a deleted file can be restored before it is removed for good.
+	Grace time.Duration
 
 	db       *sql.DB
 	postgres bool
 	now      func() time.Time
+
+	mu    sync.Mutex
+	known map[string]string // objects this process registered -> owner
 }
 
 // New prepares the uploads table in db, the audit log's database. When the table exists
@@ -271,7 +277,21 @@ func (s *Service) register(f File) error {
 			return fmt.Errorf("uploads: %s: %w", f.Object, err)
 		}
 	}
+	s.mu.Lock()
+	if s.known == nil {
+		s.known = map[string]string{}
+	}
+	s.known[f.Object] = f.Owner
+	s.mu.Unlock()
 	return s.Authz.Grants.AdoptOwner(f.Object, f.Owner)
+}
+
+// close takes a deleted upload out of the registry of this process.
+func (s *Service) close(object string) {
+	s.mu.Lock()
+	delete(s.known, object)
+	s.mu.Unlock()
+	s.Authz.Objects.Unregister(object)
 }
 
 const columns = `object, file_name, size, sha256, data_class, owner, store_key, description, created`
@@ -300,10 +320,24 @@ func (s *Service) Load(ctx context.Context) error {
 		return err
 	}
 	var errs []error
+	live := map[string]bool{}
 	for _, f := range files {
+		live[f.Object] = true
 		if err := s.register(f); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	// What another process deleted is closed here too.
+	s.mu.Lock()
+	var gone []string
+	for object := range s.known {
+		if !live[object] {
+			gone = append(gone, object)
+		}
+	}
+	s.mu.Unlock()
+	for _, object := range gone {
+		s.close(object)
 	}
 	return errors.Join(errs...)
 }
