@@ -18,7 +18,7 @@ Open-source Unity Catalog gives you the catalog core: catalogs, schemas, Delta a
 - an append-only, hash-chained audit log of every decision, in a file or in PostgreSQL;
 - Prometheus metrics for operating it;
 - an MCP server, so AI agents search and query only what the user they act for may see;
-- a web interface served by the same binary; today it signs people in, lets them search the catalog and shows the service state; the other screens are on the [roadmap](#web-interface);
+- a web interface served by the same binary; today it signs people in, lets them search the catalog, open an object and change its data class, and shows the service state; the other screens are on the [roadmap](#web-interface);
 - a connector registry with an owner, a data class and a retention period for every source.
 
 **Status: early.** The MVP below is implemented and tested, including against real Unity Catalog and Trino, and it has not run in production yet. [Roadmap to production](#roadmap-to-production) says what is in place and what is still ahead.
@@ -274,7 +274,7 @@ ostrog mcp-stdio -config ostrog.yaml -agent A -user U
 ostrog healthcheck                                  for container health checks
 ```
 
-API on port 8181: `POST /v1/decisions`, `GET /v1/credentials/check`, `POST /v1/policies/validate`, `POST /v1/policies/reload`, `POST /v1/identity/sync`, `POST /v1/catalog/discover`, `POST /v1/tokens` (admin token); `GET /v1/audit`, `GET /v1/audit/verify`, `GET /v1/reviews`, `POST /v1/reviews/{id}/approve` (a user in the security group); `POST /v1/objects/class` (a user with MODIFY on the object); `GET /v1/catalog/search` (any signed-in user: the objects they hold BROWSE on, with filter counts); `GET /v1/session` (anyone: whether sign-in is offered and who is signed in); `GET /healthz`, `GET /readyz`, `GET /metrics`. Sign-in to the web interface, when configured: `GET /ui/auth/login`, `GET /ui/auth/callback`, `POST /ui/auth/logout`.
+API on port 8181: `POST /v1/decisions`, `GET /v1/credentials/check`, `POST /v1/policies/validate`, `POST /v1/policies/reload`, `POST /v1/identity/sync`, `POST /v1/catalog/discover`, `POST /v1/tokens` (admin token); `GET /v1/audit`, `GET /v1/audit/verify`, `GET /v1/reviews`, `POST /v1/reviews/{id}/approve` (a user in the security group); `POST /v1/objects/class` (a user with MODIFY on the object); `GET /v1/catalog/search` (any signed-in user: the objects they hold BROWSE on, with filter counts); `GET /v1/catalog/objects/{name}` (the same: one object's page with the actions this person is allowed); `GET /v1/session` (anyone: whether sign-in is offered and who is signed in); `GET /healthz`, `GET /readyz`, `GET /metrics`. Sign-in to the web interface, when configured: `GET /ui/auth/login`, `GET /ui/auth/callback`, `POST /ui/auth/logout`.
 
 ## Tests and checks
 
@@ -420,15 +420,16 @@ What it does today:
 
 - signs a person in through the identity provider, shows who they are and their groups, and signs them out, when `identity.oidc.browser` is configured; without it the interface offers no sign-in;
 - gives a signed-in person the catalog: search by name, description, column or tag, with filters by type, data class, tag and owner. Every filter value shows how many objects it would leave. Results and counts cover only objects the person holds BROWSE on, and show metadata, never data; each search is in the audit log;
+- opens an object's page: type, data class, owner, tags, description, whether this person may read the data, and the columns (a masked column, or any column of an object the person cannot read, by name only). The page offers the class change only to a person the service allows it to, and says why otherwise; raising a class applies at once, lowering waits for security. The save is checked again by the same rule, and a refused one is recorded;
 - shows the service state: whether the service is ready, the policy version in force, the number of registered objects and where the audit log is kept;
 - works in Ukrainian and English;
 - carries the Ostrog logo and name.
 
-That is all of it. The interface offers only what works end to end: a screen is added when its API route exists and the whole path is tested. Object names in the catalog are not links yet, because the object page is the next screen.
+That is all of it. The interface offers only what works end to end: a screen is added when its API route exists and the whole path is tested. The object page lists only the actions that exist; today that is the class change.
 
 Screens ahead, in this order:
 
-1. Object page: description, columns, class, tags, owner, the actions this person is allowed, and the version history of changes.
+1. On the object page: editing the description and tags, and the version history of changes.
 2. Adding data and deleting it, with a soft delete that can be undone before the data is removed for good; the catalog then lets an owner list their deleted objects.
 3. Change requests for descriptions and tags, and export and import of descriptions with a trial run.
 4. For security: the review queue, the access explainer and the audit log.

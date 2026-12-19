@@ -115,14 +115,29 @@ func (a *Authorizer) MayVendCredentials(name string) (bool, string) {
 // ErrForbidden is returned when the caller lacks the privilege for a change.
 var ErrForbidden = errors.New("forbidden")
 
+// Reasons a change is not allowed. The interface shows a text for each.
+const (
+	ReasonNeedsModify = "needs_modify" // the person holds no MODIFY on the object
+	ReasonNotAPerson  = "not_a_person" // agents and service principals do not change metadata
+)
+
+// MayChangeClass reports whether p may change the object's data class, and if not, why.
+// It is the check SetClass itself applies.
+func (a *Authorizer) MayChangeClass(p model.Principal, name string) (bool, string) {
+	if p.Kind != model.KindUser || p.OnBehalfOf != nil {
+		return false, ReasonNotAPerson
+	}
+	if _, ok := a.Objects.Get(name); !ok || !a.Grants.Has(p, grants.Modify, name) {
+		return false, ReasonNeedsModify
+	}
+	return true, ""
+}
+
 // SetClass changes an object's data class on behalf of p, who must hold MODIFY on it
 // (or own it). Raising applies at once; lowering opens a review unless p is in the
 // security group. An agent may not change classes.
 func (a *Authorizer) SetClass(p model.Principal, name, class string) (*tags.Review, error) {
-	if p.Kind != model.KindUser || p.OnBehalfOf != nil {
-		return nil, ErrForbidden
-	}
-	if _, ok := a.Objects.Get(name); !ok || !a.Grants.Has(p, grants.Modify, name) {
+	if ok, _ := a.MayChangeClass(p, name); !ok {
 		return nil, ErrForbidden
 	}
 	return a.Objects.SetClass(p, name, class)

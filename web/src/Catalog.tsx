@@ -1,6 +1,6 @@
 // Copyright 2026 The Ostrog Authors
 // SPDX-License-Identifier: Apache-2.0
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import { type FormEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useState } from "react";
 import { ApiError, CATALOG_PAGE, type CatalogPage, type CatalogQuery, type Count, catalogParams, searchCatalog } from "./api";
 import type { Key } from "./i18n";
 
@@ -40,7 +40,7 @@ function Filter({ title, name, values, picked, onToggle, t }: { title: string; n
   );
 }
 
-export function CatalogPageView({ t, onError }: { t: T; onError: (error: ApiError) => React.ReactNode }) {
+export function CatalogPageView({ t, onError, objectAddress, onOpen }: { t: T; onError: (error: ApiError) => ReactNode; objectAddress: (name: string) => string; onOpen: (event: MouseEvent<HTMLAnchorElement>, name: string) => void }) {
   const [query, setQuery] = useState<CatalogQuery>(() => queryFromAddress(window.location.search));
   const [text, setText] = useState(query.q);
   const [page, setPage] = useState<CatalogPage | null>(null);
@@ -140,7 +140,11 @@ export function CatalogPageView({ t, onError }: { t: T; onError: (error: ApiErro
                   <tbody>
                     {page.items.map((item) => (
                       <tr key={item.name}>
-                        <th scope="row">{item.name}</th>
+                        <th scope="row">
+                          <a href={objectAddress(item.name)} onClick={(e) => onOpen(e, item.name)}>
+                            {item.name}
+                          </a>
+                        </th>
                         <td>{item.type || t("catalog.none")}</td>
                         <td>{item.dataClass}</td>
                         <td>{item.owner || t("catalog.none")}</td>

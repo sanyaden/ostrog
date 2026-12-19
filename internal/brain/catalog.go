@@ -190,3 +190,101 @@ func (s *Service) Catalog(ctx context.Context, c Caller, q CatalogQuery) (Catalo
 	}
 	return page, nil
 }
+
+// ObjectColumn is a column on an object page.
+type ObjectColumn struct {
+	Name   string            `json:"name"`
+	Type   string            `json:"type,omitempty"`
+	Masked bool              `json:"masked,omitempty"`
+	Tags   map[string]string `json:"tags,omitempty"`
+}
+
+// Action is something the interface can offer on an object, with the decision for this
+// person. Only actions that exist are listed.
+type Action struct {
+	Name    string `json:"action"`
+	Allowed bool   `json:"allowed"`
+	Reason  string `json:"reason,omitempty"` // why not, when denied
+}
+
+// ActionChangeClass is changing an object's data class.
+const ActionChangeClass = "change_class"
+
+// ObjectPage is everything the interface shows about one object.
+type ObjectPage struct {
+	CatalogItem
+	RowFiltered bool           `json:"row_filtered,omitempty"`
+	Columns     []ObjectColumn `json:"columns"`
+	// Classes are the data classes from lowest to highest; MaxClass, when set, is the
+	// highest class the object's schema accepts.
+	Classes  []string `json:"classes"`
+	MaxClass string   `json:"max_class,omitempty"`
+	Actions  []Action `json:"actions"`
+}
+
+// Object returns the page of one object the person holds BROWSE on. An object they may
+// not browse answers exactly like one that does not exist.
+func (s *Service) Object(ctx context.Context, c Caller, name string) (ObjectPage, error) {
+	start := time.Now()
+	record := func(object, decision string) error {
+		if s.Audit == nil {
+			return nil
+		}
+		b, _ := json.Marshal(map[string]any{"duration_ms": time.Since(start).Milliseconds()})
+		rec := audit.Record{Actor: c.Principal.Ref(), Action: "catalog.object", Object: object, Decision: decision, RequestID: c.Session, Details: b}
+		if err := s.Audit.Write(ctx, rec); err != nil {
+			slog.Error("audit write failed; refusing the call", "err", err)
+			return ErrAudit
+		}
+		return nil
+	}
+	res, ok := s.Authz.Browse(c.Principal, name)
+	if !ok {
+		object := name
+		if !model.ValidName(name, 3, 3) {
+			object = "(invalid name)"
+		}
+		if err := record(object, "deny"); err != nil {
+			return ObjectPage{}, err
+		}
+		return ObjectPage{}, ErrNotFound
+	}
+	_, d := s.Authz.Read(c.Principal, res.Name, nil)
+	page := ObjectPage{
+		CatalogItem: CatalogItem{Name: res.Name, Type: res.Type, DataClass: res.DataClass, Owner: s.OwnerOf(res.Name), Comment: res.Comment, Readable: d.Allow},
+		RowFiltered: len(d.RowFilters) > 0,
+		Columns:     []ObjectColumn{},
+		Classes:     append([]string(nil), s.Authz.Objects.Classes()...),
+	}
+	if len(res.Tags) > 0 {
+		page.Tags = map[string]string{}
+		for k, v := range res.Tags {
+			page.Tags[k] = v
+		}
+	}
+	cat, sch, _ := model.SplitName(res.Name)
+	page.MaxClass = s.Authz.Objects.SchemaMax(cat + "." + sch)
+	for _, col := range res.Columns {
+		oc := ObjectColumn{Name: col.Name}
+		// A masked column, or any column of an object the person cannot read, is not
+		// described beyond its name.
+		if _, masked := d.Masks[col.Name]; masked || !d.Allow {
+			oc.Masked = masked
+		} else {
+			oc.Type = col.Type
+			if len(col.Tags) > 0 {
+				oc.Tags = map[string]string{}
+				for k, v := range col.Tags {
+					oc.Tags[k] = v
+				}
+			}
+		}
+		page.Columns = append(page.Columns, oc)
+	}
+	allowed, reason := s.Authz.MayChangeClass(c.Principal, res.Name)
+	page.Actions = []Action{{Name: ActionChangeClass, Allowed: allowed, Reason: reason}}
+	if err := record(res.Name, "allow"); err != nil {
+		return ObjectPage{}, err
+	}
+	return page, nil
+}
