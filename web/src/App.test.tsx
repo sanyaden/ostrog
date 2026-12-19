@@ -910,3 +910,72 @@ describe("Column descriptions", () => {
     expect((await screen.findByRole("row", { name: /^1\.1/ })).textContent).toContain("опис колонки orderkey: додано «The key of the order»");
   });
 });
+
+const uploadsOn = { status: 200, body: { enabled: true, max_bytes: 5 * 1024 * 1024, extensions: ["csv", "txt"], classes: ["public", "internal", "personal"] } };
+function openUpload(routes: Record<string, { status: number; body: unknown }>) {
+  const live: Record<string, { status: number; body: unknown }> = { ...up, "/v1/session": alice, "/v1/uploads/config": uploadsOn, ...routes };
+  answer(live);
+  window.history.replaceState(null, "", BASE + "upload");
+  render(<App />);
+  return live;
+}
+const stored = { object: "main.web.prices", file_name: "prices.csv", size: 8, sha256: "ab12", owner: "user:alice", created: "2026-12-03T09:00:00Z" };
+
+describe("Adding data", () => {
+  it("offers the screen in the navigation only where the server takes uploads", async () => {
+    answer({ ...up, "/v1/session": alice, "/v1/uploads/config": { status: 200, body: { enabled: false } } });
+    window.history.replaceState(null, "", BASE + "upload");
+    render(<App />);
+    expect(await screen.findByText("На цьому сервері додавання файлів не налаштовано.")).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Додати файл" })).toBeNull();
+    cleanup();
+    openUpload({});
+    expect((await screen.findByRole("link", { name: "Додати файл" })).getAttribute("aria-current")).toBe("page");
+    expect(await screen.findByText(/Приймаються файли: csv, txt; не більше 5 МБ/)).toBeTruthy();
+  });
+
+  it("Scenario: Upload into an allowed space - sends the file and leads to the new object", async () => {
+    openUpload({ "/v1/uploads": { status: 201, body: stored }, "/v1/catalog/objects/main.web.prices": { status: 200, body: { ...orders, name: "main.web.prices" } } });
+    fireEvent.change(await screen.findByRole("textbox", { name: "Схема" }), { target: { value: "main.web" } });
+    const send = screen.getByRole("button", { name: "Додати" }) as HTMLButtonElement;
+    expect(send.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText("Файл"), { target: { files: [new File(["a,b\n1,2\n"], "prices.csv")] } });
+    fireEvent.change(screen.getByRole("combobox", { name: "Клас даних" }), { target: { value: "internal" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Опис" }), { target: { value: "Price list" } });
+    fireEvent.click(send);
+    const link = await screen.findByRole("link", { name: "main.web.prices" });
+    const call = calls.find((c) => c.path.startsWith("/v1/uploads?"));
+    expect(call?.path).toBe("/v1/uploads?schema=main.web&file=prices.csv&class=internal&description=Price+list");
+    expect(call?.headers["X-Ostrog-CSRF"]).toBe("c-1");
+    fireEvent.click(link);
+    expect(window.location.pathname).toBe(BASE + "catalog/main.web.prices");
+  });
+
+  it("Scenario: No privilege in the space - says why nothing was stored", async () => {
+    const routes = openUpload({ "/v1/uploads": { status: 403, body: {} } });
+    fireEvent.change(await screen.findByRole("textbox", { name: "Схема" }), { target: { value: "main.web" } });
+    fireEvent.change(screen.getByLabelText("Файл"), { target: { files: [new File(["x"], "a.csv")] } });
+    const send = screen.getByRole("button", { name: "Додати" });
+    for (const [status, text] of [[403, /Потрібне право CREATE_VOLUME/], [413, /Файл завеликий/], [409, /вже є об'єкт з такою назвою/], [400, /Клас не може бути вищим/]] as const) {
+      routes["/v1/uploads"] = { status, body: {} };
+      fireEvent.click(send);
+      expect((await screen.findByText(text)).getAttribute("role")).toBe("alert");
+    }
+    routes["/v1/uploads"] = { status: 503, body: {} };
+    fireEvent.click(send);
+    expect(await screen.findByText(/503/)).toBeTruthy();
+  });
+
+  it("shows an uploaded file's facts and a download link only to who may read it", async () => {
+    const page = { ...owned, type: "file", columns: [], file: stored, actions: [...owned.actions, { action: "download", allowed: true }] };
+    const routes = openOrders({ [ORDERS]: { status: 200, body: page } });
+    expect(await screen.findByText("prices.csv")).toBeTruthy();
+    expect(screen.getByText("8 байт")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Завантажити файл" }).getAttribute("href")).toBe("/v1/files/tpch.tiny.orders");
+    cleanup();
+    routes[ORDERS] = { status: 200, body: { ...page, actions: [...owned.actions, { action: "download", allowed: false, reason: "not_readable" }] } };
+    openOrders(routes);
+    expect(await screen.findByText(/не маєте права читати його вміст/)).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Завантажити файл" })).toBeNull();
+  });
+});

@@ -1303,3 +1303,121 @@ func TestDescriptionsExportAndImport(t *testing.T) {
 		t.Fatalf("%d %v %+v", code, out, res)
 	}
 }
+
+// Adding data: upload into a schema, read it back, and the refusals.
+func TestUploadAndDownload(t *testing.T) {
+	e := newEnv(t, "admin_token_env: OSTROG_ADMIN_TOKEN", "admin_token_env: OSTROG_ADMIN_TOKEN\nuploads: {dir: uploaded, max_bytes: 64, extensions: [csv, txt]}")
+	alice, bob, dave := e.token("user:alice"), e.token("user:bob"), e.token("user:dave")
+	if err := e.rt.Grants.Grant(model.Principal{ID: "alice", Kind: model.KindUser}, "main.web", "user:bob", grants.CreateVolume); err != nil {
+		t.Fatal(err)
+	}
+	code, cfg := e.do("GET", "/v1/uploads/config", bob, "")
+	if code != 200 || cfg["enabled"] != true || cfg["max_bytes"] != float64(64) || fmt.Sprint(cfg["extensions"]) != "[csv txt]" || len(cfg["classes"].([]any)) != 5 {
+		t.Fatalf("%d %v", code, cfg)
+	}
+	// Scenario: Upload into an allowed space.
+	code, f := e.do("POST", "/v1/uploads?schema=main.web&file=Top%20pages.csv&description=Most%20read", bob, "page,views\n/,10\n")
+	if code != http.StatusCreated || f["object"] != "main.web.Top_pages" || f["owner"] != "user:bob" || f["size"] != float64(16) || len(f) != 6 {
+		t.Fatalf("%d %v", code, f)
+	}
+	if recs := e.audit(audit.Filter{Action: "upload.create"}); len(recs) != 1 || recs[0].Actor != "user:bob" || !strings.Contains(string(recs[0].Details), "web-upload") {
+		t.Fatalf("%+v", recs)
+	}
+	// The object's page: a file, its facts, owned by the uploader, who may download and edit it.
+	code, page := e.do("GET", "/v1/catalog/objects/main.web.Top_pages", bob, "")
+	file, _ := page["file"].(map[string]any)
+	if code != 200 || page["type"] != "file" || page["owner"] != "user:bob" || page["data_class"] != "public" || page["comment"] != "Most read" || file["file_name"] != "Top pages.csv" {
+		t.Fatalf("%d %v", code, page)
+	}
+	allowed := map[string]bool{}
+	for _, a := range page["actions"].([]any) {
+		allowed[a.(map[string]any)["action"].(string)] = a.(map[string]any)["allowed"] == true
+	}
+	if !allowed["download"] || !allowed["edit_description"] || len(allowed) != 6 {
+		t.Fatalf("%v", allowed)
+	}
+	req, _ := http.NewRequest("GET", e.srv.URL+"/v1/files/main.web.Top_pages", nil)
+	req.Header.Set("Authorization", "Bearer "+dave) // staff reads main.web
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 || string(body) != "page,views\n/,10\n" || resp.Header.Get("Content-Type") != "application/octet-stream" ||
+		resp.Header.Get("Content-Disposition") != `attachment; filename="Top pages.csv"` || resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("%d %q %v", resp.StatusCode, body, resp.Header)
+	}
+	if recs := e.audit(audit.Filter{Action: "upload.read"}); len(recs) != 1 || recs[0].Actor != "user:dave" {
+		t.Fatalf("%+v", recs)
+	}
+	// It is in the catalog search like any other object.
+	if code, found := e.do("GET", "/v1/catalog/search?q=Top_pages", dave, ""); code != 200 || found["total"] != float64(1) {
+		t.Fatalf("%d %v", code, found)
+	}
+	for name, c := range map[string]struct {
+		tok, query, body string
+		want             int
+	}{
+		// Scenario: Class above the schema's limit.
+		"class above the limit": {bob, "schema=main.web&file=a.csv&class=internal", "x", http.StatusBadRequest},
+		// Scenario: No privilege in the space.
+		"no privilege": {dave, "schema=main.web&file=a.csv", "x", http.StatusForbidden},
+		"same name":    {bob, "schema=main.web&file=x.csv&name=Top_pages", "x", http.StatusConflict},
+		"type":         {bob, "schema=main.web&file=a.exe", "x", http.StatusBadRequest},
+		"too large":    {bob, "schema=main.web&file=big.csv", strings.Repeat("x", 65), http.StatusRequestEntityTooLarge},
+		"no token":     {"", "schema=main.web&file=a.csv", "x", http.StatusUnauthorized},
+	} {
+		if code, out := e.do("POST", "/v1/uploads?"+c.query, c.tok, c.body); code != c.want {
+			t.Errorf("%s: %d %v", name, code, out)
+		}
+	}
+	if recs := e.audit(audit.Filter{Action: "upload.refused"}); len(recs) != 1 || recs[0].Actor != "user:dave" {
+		t.Fatalf("%+v", recs)
+	}
+	if code, _ := e.do("GET", "/v1/files/main.web.absent", bob, ""); code != http.StatusNotFound {
+		t.Fatal(code)
+	}
+	if code, _ := e.do("GET", "/v1/files/tpch.tiny.orders", alice, ""); code != http.StatusNotFound {
+		t.Fatalf("a table is not a file: %d", code)
+	}
+	// A personal file in a schema that allows it: a reader the policy denies gets no bytes.
+	code, f = e.do("POST", "/v1/uploads?schema=main.hr&file=notes.txt", alice, "private")
+	if code != http.StatusCreated || f["object"] != "main.hr.notes" {
+		t.Fatalf("%d %v", code, f)
+	}
+	if res, _ := e.rt.Objects.Get("main.hr.notes"); res.DataClass != "personal" {
+		t.Fatalf("the schema's default class: %+v", res)
+	}
+	if code, _ := e.do("GET", "/v1/files/main.hr.notes", bob, ""); code != http.StatusNotFound {
+		t.Fatalf("%d", code)
+	}
+	// A restart: the files are objects again.
+	cfg2, err := config.Load(e.rt.Config.Path("ostrog.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = e.rt.Close()
+	rt2, err := cfg2.Build(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt2.Close()
+	if res, ok := rt2.Objects.Get("main.web.Top_pages"); !ok || res.Type != "file" || rt2.Grants.Owner("main.web.Top_pages") != "user:bob" {
+		t.Fatalf("%+v", res)
+	}
+}
+
+func TestUploadsAreOffUntilConfigured(t *testing.T) {
+	e := newEnv(t)
+	alice := e.token("user:alice")
+	if code, cfg := e.do("GET", "/v1/uploads/config", alice, ""); code != 200 || cfg["enabled"] != false || len(cfg) != 1 {
+		t.Fatalf("%d %v", code, cfg)
+	}
+	if code, _ := e.do("POST", "/v1/uploads?schema=main.web&file=a.csv", alice, "x"); code != http.StatusNotFound {
+		t.Fatal(code)
+	}
+	if code, _ := e.do("GET", "/v1/files/main.web.a", alice, ""); code != http.StatusNotFound {
+		t.Fatal(code)
+	}
+}

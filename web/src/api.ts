@@ -191,6 +191,8 @@ export interface ObjectPage extends CatalogItem {
   actions: ObjectAction[];
   /** The governed tags a person may choose from: key to allowed values. */
   tagDictionary: Record<string, string[]>;
+  /** Set for an uploaded file. */
+  file: UploadedFile | null;
 }
 
 function tagMap(v: unknown): Record<string, string> {
@@ -216,6 +218,7 @@ export async function objectPage(name: string): Promise<ObjectPage> {
     maxClass: str(b.max_class),
     actions: b.actions.map((a: Record<string, unknown>) => ({ action: str(a.action), allowed: a.allowed === true, reason: str(a.reason), outcome: str(a.outcome), approver: str(a.approver) })),
     tagDictionary: b.tag_dictionary && typeof b.tag_dictionary === "object" ? (b.tag_dictionary as Record<string, string[]>) : {},
+    file: uploaded(b.file),
   };
 }
 
@@ -455,4 +458,61 @@ export async function importDescriptions(csrf: string, csv: string, apply: boole
     if (partial) return { result: importResult(partial), stopped: true };
   }
   throw new ApiError(res.status);
+}
+
+export interface UploadConfig {
+  enabled: boolean;
+  maxBytes: number;
+  extensions: string[];
+  classes: string[];
+}
+
+function strings(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+}
+
+/** Whether uploads are on, and their limits. */
+export async function uploadConfig(): Promise<UploadConfig> {
+  const { body } = await getJSON("/v1/uploads/config", [200]);
+  const b = body as Record<string, unknown>;
+  return { enabled: b.enabled === true, maxBytes: typeof b.max_bytes === "number" ? b.max_bytes : 0, extensions: strings(b.extensions), classes: strings(b.classes) };
+}
+
+/** The stored facts of an uploaded file. */
+export interface UploadedFile {
+  object: string;
+  fileName: string;
+  size: number;
+  sha256: string;
+  owner: string;
+  created: string;
+}
+
+function uploaded(v: unknown): UploadedFile | null {
+  const b = v as Record<string, unknown> | null;
+  if (!b || typeof b.object !== "string") return null;
+  return { object: b.object, fileName: str(b.file_name), size: typeof b.size === "number" ? b.size : 0, sha256: str(b.sha256), owner: str(b.owner), created: str(b.created) };
+}
+
+/** Sends a file into a schema. An empty name or class leaves the choice to the service. */
+export async function uploadFile(csrf: string, what: { schema: string; name: string; dataClass: string; description: string }, file: File): Promise<UploadedFile> {
+  const q = new URLSearchParams({ schema: what.schema, file: file.name });
+  if (what.name) q.set("name", what.name);
+  if (what.dataClass) q.set("class", what.dataClass);
+  if (what.description) q.set("description", what.description);
+  let res: Response;
+  try {
+    res = await fetch("/v1/uploads?" + q.toString(), { method: "POST", headers: { "Content-Type": "application/octet-stream", "X-Ostrog-CSRF": csrf }, credentials: "same-origin", body: file });
+  } catch {
+    throw new ApiError(null);
+  }
+  if (res.status !== 201) throw new ApiError(res.status);
+  const f = uploaded(await answerBody(res));
+  if (!f) throw new ApiError(res.status);
+  return f;
+}
+
+/** Where the browser downloads an uploaded file. */
+export function fileAddress(object: string): string {
+  return "/v1/files/" + encodeURIComponent(object);
 }
