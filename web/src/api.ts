@@ -568,3 +568,33 @@ export async function restoreFile(csrf: string, object: string): Promise<void> {
   const res = await post(fileAddress(object) + "/restore", csrf, {});
   if (res.status !== 200) throw new ApiError(res.status);
 }
+
+/** What the policy service would decide for a principal and an object. No data is read for it. */
+export interface Explanation {
+  principal: string;
+  onBehalfOf: string;
+  object: string;
+  allow: boolean;
+  reason: string;
+  rowFilters: string[];
+  masks: Record<string, string>;
+  policies: string[];
+  matched: string[];
+}
+
+/**
+ * Asks why a principal is allowed or denied an object. An empty principal means the
+ * signed-in person. The service decides who may ask about whom.
+ */
+export async function explainAccess(csrf: string, ask: { object: string; principal: string; onBehalfOf: string; columns: string[] }): Promise<Explanation> {
+  const res = await post("/v1/explain", csrf, { object: ask.object, principal: ask.principal, on_behalf_of: ask.onBehalfOf, columns: ask.columns });
+  if (res.status !== 200) throw new ApiError(res.status);
+  const b = await answerBody(res);
+  const d = b.decision as Record<string, unknown> | undefined;
+  if (!d || typeof d.allow !== "boolean") throw new ApiError(200);
+  const masks: Record<string, string> = {};
+  if (d.masks && typeof d.masks === "object") {
+    for (const [k, v] of Object.entries(d.masks as Record<string, unknown>)) if (typeof v === "string") masks[k] = v;
+  }
+  return { principal: str(b.principal), onBehalfOf: str(b.on_behalf_of), object: str(b.object), allow: d.allow, reason: str(d.reason), rowFilters: strings(d.row_filters), masks, policies: strings(d.policies), matched: strings(d.matched) };
+}

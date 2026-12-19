@@ -1567,3 +1567,95 @@ func TestDeletedFilesWithoutUploads(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Requirement: Access explainer. The answer is the decision the policy service would
+// give, with filters, masks, policies and reason, and no data is read for it.
+func TestAccessExplainer(t *testing.T) {
+	e := newEnv(t)
+	alice, bob, dave := e.token("user:alice"), e.token("user:bob"), e.token("user:dave")
+	ask := func(tok, body string) (int, map[string]any) { return e.do("POST", "/v1/explain", tok, body) }
+	decision := func(out map[string]any) map[string]any { d, _ := out["decision"].(map[string]any); return d }
+
+	// Any user about themselves, with or without naming themselves.
+	for _, body := range []string{`{"object":"tpch.tiny.customer"}`, `{"principal":"user:bob","object":"tpch.tiny.customer"}`} {
+		code, out := ask(bob, body)
+		d := decision(out)
+		if code != 200 || out["principal"] != "user:bob" || d["allow"] != true || d["row_filters"].([]any)[0] != "mktsegment = 'BUILDING'" || len(d["policies"].([]any)) == 0 {
+			t.Fatalf("bob about bob: %d %v", code, out)
+		}
+	}
+	if code, out := ask(dave, `{"object":"tpch.tiny.customer","columns":["name"]}`); code != 200 || decision(out)["allow"] != false || decision(out)["reason"] == "" {
+		t.Fatalf("a denial is explained: %d %v", code, out)
+	}
+	// Scenario: Reader asks about someone else - refused, and the refusal is on record.
+	for name, body := range map[string]string{
+		"another user":      `{"principal":"user:carol","object":"tpch.tiny.customer"}`,
+		"an agent":          `{"principal":"sp:research-agent","object":"tpch.tiny.customer"}`,
+		"an agent for self": `{"principal":"sp:research-agent","on_behalf_of":"user:bob","object":"tpch.tiny.customer"}`,
+	} {
+		if code, out := ask(bob, body); code != http.StatusForbidden || out["decision"] != nil {
+			t.Errorf("bob about %s: %d %v", name, code, out)
+		}
+	}
+	if recs := e.audit(audit.Filter{Action: "access.explain_refused", Actor: "user:bob"}); len(recs) != 3 || recs[0].Decision != "deny" {
+		t.Fatalf("%+v", recs)
+	}
+	// An object the caller may not see and one that does not exist answer alike.
+	if _, err := e.rt.Objects.Register(model.Resource{Name: "main.hr.candidates", DataClass: "personal"}); err != nil {
+		t.Fatal(err)
+	}
+	c1, o1 := ask(bob, `{"object":"main.hr.candidates"}`)
+	c2, o2 := ask(bob, `{"object":"main.hr.nothing"}`)
+	if c1 != http.StatusNotFound || c2 != http.StatusNotFound || o1["error"] != o2["error"] {
+		t.Fatalf("%d %v / %d %v", c1, o1, c2, o2)
+	}
+	// An object owner about anyone on their own object, and on no other.
+	if err := e.rt.Grants.TransferOwnership(mustUser(t, e, "alice"), "tpch.tiny.orders", "user:dave"); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := ask(dave, `{"principal":"user:bob","object":"tpch.tiny.orders"}`); code != 200 || decision(out)["allow"] != true {
+		t.Fatalf("the owner about a reader: %d %v", code, out)
+	}
+	if code, _ := ask(dave, `{"principal":"user:bob","object":"tpch.tiny.customer"}`); code != http.StatusForbidden {
+		t.Fatalf("an owner asks about another object: %d", code)
+	}
+	// Scenario: Agent acting for a user - security gets the decision for that pair.
+	code, out := ask(alice, `{"principal":"sp:research-agent","on_behalf_of":"user:bob","object":"tpch.tiny.customer","columns":["address"]}`)
+	if code != 200 || out["on_behalf_of"] != "user:bob" || decision(out)["allow"] != true || decision(out)["masks"].(map[string]any)["address"] != "'(hidden)'" {
+		t.Fatalf("agent for bob: %d %v", code, out)
+	}
+	for name, body := range map[string]string{
+		"unknown user":        `{"principal":"user:nobody","object":"tpch.tiny.nation"}`,
+		"a group":             `{"principal":"group:staff","object":"tpch.tiny.nation"}`,
+		"user for user":       `{"principal":"user:bob","on_behalf_of":"user:carol","object":"tpch.tiny.nation"}`,
+		"unregistered object": `{"principal":"user:bob","object":"tpch.tiny.lineitem"}`,
+	} {
+		if code, out := ask(alice, body); code != 200 || decision(out)["allow"] != false || decision(out)["reason"] == "" {
+			t.Errorf("security about %s: %d %v", name, code, out)
+		}
+	}
+	// Only a signed-in person asks; a malformed question is refused.
+	for name, tok := range map[string]string{"no token": "", "admin": adminToken, "agent": e.token("sp:research-agent")} {
+		if code, _ := ask(tok, `{"object":"tpch.tiny.nation"}`); code != http.StatusUnauthorized {
+			t.Errorf("%s: %d", name, code)
+		}
+	}
+	many := `"` + strings.Repeat(`c","`, MaxExplainColumns+1) + `c"`
+	for name, body := range map[string]string{"no object": `{}`, "bad name": `{"object":"orders"}`, "not json": `{`, "unknown field": `{"objekt":"x"}`,
+		"too many columns": `{"object":"tpch.tiny.nation","columns":[` + many + `]}`, "long principal": `{"object":"tpch.tiny.nation","principal":"user:` + strings.Repeat("x", 400) + `"}`} {
+		if code, _ := ask(alice, body); code != http.StatusBadRequest {
+			t.Errorf("%s: %d", name, code)
+		}
+	}
+	// Each answer is on record with who was asked about and what the answer was.
+	recs := e.audit(audit.Filter{Action: "access.explain", Actor: "user:alice", Object: "tpch.tiny.customer"})
+	if len(recs) != 1 || recs[0].Decision != "allow" || len(recs[0].Policies) == 0 ||
+		!strings.Contains(string(recs[0].Details), `"principal":"sp:research-agent"`) || !strings.Contains(string(recs[0].Details), `"on_behalf_of":"user:bob"`) || !strings.Contains(string(recs[0].Details), `"answer":"allow"`) {
+		t.Fatalf("%+v", recs)
+	}
+	// Requirement: No audit, no action.
+	_ = e.rt.Audit.Close()
+	if code, out := ask(bob, `{"object":"tpch.tiny.customer"}`); code != http.StatusServiceUnavailable || out["decision"] != nil {
+		t.Fatalf("an explanation without an audit record: %d %v", code, out)
+	}
+}

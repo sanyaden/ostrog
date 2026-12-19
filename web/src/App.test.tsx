@@ -1144,3 +1144,74 @@ describe("review queue", () => {
     expect(screen.queryByText(/Черга порожня/)).toBeNull();
   });
 });
+
+describe("access explainer", () => {
+  const signed = { status: 200, body: { sign_in: true, user: "alice", groups: ["security"], csrf: "c-1", security: true } };
+  const allowed = { principal: "sp:research-agent", on_behalf_of: "user:bob", object: "tpch.tiny.customer", decision: { allow: true, row_filters: ["mktsegment = 'BUILDING'"], masks: { address: "'(hidden)'" }, policies: ["sales-segment", "mask-pii"], matched: ["mask-pii: column tag pii"] } };
+
+  function openExplain(routes: Record<string, { status: number; body: unknown }>) {
+    const live: Record<string, { status: number; body: unknown }> = { ...up, "/v1/session": signed, "/v1/uploads/config": { status: 200, body: { enabled: false } }, ...routes };
+    answer(live);
+    window.history.replaceState(null, "", BASE + "access");
+    render(<App />);
+    return live;
+  }
+
+  it("Scenario: Agent acting for a user - shows the decision for that pair with filters, masks and policies", async () => {
+    openExplain({ "/v1/explain": { status: 200, body: allowed } });
+    expect((await screen.findByRole("link", { name: "Доступ" })).getAttribute("aria-current")).toBe("page");
+    // Nothing is asked until the person asks.
+    expect(calls.some((c) => c.path === "/v1/explain")).toBe(false);
+    fireEvent.change(screen.getByRole("textbox", { name: "Об'єкт" }), { target: { value: " tpch.tiny.customer " } });
+    fireEvent.change(screen.getByRole("textbox", { name: /^Про кого/ }), { target: { value: "sp:research-agent" } });
+    fireEvent.change(screen.getByRole("textbox", { name: /^Від імені кого/ }), { target: { value: "user:bob" } });
+    fireEvent.change(screen.getByRole("textbox", { name: /^Колонки/ }), { target: { value: "address, name,," } });
+    fireEvent.click(screen.getByRole("button", { name: "Пояснити" }));
+    const region = await screen.findByRole("region", { name: "Відповідь" });
+    const call = calls.find((c) => c.path === "/v1/explain");
+    expect(call?.method).toBe("POST");
+    expect(call?.headers["X-Ostrog-CSRF"]).toBe("c-1");
+    expect(JSON.parse(call?.body ?? "{}")).toEqual({ object: "tpch.tiny.customer", principal: "sp:research-agent", on_behalf_of: "user:bob", columns: ["address", "name"] });
+    expect(region.textContent).toContain("sp:research-agent від імені user:bob");
+    expect(region.textContent).toContain("Дозволено");
+    expect(region.textContent).toContain("mktsegment = 'BUILDING'");
+    expect(within(region).getByRole("row", { name: /^address/ }).textContent).toContain("'(hidden)'");
+    expect(region.textContent).toContain("sales-segment, mask-pii");
+    expect(region.textContent).toContain("mask-pii: column tag pii");
+  });
+
+  it("shows a denial with its reason, and an unrestricted answer as such", async () => {
+    const routes = openExplain({ "/v1/explain": { status: 200, body: { principal: "user:alice", on_behalf_of: "", object: "tpch.tiny.orders", decision: { allow: false, reason: "user:alice has no SELECT on tpch.tiny.orders" } } } });
+    fireEvent.change(await screen.findByRole("textbox", { name: "Об'єкт" }), { target: { value: "tpch.tiny.orders" } });
+    fireEvent.click(screen.getByRole("button", { name: "Пояснити" }));
+    const region = await screen.findByRole("region", { name: "Відповідь" });
+    expect(region.textContent).toContain("Відмовлено");
+    expect(region.textContent).toContain("has no SELECT");
+    expect(region.textContent).not.toContain("Без фільтрів");
+    routes["/v1/explain"] = { status: 200, body: { principal: "user:alice", on_behalf_of: "", object: "tpch.tiny.nation", decision: { allow: true } } };
+    fireEvent.click(screen.getByRole("button", { name: "Пояснити" }));
+    expect(await screen.findByText("Без фільтрів рядків і без масок.")).toBeTruthy();
+  });
+
+  it("Scenario: Reader asks about someone else - says the refusal and shows no answer", async () => {
+    const routes = openExplain({ "/v1/explain": { status: 403, body: {} } });
+    fireEvent.change(await screen.findByRole("textbox", { name: "Об'єкт" }), { target: { value: "tpch.tiny.orders" } });
+    fireEvent.click(screen.getByRole("button", { name: "Пояснити" }));
+    expect((await screen.findByText(/Про цю людину чи агента ви спитати не можете/)).getAttribute("role")).toBe("alert");
+    expect(screen.queryByRole("region", { name: "Відповідь" })).toBeNull();
+    routes["/v1/explain"] = { status: 404, body: {} };
+    fireEvent.click(screen.getByRole("button", { name: "Пояснити" }));
+    expect(await screen.findByText(/Такого об'єкта немає/)).toBeTruthy();
+    routes["/v1/explain"] = { status: 400, body: {} };
+    fireEvent.click(screen.getByRole("button", { name: "Пояснити" }));
+    expect(await screen.findByText(/Сервіс не прийняв запитання/)).toBeTruthy();
+    routes["/v1/explain"] = { status: 503, body: {} };
+    fireEvent.click(screen.getByRole("button", { name: "Пояснити" }));
+    expect(await screen.findByText(/503/)).toBeTruthy();
+    routes["/v1/explain"] = { status: 200, body: { decision: {} } };
+    fireEvent.click(screen.getByRole("button", { name: "Пояснити" }));
+    await waitFor(() => expect(screen.getAllByRole("alert").length).toBeGreaterThan(0));
+    expect(screen.queryByRole("region", { name: "Відповідь" })).toBeNull();
+  });
+});
+
