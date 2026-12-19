@@ -484,7 +484,7 @@ scrape_configs:
 | Append-only | Triggers refuse `UPDATE` and `DELETE` | Triggers refuse `UPDATE`, `DELETE` and `TRUNCATE`, and the service can run as a role that cannot remove them |
 | Verify | `ostrog audit-verify -db FILE` | `ostrog audit-verify -postgres-dsn-env ENV_NAME` |
 
-For PostgreSQL, keep owning the table and writing to it apart. Let an owner role create the table once (start ostrog as that role, or run `audit-verify`), then run the service as a role that holds only `USAGE` on the schema `SELECT, INSERT` on `audit` and on `object_versions`, the table beside it that keeps accepted changes to objects, and `SELECT, INSERT, UPDATE` on `change_requests`, which keeps change requests and their decisions, and `SELECT, INSERT, UPDATE, DELETE` on `uploads` when uploads are configured (DELETE takes back the row of an upload whose audit record could not be written), and `SELECT, INSERT, UPDATE, DELETE` on `shared_state`, which keeps sign-ins in progress, the sessions of the web interface, the hashes of issued tokens, the people created at first sign-in and the object ids the guard has seen. When the tables and the triggers exist, ostrog changes nothing in the schema, so that role is enough, and it cannot update, delete or truncate audit records or versions, or drop the triggers. After an upgrade that adds a table or a column, start ostrog once as the owner role again, then grant the service's role its rights on the new table. The local stack keeps the audit log in PostgreSQL; see [`deploy/postgres/init`](deploy/postgres/init).
+For PostgreSQL, keep owning the table and writing to it apart. Let an owner role create the table once (start ostrog as that role, or run `audit-verify`), then run the service as a role that holds only `USAGE` on the schema `SELECT, INSERT` on `audit` and on `object_versions`, the table beside it that keeps accepted changes to objects, and `SELECT, INSERT, UPDATE` on `change_requests`, which keeps change requests and their decisions, and `SELECT, INSERT, UPDATE, DELETE` on `uploads` when uploads are configured (DELETE takes back the row of an upload whose audit record could not be written), and `SELECT, INSERT, UPDATE, DELETE` on `shared_state`, which keeps sign-ins in progress, the sessions of the web interface, the hashes of issued tokens, the people created at first sign-in, the object ids the guard has seen and the announcements of reloads. When the tables and the triggers exist, ostrog changes nothing in the schema, so that role is enough, and it cannot update, delete or truncate audit records or versions, or drop the triggers. After an upgrade that adds a table or a column, start ostrog once as the owner role again, then grant the service's role its rights on the new table. The local stack keeps the audit log in PostgreSQL; see [`deploy/postgres/init`](deploy/postgres/init).
 
 Whichever storage you use, a database administrator can still rewrite history, and nobody can see from the chain alone that its newest records were cut off. The hash chain makes a rewrite detectable only against a head you kept elsewhere: export the head that `audit-verify` prints, on a schedule, to a system the database's administrators do not control.
 
@@ -503,7 +503,8 @@ With the audit log in PostgreSQL, several ostrog processes can run from the same
 | Descriptions, tags and classes changed through the API or the interface: stored as versions beside the audit log; every process picks them up within five seconds | |
 | Change requests and their decisions, among them the lowerings of a class that wait for security: one table beside the audit log; a request is decided once, whichever process takes the call, and it survives a restart | |
 | Uploaded files: what they are is one table beside the audit log, picked up by every process within five seconds | The bytes of uploaded files with the `disk` store, unless every process uses the same directory (the `s3` store is shared) |
-| The identity provider and Unity Catalog | Identity sync and table discovery: each process runs its own, so for up to one interval two processes can answer differently |
+| The identity provider and Unity Catalog | Identity sync and table discovery on their schedule: each process runs its own, so for up to one interval two processes can answer differently |
+| A reload of the policies or of the change rules, an identity sync or a discovery asked of one process through the API, the interface or SIGHUP: the others follow within five seconds, each from its own copy of the files | The files themselves: every process reads its own copy, so all of them have to get the same files |
 | The guard's map of table and volume ids: an object looked up through one process may have its credentials asked for through another. An id no process has seen is refused, as before | |
 
 What this gives you now:
@@ -512,7 +513,23 @@ What this gives you now:
 - **Trino's access-control calls can be spread over several processes.** A class changed through the API on one process reaches the others within five seconds; until then they decide by the old one, so raise a class before the data that needs it arrives, not after.
 - **The guard, MCP, the API and the web interface accept a caller on any process**, with provider tokens and with Ostrog's own. When the shared table cannot be read, a process refuses what it cannot check: it does not let it through.
 
-There is no leader election and no shared cache. Running every listener on several processes behind a plain load balancer is the first item on the roadmap below, not something to rely on yet.
+**Reloading the files on several processes.** Change the files everywhere first, then ask one process to reload (`POST /v1/policies/reload`, the Operations screen, or SIGHUP). It checks and applies its copy and announces the version it arrived at; every other process reloads its own copy and compares. A process whose copy has not arrived yet keeps the set it has and tries again every fifteen seconds; after ten minutes it gives up and says so in its log. A file that fails its tests is applied nowhere. Every process writes its own `policy.apply` record.
+
+There is no leader election: nothing in Ostrog needs one. Every listener can run on several processes behind a plain load balancer, without sticky sessions. Two things stay per process: the metrics (scrape every process) and the scheduled sync and discovery, which each process runs for itself.
+
+### Running on Kubernetes
+
+[`deploy/kubernetes/ostrog.yaml`](deploy/kubernetes/ostrog.yaml) is a Deployment of two processes, a Service for the three ports and a PodDisruptionBudget that keeps one process up during node maintenance. The header of the file lists what to create first: your image, a ConfigMap with the configuration files and a Secret with the values your `*_env` fields name. The containers run as a non-root user on a read-only file system, and a process takes traffic only when `/readyz` answers, which includes reaching the audit log.
+
+What has to be true for more than one process:
+
+- **The audit log is in PostgreSQL** (`audit_postgres_dsn_env`). A SQLite file belongs to one process; two pods would each have their own log, sessions and tokens.
+- **Uploaded files, if you use them, are in the `s3` store.** The `disk` store works only with a volume that every pod mounts for reading and writing.
+- **One public address.** `identity.oidc.browser.public_url` is the address of the Service as people see it, through your ingress with TLS. The manifest brings no ingress, because that part depends on your cluster.
+- **Changing the configuration** is a change of the ConfigMap, then one reload. Kubernetes brings a changed ConfigMap to the pods with a delay of up to a minute or so; the processes wait for their copies as described above. A change of `ostrog.yaml` itself, or of the grants, classes or connectors, needs a restart: `kubectl rollout restart deployment/ostrog`.
+- **Trino and the engines** point at the Service: `ostrog:8181` for access control, `ostrog:8082` for the guard.
+
+How this was tested: the pieces above are tested in this repository with two processes over one PostgreSQL, in the unit tests and in the integration stack, where a second process runs beside the first and a caller is sent to either. The manifest itself was checked for syntax only. It has not been applied to a cluster by this project, so treat it as a starting point and try it in a test namespace first.
 
 ## Roadmap to production
 
@@ -523,15 +540,15 @@ In place:
 - Prometheus metrics, health and readiness checks, optional TLS on every listener, graceful shutdown.
 - Access tokens of an OpenID Connect provider for people and for machine clients, on the security API and on MCP, and sign-in to the web interface through the same provider.
 - The audit log in PostgreSQL, shared by several processes and writable by a least-privilege role.
+- Several processes behind a load balancer: sessions, issued tokens, people created at first sign-in, the guard's ids and reloads are shared through one table beside the audit log. See [More than one process](#more-than-one-process) and [Running on Kubernetes](#running-on-kubernetes).
 - Accepted changes to descriptions, tags and classes stored as numbered versions beside the audit log: they outlive a restart and reach every process.
 
 Next, in this order:
 
-1. **Shared state for tokens and sessions**, so that every listener can run on several processes and nothing set at run time is lost on restart. Accepted changes to objects, change requests and the security review queue are stored already; these two still live in memory.
-2. **An anchor for the audit head** outside the database, written on a schedule, so that cutting records off the end of the log is detected without a manual export.
-3. **Following renames.** Objects are tracked by name: a table renamed directly in Unity Catalog, not through the guard, becomes unregistered. It stays closed, but it has to be classified again.
-4. **Retention that deletes.** The connector registry computes what has expired; deleting it is still left to the connector.
-5. **More gateways and directory sources.** Trino is the gateway supported now. People and groups come from a file or SCIM 2.0; sign-in works with any OpenID Connect provider.
+1. **An anchor for the audit head** outside the database, written on a schedule, so that cutting records off the end of the log is detected without a manual export.
+2. **Following renames.** Objects are tracked by name: a table renamed directly in Unity Catalog, not through the guard, becomes unregistered. It stays closed, but it has to be classified again.
+3. **Retention that deletes.** The connector registry computes what has expired; deleting it is still left to the connector.
+4. **More gateways and directory sources.** Trino is the gateway supported now. People and groups come from a file or SCIM 2.0; sign-in works with any OpenID Connect provider.
 
 Boundaries that are part of the design, not items to finish:
 
@@ -595,7 +612,7 @@ How sign-in works:
 | `web/` | The web interface: TypeScript and React, built with Vite |
 | `internal/webui/` | Serves the built interface from the binary |
 | `examples/` | A complete example configuration |
-| `deploy/` | Docker Compose stack: PostgreSQL, Unity Catalog, Trino, ostrog |
+| `deploy/` | Docker Compose stack: PostgreSQL, Unity Catalog, Trino, two ostrog processes; `deploy/kubernetes/` holds the Kubernetes manifest |
 | `test/integration/`, `scripts/`, `loadtest/` | Integration tests, seed and smoke scripts, Locust scenarios |
 | `docs/PRD.md` | Product requirements and the feature comparison |
 | `docs/logo/` | The Ostrog logo: mark, wordmark and the coloured mark used above |

@@ -228,6 +228,8 @@ func serve(args []string) error {
 	}
 	// Changes other processes stored in the shared database reach this one here.
 	every(ctx, config.StoredRefreshInterval, "refresh of stored changes", rt.RefreshStored)
+	// So do the reloads, syncs and discoveries asked of another process.
+	every(ctx, config.StoredRefreshInterval, "following of other processes' reloads", rt.FollowReloads)
 	if rt.Uploads != nil {
 		every(ctx, config.PurgeInterval, "removal of deleted files", rt.PurgeUploads)
 	}

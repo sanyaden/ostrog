@@ -1,0 +1,117 @@
+# Ostrog on Kubernetes: two processes behind one Service.
+#
+# Before you apply this file, in the namespace you deploy to:
+#
+#   1. Build the image from this repository's Dockerfile, push it to your registry and
+#      put its name in the Deployment below. This project publishes no image.
+#   2. Put your configuration files (ostrog.yaml and the governance files it names)
+#      in a ConfigMap:
+#        kubectl create configmap ostrog-config --from-file=./your-config-directory/
+#   3. Put the secrets in a Secret, under the names your ostrog.yaml uses in its *_env
+#      fields. With the example configuration:
+#        kubectl create secret generic ostrog-secrets \
+#          --from-literal=OSTROG_ADMIN_TOKEN=... \
+#          --from-literal=OSTROG_OPA_PATH_KEY=... \
+#          --from-literal=OSTROG_AUDIT_DSN=postgres://...
+#
+# Several processes need the audit log in PostgreSQL, and uploaded files, if you use
+# them, in the s3 store. See "Running on Kubernetes" in the README.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ostrog
+  labels:
+    app.kubernetes.io/name: ostrog
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ostrog
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ostrog
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: ostrog
+      containers:
+        - name: ostrog
+          image: REPLACE-WITH-YOUR-REGISTRY/ostrog:REPLACE-WITH-A-VERSION
+          args: ["serve", "-config", "/etc/ostrog/ostrog.yaml", "-audit-postgres-dsn-env", "OSTROG_AUDIT_DSN"]
+          envFrom:
+            - secretRef:
+                name: ostrog-secrets
+          ports:
+            - {name: api, containerPort: 8181}
+            - {name: guard, containerPort: 8082}
+            - {name: mcp, containerPort: 8090}
+          readinessProbe:
+            httpGet: {path: /readyz, port: api}
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: {path: /healthz, port: api}
+            periodSeconds: 10
+            failureThreshold: 6
+          startupProbe:
+            httpGet: {path: /healthz, port: api}
+            periodSeconds: 2
+            failureThreshold: 60
+          resources:
+            requests: {cpu: 250m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - {name: config, mountPath: /etc/ostrog, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: config
+          configMap:
+            name: ostrog-config
+        # Uploads to the s3 store pass through a temporary file here.
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ostrog
+  labels:
+    app.kubernetes.io/name: ostrog
+spec:
+  selector:
+    app.kubernetes.io/name: ostrog
+  ports:
+    - {name: api, port: 8181, targetPort: api}
+    - {name: guard, port: 8082, targetPort: guard}
+    - {name: mcp, port: 8090, targetPort: mcp}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ostrog
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ostrog

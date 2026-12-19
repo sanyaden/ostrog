@@ -342,6 +342,9 @@ type Runtime struct {
 	// and sessions of the web interface.
 	Shared *shared.Store
 	syncMu sync.Mutex
+
+	followMu sync.Mutex
+	follows  map[string]*following
 }
 
 // sys writes a system event to the audit log. A failure is logged loudly: governance
@@ -580,6 +583,9 @@ func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
 	if rt.Shared, err = shared.Open(ctx, rt.Audit.DB(), rt.Audit.Backend() == "postgres"); err != nil {
 		return nil, err
 	}
+	if err := rt.startFollowing(ctx); err != nil {
+		return nil, err
+	}
 	rt.Objects.PersistWith(func(e tags.Event) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -722,6 +728,24 @@ func (rt *Runtime) SyncDirectory(ctx context.Context, force bool) (identity.Sync
 	return res, err
 }
 
+// SyncDirectoryEverywhere runs the sync here and has the other processes run theirs.
+func (rt *Runtime) SyncDirectoryEverywhere(ctx context.Context, force bool) (identity.SyncResult, error) {
+	res, err := rt.SyncDirectory(ctx, force)
+	if err == nil {
+		rt.announce(followSync, "")
+	}
+	return res, err
+}
+
+// DiscoverEverywhere runs the discovery here and has the other processes run theirs.
+func (rt *Runtime) DiscoverEverywhere(ctx context.Context) (DiscoveryResult, error) {
+	res, err := rt.Discover(ctx)
+	if err == nil {
+		rt.announce(followDiscovery, "")
+	}
+	return res, err
+}
+
 func (rt *Runtime) syncDirectory(ctx context.Context, force bool) (identity.SyncResult, error) {
 	rt.syncMu.Lock()
 	defer rt.syncMu.Unlock()
@@ -759,6 +783,9 @@ func (rt *Runtime) syncDirectory(ctx context.Context, force bool) (identity.Sync
 func (rt *Runtime) ReloadPolicies() (*policy.Set, error) {
 	set, err := rt.reloadPolicies()
 	rt.ran("policy_reload", err)
+	if err == nil {
+		rt.announce(followPolicies, set.Version()) // the other processes follow
+	}
 	return set, err
 }
 
@@ -796,6 +823,9 @@ func (rt *Runtime) ReloadChangeRules() (*changerules.Set, error) {
 	}
 	set, err := rt.reloadChangeRules()
 	rt.ran("change_rules_reload", err)
+	if err == nil {
+		rt.announce(followChangeRules, set.Version())
+	}
 	return set, err
 }
 

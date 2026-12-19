@@ -55,6 +55,7 @@ services:
       - "127.0.0.1:9000:9000"
 
   ostrog:
+    image: ostrog:local
     build:
       context: ..
     depends_on:
@@ -74,6 +75,25 @@ services:
       - "127.0.0.1:8181:8181"   # admin API and Trino's access-control endpoints
       - "127.0.0.1:8082:8082"   # credential guard in front of Unity Catalog
       - "127.0.0.1:8090:8090"   # MCP for agents
+
+  # A second ostrog process over the same files and the same database, on other ports:
+  # the tests check that a caller may reach either one. Nothing else in the stack uses it.
+  ostrog-second:
+    image: ostrog:local
+    depends_on:
+      ostrog:
+        condition: service_healthy
+    environment:
+      OSTROG_ADMIN_TOKEN: ${OSTROG_ADMIN_TOKEN:?run "make env" first}
+      OSTROG_OPA_PATH_KEY: ${OSTROG_OPA_PATH_KEY:?run "make env" first}
+      OSTROG_AUDIT_DSN: postgres://ostrog:ostrog-dev-only@postgres:5432/ostrog_audit?sslmode=disable
+    volumes:
+      - ../examples:/etc/ostrog:ro
+    command: ["serve", "-config", "/etc/ostrog/ostrog.yaml", "-audit-postgres-dsn-env", "OSTROG_AUDIT_DSN"]
+    ports:
+      - "127.0.0.1:18181:8181"
+      - "127.0.0.1:18082:8082"
+      - "127.0.0.1:18090:8090"
 
   trino:
     image: trinodb/trino:${TRINO_VERSION:-484}
