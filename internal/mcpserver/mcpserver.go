@@ -17,15 +17,15 @@ import (
 
 // Tool names. Write tools do not exist yet; when they do, they stay off unless enabled.
 const (
-	ToolSearch  = "search_assets"
-	ToolGet     = "get_asset"
-	ToolQuery   = "query"
-	ToolLineage = "get_lineage"
+	ToolSearch = "search_assets"
+	ToolGet    = "get_asset"
+	ToolQuery  = "query"
 )
 
-// ReadTools are all the read-only tools. An agent gets only the tools its
+// ReadTools are all the read-only tools. Only tools that work are listed here: a tool
+// that is not implemented is not offered. An agent gets only the tools its
 // configuration lists; an agent that is not configured gets none.
-var ReadTools = []string{ToolSearch, ToolGet, ToolQuery, ToolLineage}
+var ReadTools = []string{ToolSearch, ToolGet, ToolQuery}
 
 // KnownTool reports whether name is a tool this server implements.
 func KnownTool(name string) bool {
@@ -53,9 +53,6 @@ type getIn struct {
 type queryIn struct {
 	SQL     string `json:"sql" jsonschema:"read-only SQL, run through the governed gateway"`
 	MaxRows int    `json:"max_rows,omitempty" jsonschema:"maximum rows to return, 1 to 1000"`
-}
-type lineageIn struct {
-	Name string `json:"name" jsonschema:"full name: catalog.schema.object"`
 }
 
 // CallerFunc resolves who is calling, at the time of the call. Resolving on every
@@ -104,17 +101,6 @@ func New(svc *brain.Service, caller CallerFunc, tools []string) *mcp.Server {
 				}
 				r, err := svc.Query(ctx, c, in.SQL, in.MaxRows)
 				return nil, r, err
-			})
-	}
-	if on[ToolLineage] {
-		mcp.AddTool(s, &mcp.Tool{Name: ToolLineage, Description: "Upstream and downstream objects (not available yet)."},
-			func(ctx context.Context, _ *mcp.CallToolRequest, in lineageIn) (*mcp.CallToolResult, map[string]any, error) {
-				c, err := caller(ctx)
-				if err != nil {
-					return nil, nil, err
-				}
-				out, err := svc.Lineage(ctx, c, in.Name)
-				return nil, out, err
 			})
 	}
 	// A call to a tool that is not enabled for this agent never reaches a handler.

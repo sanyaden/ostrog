@@ -137,7 +137,6 @@ Issue both tokens with the admin API (`POST /v1/tokens` with `{"principal": "use
 | `search_assets` | Finds tables by name, comment or column. Returns only objects the pair may browse. |
 | `get_asset` | Describes one object. Masked columns are named but not described. |
 | `query` | Runs read-only SQL through Trino as the user, with the agent named, so filters and masks apply. |
-| `get_lineage` | Reserved; lineage is a later phase. |
 
 Which tools an agent gets is set per agent in `ostrog.yaml`. An agent that is not listed gets none, and a call to a tool that is not enabled is refused and recorded. For a local agent without a network, `ostrog mcp-stdio -config ostrog.yaml -agent research-agent -user bob` serves the same tools over stdio.
 

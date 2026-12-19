@@ -237,29 +237,6 @@ func (s *Service) Query(ctx context.Context, c Caller, sql string, maxRows int) 
 	return res, nil
 }
 
-// ErrNoLineage is returned until the lineage service exists.
-var ErrNoLineage = errors.New("lineage is not available yet")
-
-// Lineage is not implemented until the lineage service lands (phase 2). The call is
-// still authorized and recorded, so its behaviour does not change when it does.
-func (s *Service) Lineage(ctx context.Context, c Caller, name string) (map[string]any, error) {
-	start := time.Now()
-	if _, ok := s.Authz.Browse(c.Principal, name); !ok {
-		object := name
-		if !model.ValidName(name, 3, 3) {
-			object = "(invalid name)"
-		}
-		if err := s.Record(ctx, c, "get_lineage", object, "deny", start, nil); err != nil {
-			return nil, err
-		}
-		return nil, ErrNotFound
-	}
-	if err := s.Record(ctx, c, "get_lineage", name, "error", start, map[string]any{"reason": ErrNoLineage.Error()}); err != nil {
-		return nil, err
-	}
-	return nil, ErrNoLineage
-}
-
 // RecordRefusedTool records a call to a tool that the caller is not allowed to use.
 func (s *Service) RecordRefusedTool(ctx context.Context, c Caller, tool string) error {
 	name := tool
