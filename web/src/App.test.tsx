@@ -359,8 +359,9 @@ describe("Allowed actions per object", () => {
 
   it("shows what the object is, and masked columns by name only", async () => {
     openOrders({ [ORDERS]: { status: 200, body: orders } });
-    expect(await screen.findByRole("heading", { name: "tpch.tiny.orders" })).toBeTruthy();
-    expect(screen.getByText("user:alice")).toBeTruthy();
+    // The heading is there before the answer; the facts come with it.
+    expect(screen.getByRole("heading", { name: "tpch.tiny.orders" })).toBeTruthy();
+    expect(await screen.findByText("user:alice")).toBeTruthy();
     expect(screen.getByText("domain=sales")).toBeTruthy();
     expect(screen.getByText("дозволено, частину рядків приховано політикою")).toBeTruthy();
     expect(screen.getByRole("row", { name: /clerk/ }).textContent).toBe("clerkзначення замасковано");
