@@ -5,20 +5,22 @@ import { ApiError, type ChangeRequest, type ObjectPage, decideRequest, fileReque
 import type { Key } from "./i18n";
 
 type T = (key: Key, vars?: Record<string, string | number>) => string;
-type Note = "filed" | "invalid" | "refused" | "approved" | "rejected" | "withdrawn" | "stale" | "needsReason";
+type Note = "filed" | "invalid" | "refused" | "approved" | "rejected" | "withdrawn" | "stale" | "needsReason" | "passed" | "ruled";
 
-const ALERTS: Note[] = ["invalid", "refused", "stale", "needsReason"];
+const ALERTS: Note[] = ["invalid", "refused", "stale", "needsReason", "ruled"];
 
 function fieldName(field: string, t: T): string {
+  if (field === "data_class") return t("history.field.data_class");
   return field.startsWith("tag:") ? t("history.field.tag", { key: field.slice(4) }) : t("history.field.description");
 }
 
 /**
  * Change requests on one object. A person who may see the object but not edit it proposes
- * a change; whoever may edit it, other than the requester, approves or rejects; the
- * requester may withdraw. The service checks each of these again.
+ * a change, and a change the rules make wait is listed here too. The service says for
+ * each request whether this person may decide or withdraw it, and checks again when they
+ * do. `stamp` changes when something was saved on the page.
  */
-export function Requests({ page, csrf, user, lang, t, onDone, onError }: { page: ObjectPage; csrf: string; user: string; lang: string; t: T; onDone: () => void; onError: (e: ApiError) => void }) {
+export function Requests({ page, csrf, stamp, lang, t, onDone, onError }: { page: ObjectPage; csrf: string; stamp: number; lang: string; t: T; onDone: () => void; onError: (e: ApiError) => void }) {
   const [list, setList] = useState<ChangeRequest[] | null>(null);
   const [field, setField] = useState("description");
   const [value, setValue] = useState("");
@@ -27,8 +29,6 @@ export function Requests({ page, csrf, user, lang, t, onDone, onError }: { page:
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<Note | null>(null);
   const mayFile = page.actions.some((a) => a.action === "request_change" && a.allowed);
-  const mayDecide = page.actions.some((a) => a.action === "edit_description" && a.allowed);
-  const me = "user:" + user;
   const name = page.name;
 
   const load = useCallback(() => {
@@ -36,7 +36,11 @@ export function Requests({ page, csrf, user, lang, t, onDone, onError }: { page:
       .then(setList)
       .catch((e: unknown) => onError(e instanceof ApiError ? e : new ApiError(null)));
   }, [name, onError]);
-  useEffect(load, [load]);
+  // stamp is not read here: it is the signal to read the requests again.
+  useEffect(() => {
+    void stamp;
+    load();
+  }, [load, stamp]);
 
   const failed = (e: unknown) => {
     const error = e instanceof ApiError ? e : new ApiError(null);
@@ -73,7 +77,7 @@ export function Requests({ page, csrf, user, lang, t, onDone, onError }: { page:
     setNote(null);
     decideRequest(csrf, r.id, decision, text)
       .then((result) => {
-        setNote(result === "stale" ? "stale" : decision === "approve" ? "approved" : decision === "reject" ? "rejected" : "withdrawn");
+        setNote(result !== "done" ? result : decision === "approve" ? "approved" : decision === "reject" ? "rejected" : "withdrawn");
         load();
         if (decision === "approve" || result === "stale") onDone();
       })
@@ -166,15 +170,15 @@ export function Requests({ page, csrf, user, lang, t, onDone, onError }: { page:
                   </td>
                   <td>
                     {t(`requests.status.${open ? "open" : r.status === "approved" ? "approved" : r.status === "rejected" ? "rejected" : "withdrawn"}`)}
-                    {open && r.assignee && <p>{t("requests.waits", { who: r.assignee })}</p>}
+                    {open && <p>{t("requests.waits", { who: t(r.approver === "security" ? "rules.approver.security" : "rules.approver.owner") + (r.assignee ? ` (${r.assignee})` : "") })}</p>}
                     {!open && r.decidedBy && <p>{r.decidedBy}</p>}
                     {r.decisionReason && <p>{r.decisionReason}</p>}
-                    {open && r.requester === me && (
+                    {r.mayWithdraw && (
                       <button type="button" disabled={busy} onClick={() => decide(r, "withdraw")}>
                         {t("requests.withdraw")}
                       </button>
                     )}
-                    {open && mayDecide && r.requester !== me && (
+                    {r.mayDecide && (
                       <div className="stack-form">
                         <button type="button" disabled={busy || moved} onClick={() => decide(r, "approve")}>
                           {t("requests.approve")}

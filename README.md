@@ -180,6 +180,7 @@ One YAML file plus the governance files it points to. [`examples/`](examples) is
 | `grants.yaml` | Owners and grants. Principals are typed: `user:ID`, `group:ID`, `sp:ID` |
 | `objects.yaml` | Objects registered by hand, with class and tags |
 | `policies.yaml` | ABAC policies with their tests |
+| `change-rules.yaml` | Optional. Which permitted changes apply at once, which wait for approval and which are refused, with their tests |
 | `connectors.yaml` | Connectors: owner, target, data class, retention |
 
 Things worth knowing:
@@ -187,6 +188,7 @@ Things worth knowing:
 - **Secrets never go in files.** Fields ending in `_env` name an environment variable. `OSTROG_ADMIN_TOKEN` and the access-control path key must be at least 24 characters.
 - **Closed by default.** A table nobody registered or classified cannot be read through the gateway and gets no credentials. Tables in the catalogs listed under `unity_catalog.discover_catalogs` are registered automatically with their schema's default class.
 - **Policies are tested before they apply.** A policy file carries its own tests, every policy must be exercised by one, and a file that fails is never applied: `SIGHUP` or `POST /v1/policies/reload` keeps the old set.
+- **Change rules are tested the same way.** See [Change rules](#change-rules).
 - **Trino cannot authenticate to an access-control service**, so the address it calls contains a secret key (`trino.opa_path_key_env`) and must stay on a private network. See [`deploy/trino/etc/access-control.properties`](deploy/trino/etc/access-control.properties).
 - **TLS** for all three listeners is one `tls:` block in `ostrog.yaml`.
 - **Sign-in is the provider's job.** `identity.oidc` names the issuer and the audience; everything else has a default. The issuer must be `https` (`insecure_http: true` exists for a provider on your own machine).
@@ -249,6 +251,45 @@ TOKEN=$(curl -s https://idp.example.com/realms/data/protocol/openid-connect/toke
 
 How this was tested: the test suite checks every rule above, and the whole sign-in in the browser, against a stand-in provider that signs real tokens and runs the authorization code flow. A test against a running Keycloak is not part of the stack yet; the claim names and steps above follow Keycloak's documented behaviour.
 
+### Change rules
+
+A person who holds MODIFY on an object may change its description, tags and data class. The change rules decide what happens to such a change: it applies at once, it waits for approval, or it is refused. They are a file, [`examples/change-rules.yaml`](examples/change-rules.yaml), named by `files.change_rules`.
+
+```yaml
+version: 1
+rules:
+  - name: sensitive-objects
+    actions: [description, tag]
+    classes: [personal, restricted]
+    outcome: wait
+    approver: security
+  - name: direct-edits
+    actions: [description, tag, class_raise]
+    actor: {kinds: [person]}
+    outcome: apply
+tests:
+  - name: a tag on personal data waits for security
+    change: {action: tag, class: personal, actor: {kind: person, owner: true}}
+    expect: {outcome: wait, approver: security, rule: sensitive-objects}
+  - name: a description of ordinary data applies at once
+    change: {action: description, class: internal, actor: {kind: person}}
+    expect: {outcome: apply, rule: direct-edits}
+```
+
+How they work:
+
+- Rules are read top to bottom and **the first one that matches decides**. A rule can match on the kind of change (`actions`), the object's data class, tags and type, and the actor: `kinds` (`person`, `service`, `agent`), `groups_any`, and `owner` (the object's owner or not). A field left out matches everything.
+- The outcome is `apply`, `wait` with `approver: owner` or `approver: security`, or `refuse`. **A change that no rule matches waits for the owner.**
+- **Rules never give a right.** The MODIFY check comes first; a person without it can only file a change request. A waiting change is approved by someone else in the approver role, unless the rule says `self_approval: true`.
+- **Lowering a data class always waits for security.** A rule that names `class_lower` may only refuse it or leave it to security; one that tries anything else is refused when the file is loaded, with a message that names the rule. A rule that matches every action does not reach it either.
+- **The file is tested configuration.** It carries its own tests, every rule must be used by one, and a file that fails is never applied: startup stops, and `SIGHUP` or `POST /v1/change-rules/reload` keeps the set in force and records the refusal.
+- A change that waits becomes a change request with the rule's name on it. The owner role is any holder of MODIFY on the object; the security role is the security group of `tags.yaml`, whose members need BROWSE on the object to see the request. When an owner approves a request that the rules would send to security had the owner made the change, the request is passed on to security.
+- The object's page tells the person, for each action, what the rules will do before they save, and the audit record of an applied change names the rule that let it through.
+
+Without `files.change_rules` the built-in rules apply: a person who holds MODIFY changes descriptions and tags and raises a class at once.
+
+Today the rules decide changes of description, tags and data class, made by people. The names `owner`, `retention`, `grant`, `upload`, `delete` and `restore` are accepted in `actions` for the changes that will follow, and agents and services cannot change metadata yet. An `operators` approver role does not exist yet.
+
 ### People the directory does not hold
 
 The provider can sign in a person whom Ostrog's directory has never seen. Keycloak, for one, has no SCIM endpoint of its own, so with it the directory is a file. `identity.oidc.unknown_users` says what happens then:
@@ -275,7 +316,7 @@ ostrog mcp-stdio -config ostrog.yaml -agent A -user U
 ostrog healthcheck                                  for container health checks
 ```
 
-API on port 8181: `POST /v1/decisions`, `GET /v1/credentials/check`, `POST /v1/policies/validate`, `POST /v1/policies/reload`, `POST /v1/identity/sync`, `POST /v1/catalog/discover`, `POST /v1/tokens` (admin token); `GET /v1/audit`, `GET /v1/audit/verify`, `GET /v1/reviews`, `POST /v1/reviews/{id}/approve` (a user in the security group); `POST /v1/objects/class` and `POST /v1/objects/edit` (a user with MODIFY on the object: the data class, and the description and tags); `GET /v1/catalog/search` (any signed-in user: the objects they hold BROWSE on, with filter counts); `GET /v1/catalog/objects/{name}` (the same: one object's page with the actions this person is allowed), with `/versions` and `/versions/compare?from=1.0&to=2.1` for its history and `/requests` for the change requests on it; `POST /v1/requests` (a person who may see the object: propose a new description or tag value, with a reason) and `POST /v1/requests/{id}/approve`, `/reject` and `/withdraw` (approve and reject: a person with MODIFY on the object other than the requester; withdraw: the requester); `GET /v1/session` (anyone: whether sign-in is offered and who is signed in); `GET /healthz`, `GET /readyz`, `GET /metrics`. Sign-in to the web interface, when configured: `GET /ui/auth/login`, `GET /ui/auth/callback`, `POST /ui/auth/logout`.
+API on port 8181: `POST /v1/decisions`, `GET /v1/credentials/check`, `POST /v1/policies/validate`, `POST /v1/policies/reload`, `POST /v1/change-rules/reload`, `POST /v1/identity/sync`, `POST /v1/catalog/discover`, `POST /v1/tokens` (admin token); `GET /v1/audit`, `GET /v1/audit/verify`, `GET /v1/reviews`, `POST /v1/reviews/{id}/approve` (a user in the security group); `POST /v1/objects/class` and `POST /v1/objects/edit` (a user with MODIFY on the object: the data class, and the description and tags; the [change rules](#change-rules) decide whether the change applies, 200, or waits for approval, 202); `GET /v1/catalog/search` (any signed-in user: the objects they hold BROWSE on, with filter counts); `GET /v1/catalog/objects/{name}` (the same: one object's page with the actions this person is allowed), with `/versions` and `/versions/compare?from=1.0&to=2.1` for its history and `/requests` for the change requests on it; `POST /v1/requests` (a person who may see the object: propose a new description or tag value, with a reason) and `POST /v1/requests/{id}/approve`, `/reject` and `/withdraw` (approve and reject: a person in the request's approver role other than the requester; withdraw: the requester); `GET /v1/session` (anyone: whether sign-in is offered and who is signed in); `GET /healthz`, `GET /readyz`, `GET /metrics`. Sign-in to the web interface, when configured: `GET /ui/auth/login`, `GET /ui/auth/callback`, `POST /ui/auth/logout`.
 
 ## Tests and checks
 
@@ -375,7 +416,7 @@ With the audit log in PostgreSQL, several ostrog processes can run from the same
 | --- | --- |
 | The audit log: one chain, written and read by all of them | Tokens issued by `POST /v1/tokens`: a token works only on the process that issued it |
 | Access tokens of the identity provider: every process validates them by itself | Sessions of the web interface, and people created at first sign-in: each process has its own |
-| Grants, classes, policies and connectors, as long as every process reads the same files | A pending review of a class lowering: only the process that took the call knows it, and it is gone when that process restarts |
+| Grants, classes, policies, change rules and connectors, as long as every process reads the same files | A pending review of a class lowering: only the process that took the call knows it, and it is gone when that process restarts |
 | Descriptions, tags and classes changed through the API or the interface: stored as versions beside the audit log; every process picks them up within five seconds | |
 | Change requests and their decisions: one table beside the audit log; a request is decided once, whichever process takes the call | |
 | The identity provider and Unity Catalog | Identity sync and table discovery: each process runs its own, so for up to one interval two processes can answer differently |
@@ -425,8 +466,8 @@ What it does today:
 - signs a person in through the identity provider, shows who they are and their groups, and signs them out, when `identity.oidc.browser` is configured; without it the interface offers no sign-in;
 - gives a signed-in person the catalog: search by name, description, column or tag, with filters by type, data class, tag and owner. Every filter value shows how many objects it would leave. Results and counts cover only objects the person holds BROWSE on, and show metadata, never data; each search is in the audit log;
 - opens an object's page: type, data class, owner, tags, description, whether this person may read the data, and the columns (a masked column, or any column of an object the person cannot read, by name only). The page offers the class change only to a person the service allows it to, and says why otherwise; raising a class applies at once, lowering waits for security. The save is checked again by the same rule, and a refused one is recorded;
-- lets a person who holds MODIFY change the description and the tags, with tags only from the governed dictionary; a save that changes nothing is not a change;
-- lets a person who may see an object but not edit it request a change to its description or to one tag, with a reason. The request goes to the object's nearest owner; any person who holds MODIFY on the object, except the requester, approves or rejects it, and a rejection needs a reason. An approved request is applied as that person's change, and the version it makes names the requester too. If the object changed after the request was filed, nothing is applied and the page shows the value the object has now. The requester can withdraw an open request. Every step is in the audit log. A change to a column's description or to the data class cannot be requested yet;
+- lets a person who holds MODIFY change the description and the tags, with tags only from the governed dictionary; a save that changes nothing is not a change. Before the save the page says which of these changes the change rules will make wait, and for whom; after it, what was applied and what was sent for approval;
+- lets a person who may see an object but not edit it request a change to its description or to one tag, with a reason. The request goes to the object's nearest owner; any person who holds MODIFY on the object, except the requester, approves or rejects it, and a rejection needs a reason. A change that the [change rules](#change-rules) make wait is listed the same way and is decided by the role the rule names. An approved request is applied as that person's change, and the version it makes names the requester too. If the object changed after the request was filed, nothing is applied and the page shows the value the object has now. The requester can withdraw an open request. Every step is in the audit log. A change to a column's description or to the data class cannot be requested yet;
 - shows the object's version history to anyone who may see the object: every accepted change with its number, who made it and when, and which fields changed from what to what. A change of data class advances the major number, any other the minor one. Two versions can be compared. Versions are only ever added: an attempt to change or remove one is refused and recorded;
 - shows the service state: whether the service is ready, the policy version in force, the number of registered objects and where the audit log is kept;
 - works in Ukrainian and English;
@@ -437,7 +478,7 @@ That is all of it. The interface offers only what works end to end: a screen is 
 Screens ahead, in this order:
 
 1. Adding data and deleting it, with a soft delete that can be undone before the data is removed for good; the catalog then lets an owner list their deleted objects.
-2. Rules that decide which changes apply at once and which wait for the owner, and export and import of descriptions with a trial run.
+2. Export and import of descriptions with a trial run.
 3. For security: the review queue, the access explainer and the audit log.
 4. For operators: policies in force and operator actions.
 

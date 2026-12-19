@@ -60,6 +60,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/credentials/check", s.admin(s.credentials))
 	mux.HandleFunc("POST /v1/policies/validate", s.admin(s.validatePolicies))
 	mux.HandleFunc("POST /v1/policies/reload", s.admin(s.reloadPolicies))
+	mux.HandleFunc("POST /v1/change-rules/reload", s.admin(s.reloadChangeRules))
 	mux.HandleFunc("POST /v1/identity/sync", s.admin(s.sync))
 	mux.HandleFunc("POST /v1/catalog/discover", s.admin(s.discover))
 	mux.HandleFunc("POST /v1/tokens", s.admin(s.issueToken))
@@ -199,7 +200,7 @@ func (s *Server) searchCatalog(w http.ResponseWriter, r *http.Request) {
 // object returns one object's page: its metadata and the actions the caller is allowed.
 // An object the caller may not browse answers like one that does not exist.
 func (s *Server) object(w http.ResponseWriter, r *http.Request) {
-	svc := &brain.Service{Authz: s.RT.Authz, Audit: s.RT.Audit}
+	svc := &brain.Service{Authz: s.RT.Authz, Audit: s.RT.Audit, Rules: s.RT.ChangeRules}
 	page, err := svc.Object(r.Context(), brain.Caller{Principal: principalFrom(r)}, r.PathValue("name"))
 	switch {
 	case errors.Is(err, brain.ErrNotFound):
@@ -237,18 +238,48 @@ func (s *Server) editObject(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "give a description, tags, or both")
 		return
 	}
-	changed, err := s.RT.Authz.Edit(principalFrom(r), req.Object, req.Description, req.Tags)
+	saved, err := s.RT.Requests.Edit(r.Context(), principalFrom(r), req.Object, req.Description, req.Tags)
+	if errors.Is(err, authz.ErrForbidden) {
+		s.refused(r, "object.edit_refused", req.Object, nil)
+	}
+	savedAnswer(w, saved, err)
+}
+
+// savedAnswer writes what became of a direct change: applied (200), waiting for approval
+// with nothing applied (202), refused for lack of MODIFY or by a change rule (403).
+func savedAnswer(w http.ResponseWriter, saved changereq.Saved, err error) {
 	switch {
 	case errors.Is(err, authz.ErrForbidden):
-		s.refused(r, "object.edit_refused", req.Object, nil)
+		// The same answer for a missing object and for a missing privilege.
 		fail(w, http.StatusForbidden, "you need MODIFY on this object")
+	case errors.Is(err, changereq.ErrRefused):
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error(), "refused_by_rule": true})
 	case errors.Is(err, tags.ErrNotStored):
 		fail(w, http.StatusServiceUnavailable, err.Error())
-	case err != nil:
+	case err != nil && len(saved.Waiting) == 0 && !saved.Changed && !isStore(err):
 		fail(w, http.StatusBadRequest, err.Error())
+	case err != nil:
+		slog.Error("saving a change failed", "err", err)
+		fail(w, http.StatusServiceUnavailable, "the change could not be stored")
+	case !saved.Changed && (len(saved.Waiting) > 0 || saved.Review != nil):
+		writeJSON(w, http.StatusAccepted, answerOf(saved))
 	default:
-		writeJSON(w, http.StatusOK, map[string]any{"changed": changed})
+		writeJSON(w, http.StatusOK, answerOf(saved))
 	}
+}
+
+// isStore tells a failure of the requests table from a change the service does not accept.
+func isStore(err error) bool { return strings.HasPrefix(err.Error(), "change requests:") }
+
+func answerOf(saved changereq.Saved) map[string]any {
+	out := map[string]any{"changed": saved.Changed, "applied": saved.Changed}
+	if len(saved.Waiting) > 0 {
+		out["waiting"] = saved.Waiting
+	}
+	if saved.Review != nil {
+		out["review"] = saved.Review
+	}
+	return out
 }
 
 // requestAnswer writes the outcome of filing or deciding a request.
@@ -258,8 +289,13 @@ func requestAnswer(w http.ResponseWriter, ok int, r changereq.Request, err error
 		writeJSON(w, ok, r)
 	case errors.Is(err, changereq.ErrNotFound):
 		fail(w, http.StatusNotFound, changereq.ErrNotFound.Error())
+	case errors.Is(err, changereq.ErrPassedOn):
+		// The owner agreed; the rules send the change on to security.
+		writeJSON(w, http.StatusAccepted, r)
 	case errors.Is(err, changereq.ErrForbidden), errors.Is(err, changereq.ErrOwn):
 		fail(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, changereq.ErrRefused):
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error(), "refused_by_rule": true})
 	case errors.Is(err, changereq.ErrStale), errors.Is(err, changereq.ErrClosed):
 		// The request comes back with the current and the proposed value.
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "request": r})
@@ -578,6 +614,17 @@ func (s *Server) reloadPolicies(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"applied": true, "version": set.Version()})
 }
 
+// reloadChangeRules re-reads the change rules. A set that is invalid, or whose tests
+// fail, is refused and the set in force stays.
+func (s *Server) reloadChangeRules(w http.ResponseWriter, _ *http.Request) {
+	set, err := s.RT.ReloadChangeRules() // writes its own audit record, for both outcomes
+	if err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"applied": false, "error": err.Error(), "active": s.RT.ChangeRules.Current().Version()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"applied": true, "version": set.Version()})
+}
+
 func (s *Server) sync(w http.ResponseWriter, r *http.Request) {
 	force := r.URL.Query().Get("force") == "true"
 	if !s.audited(w, r, audit.Record{Actor: "admin", Action: "identity.sync_requested", Details: details(map[string]bool{"force": force})}) {
@@ -725,20 +772,13 @@ func (s *Server) setClass(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, 1<<16, &req) {
 		return
 	}
-	rv, err := s.RT.Authz.SetClass(principalFrom(r), req.Object, req.Class)
-	switch {
-	case errors.Is(err, authz.ErrForbidden):
-		// The same answer for a missing object and for a missing privilege. The attempt
-		// is on record either way.
+	saved, err := s.RT.Requests.SetClass(r.Context(), principalFrom(r), req.Object, req.Class)
+	if errors.Is(err, authz.ErrForbidden) {
+		// The attempt is on record whether the object is missing or the privilege is.
 		s.refused(r, "object.class_change_refused", req.Object, map[string]string{"class": clip(req.Class, 64)})
-		fail(w, http.StatusForbidden, "you need MODIFY on this object")
-	case errors.Is(err, tags.ErrNotStored):
-		fail(w, http.StatusServiceUnavailable, err.Error())
-	case err != nil:
-		fail(w, http.StatusBadRequest, err.Error())
-	case rv != nil:
-		writeJSON(w, http.StatusAccepted, map[string]any{"applied": false, "review": rv})
-	default:
-		writeJSON(w, http.StatusOK, map[string]any{"applied": true})
 	}
+	if err == nil && !saved.Changed && saved.Review == nil && len(saved.Waiting) == 0 {
+		saved.Changed = true // the object already has this class: nothing to wait for
+	}
+	savedAnswer(w, saved, err)
 }

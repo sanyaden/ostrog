@@ -175,6 +175,12 @@ func (r *Registry) Edit(by model.Principal, name string, comment *string, newTag
 
 // EditFor is Edit for a change applied on the request of requester (a typed reference).
 func (r *Registry) EditFor(by model.Principal, requester, name string, comment *string, newTags map[string]string) (bool, error) {
+	return r.EditNoted(by, requester, "", name, comment, newTags)
+}
+
+// EditNoted is EditFor with a note for the audit record, such as the rule that let the
+// change apply.
+func (r *Registry) EditNoted(by model.Principal, requester, note, name string, comment *string, newTags map[string]string) (bool, error) {
 	if newTags != nil {
 		if err := r.ValidateTags(newTags); err != nil {
 			return false, err
@@ -237,6 +243,9 @@ func (r *Registry) EditFor(by model.Principal, requester, name string, comment *
 	e.Detail = strings.Join(fields, ", ")
 	if requester != "" {
 		e.Detail += " (requested by " + requester + ")"
+	}
+	if note != "" {
+		e.Detail += " (" + note + ")"
 	}
 	if err := r.commitLocked(e); err != nil {
 		return false, err
@@ -441,11 +450,33 @@ func (r *Registry) Len() int {
 // only for a member of the security group; otherwise it opens a review and returns it.
 // The caller is responsible for checking that by may modify the object (authz.SetClass does).
 func (r *Registry) SetClass(by model.Principal, name, class string) (*Review, error) {
+	return r.SetClassNoted(by, "", "", name, class)
+}
+
+// CheckClass reports whether class is a known class that the object's schema accepts.
+func (r *Registry) CheckClass(name, class string) error {
 	if err := r.cfg.Classes.Check(class); err != nil {
-		return nil, err
+		return err
 	}
 	if limit := r.cfg.SchemaMax[schemaOf(name)]; limit != "" && r.cfg.Classes.Rank(class) > r.cfg.Classes.Rank(limit) {
-		return nil, fmt.Errorf("%w: %s is above %s for %s", ErrAboveSchemaLimit, class, limit, schemaOf(name))
+		return fmt.Errorf("%w: %s is above %s for %s", ErrAboveSchemaLimit, class, limit, schemaOf(name))
+	}
+	return nil
+}
+
+// Raises reports whether class is above the object's current class.
+func (r *Registry) Raises(name, class string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	o, ok := r.objects[name]
+	return ok && r.cfg.Classes.Rank(class) > r.cfg.Classes.Rank(o.DataClass)
+}
+
+// SetClassNoted is SetClass for a change applied on the request of requester (a typed
+// reference, or empty), with a note for the audit record.
+func (r *Registry) SetClassNoted(by model.Principal, requester, note, name, class string) (*Review, error) {
+	if err := r.CheckClass(name, class); err != nil {
+		return nil, err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -458,8 +489,14 @@ func (r *Registry) SetClass(by model.Principal, name, class string) (*Review, er
 		return nil, nil
 	}
 	if r.cfg.Classes.Rank(class) > r.cfg.Classes.Rank(from) || by.InGroup(r.cfg.SecurityGroup) {
-		e := Event{Action: "object.class_change", Actor: by.Ref(), Object: name, Detail: from + " -> " + class, RequestID: requestID(),
+		e := Event{Action: "object.class_change", Actor: by.Ref(), Object: name, Detail: from + " -> " + class, RequestID: requestID(), Requester: requester,
 			Changes: []FieldChange{{Field: FieldClass, Old: str(from), New: str(class)}}}
+		if requester != "" {
+			e.Detail += " (requested by " + requester + ")"
+		}
+		if note != "" {
+			e.Detail += " (" + note + ")"
+		}
 		if err := r.commitLocked(e); err != nil {
 			return nil, err
 		}

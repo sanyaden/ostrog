@@ -22,6 +22,7 @@ import (
 	"github.com/sanyaden/ostrog/internal/authz"
 	"github.com/sanyaden/ostrog/internal/catalog"
 	"github.com/sanyaden/ostrog/internal/changereq"
+	"github.com/sanyaden/ostrog/internal/changerules"
 	"github.com/sanyaden/ostrog/internal/connectors"
 	"github.com/sanyaden/ostrog/internal/grants"
 	"github.com/sanyaden/ostrog/internal/identity"
@@ -114,12 +115,15 @@ type Config struct {
 	AllowPathCredentials bool   `yaml:"allow_path_credentials"`
 
 	Files struct {
-		Tags       string `yaml:"tags"`
-		Directory  string `yaml:"directory"`
-		Grants     string `yaml:"grants"`
-		Objects    string `yaml:"objects"`
-		Policies   string `yaml:"policies"`
-		Connectors string `yaml:"connectors"`
+		Tags      string `yaml:"tags"`
+		Directory string `yaml:"directory"`
+		Grants    string `yaml:"grants"`
+		Objects   string `yaml:"objects"`
+		Policies  string `yaml:"policies"`
+		// ChangeRules names the rules that decide which permitted changes apply at
+		// once and which wait. Without it the built-in rules apply.
+		ChangeRules string `yaml:"change_rules"`
+		Connectors  string `yaml:"connectors"`
 	} `yaml:"files"`
 
 	// Agents lists the MCP tools of each service principal. An agent that is not
@@ -265,16 +269,18 @@ func readYAML(path string, out any) error {
 
 // Runtime is the wired set of services.
 type Runtime struct {
-	Config     *Config
-	Audit      *audit.Log
-	Directory  *identity.Directory
-	Grants     *grants.Store
-	Objects    *tags.Registry
-	Policies   *policy.Store
-	Connectors *connectors.Registry
-	Authz      *authz.Authorizer
-	Catalog    *catalog.Client // nil when no Unity Catalog is configured
-	Metrics    *metrics.Registry
+	Config    *Config
+	Audit     *audit.Log
+	Directory *identity.Directory
+	Grants    *grants.Store
+	Objects   *tags.Registry
+	Policies  *policy.Store
+	// ChangeRules holds the change rules in force.
+	ChangeRules *changerules.Store
+	Connectors  *connectors.Registry
+	Authz       *authz.Authorizer
+	Catalog     *catalog.Client // nil when no Unity Catalog is configured
+	Metrics     *metrics.Registry
 
 	operations  *metrics.Counter
 	lastSuccess *metrics.Gauge
@@ -559,6 +565,13 @@ func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
 	}); err != nil {
 		return nil, err
 	}
+	rt.ChangeRules = changerules.NewStore(rt.Objects.Classes())
+	rt.Requests.Rules = rt.ChangeRules
+	if c.Files.ChangeRules != "" {
+		if _, err := rt.ReloadChangeRules(); err != nil {
+			return nil, err
+		}
+	}
 
 	if c.UnityCatalog.URL != "" {
 		tok, err := Secret("unity_catalog.token_env", c.UnityCatalog.TokenEnv, 1)
@@ -643,6 +656,43 @@ func (rt *Runtime) reloadPolicies() (*policy.Set, error) {
 			}
 		}
 		return nil, fmt.Errorf("policies: %w", err)
+	}
+	return set, nil
+}
+
+// ReloadChangeRules re-reads the change rules. An invalid file, or one whose tests fail,
+// leaves the set in force as it was. Both outcomes are written to the audit log.
+func (rt *Runtime) ReloadChangeRules() (*changerules.Set, error) {
+	if rt.Config.Files.ChangeRules == "" {
+		return nil, errors.New("change rules: no rule file is configured (files.change_rules); the built-in rules apply")
+	}
+	set, err := rt.reloadChangeRules()
+	rt.ran("change_rules_reload", err)
+	return set, err
+}
+
+func (rt *Runtime) reloadChangeRules() (*changerules.Set, error) {
+	src, err := os.ReadFile(rt.Config.Path(rt.Config.Files.ChangeRules))
+	if err != nil {
+		return nil, err
+	}
+	recorded := false
+	set, err := rt.ChangeRules.ApplyIf(src, func(set *changerules.Set) error {
+		// The new version goes on record before it takes effect: no audit, no change.
+		recorded = true
+		if werr := rt.Audit.Write(context.Background(), audit.Record{Actor: "ostrog", Action: "change_rules.apply", Decision: "allow", Object: set.Version()}); werr != nil {
+			return fmt.Errorf("the audit log is unavailable, so the change was not applied: %w", werr)
+		}
+		return nil
+	})
+	if err != nil {
+		if !recorded {
+			d, _ := json.Marshal(map[string]string{"error": clip(err.Error(), 4000), "active": rt.ChangeRules.Current().Version()})
+			if werr := rt.Audit.Write(context.Background(), audit.Record{Actor: "ostrog", Action: "change_rules.apply", Decision: "deny", Details: d}); werr != nil {
+				slog.Error("audit write failed", "action", "change_rules.apply", "err", werr)
+			}
+		}
+		return nil, fmt.Errorf("change rules: %w", err)
 	}
 	return set, nil
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/sanyaden/ostrog/internal/audit"
 	"github.com/sanyaden/ostrog/internal/authz"
+	"github.com/sanyaden/ostrog/internal/changerules"
 	"github.com/sanyaden/ostrog/internal/model"
 )
 
@@ -206,6 +207,10 @@ type Action struct {
 	Name    string `json:"action"`
 	Allowed bool   `json:"allowed"`
 	Reason  string `json:"reason,omitempty"` // why not, when denied
+	// Outcome says what the change rules do with an allowed change: "apply" at once,
+	// "wait" for the Approver role ("owner" or "security"), or "refuse".
+	Outcome  string `json:"outcome,omitempty"`
+	Approver string `json:"approver,omitempty"`
 }
 
 // The actions that exist.
@@ -295,10 +300,19 @@ func (s *Service) Object(ctx context.Context, c Caller, name string) (ObjectPage
 	}
 	allowed, reason := s.Authz.MayChangeClass(c.Principal, res.Name)
 	edit, why := s.Authz.MayEdit(c.Principal, res.Name)
+	// What the rules do with a change this person is allowed to make. For a class it is
+	// the answer for a raise: lowering always waits for security.
+	ruled := func(a Action, kind string) Action {
+		if a.Allowed && s.Rules != nil {
+			d := s.Rules.For(c.Principal, page.Owner == c.Principal.Ref(), res, kind)
+			a.Outcome, a.Approver = d.Outcome, d.Approver
+		}
+		return a
+	}
 	page.Actions = []Action{
-		{Name: ActionEditDescription, Allowed: edit, Reason: why},
-		{Name: ActionChangeTags, Allowed: edit, Reason: why},
-		{Name: ActionChangeClass, Allowed: allowed, Reason: reason},
+		ruled(Action{Name: ActionEditDescription, Allowed: edit, Reason: why}, changerules.ActionDescription),
+		ruled(Action{Name: ActionChangeTags, Allowed: edit, Reason: why}, changerules.ActionTag),
+		ruled(Action{Name: ActionChangeClass, Allowed: allowed, Reason: reason}, changerules.ActionClassRaise),
 		{Name: ActionSeeHistory, Allowed: true}, // whoever may browse the object may see its history
 	}
 	// A person who may see the object but not change it asks its owner instead.

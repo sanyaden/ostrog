@@ -175,6 +175,10 @@ export interface ObjectAction {
   action: string;
   allowed: boolean;
   reason: string;
+  /** What the change rules do with an allowed change: "apply", "wait" or "refuse". */
+  outcome: string;
+  /** Who approves a change that waits: "owner" or "security". */
+  approver: string;
 }
 
 export interface ObjectPage extends CatalogItem {
@@ -208,27 +212,9 @@ export async function objectPage(name: string): Promise<ObjectPage> {
     columns: b.columns.map((c: Record<string, unknown>) => ({ name: str(c.name), type: str(c.type), masked: c.masked === true, tags: tagMap(c.tags) })),
     classes: b.classes.filter((c): c is string => typeof c === "string"),
     maxClass: str(b.max_class),
-    actions: b.actions.map((a: Record<string, unknown>) => ({ action: str(a.action), allowed: a.allowed === true, reason: str(a.reason) })),
+    actions: b.actions.map((a: Record<string, unknown>) => ({ action: str(a.action), allowed: a.allowed === true, reason: str(a.reason), outcome: str(a.outcome), approver: str(a.approver) })),
     tagDictionary: b.tag_dictionary && typeof b.tag_dictionary === "object" ? (b.tag_dictionary as Record<string, string[]>) : {},
   };
-}
-
-/** Changes an object's data class. "review" means the change waits for security. */
-export async function changeClass(csrf: string, object: string, dataClass: string): Promise<"applied" | "review"> {
-  let res: Response;
-  try {
-    res = await fetch("/v1/objects/class", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Ostrog-CSRF": csrf },
-      credentials: "same-origin",
-      body: JSON.stringify({ object, class: dataClass }),
-    });
-  } catch {
-    throw new ApiError(null);
-  }
-  if (res.status === 200) return "applied";
-  if (res.status === 202) return "review";
-  throw new ApiError(res.status);
 }
 
 async function post(path: string, csrf: string, body: unknown): Promise<Response> {
@@ -244,16 +230,52 @@ async function post(path: string, csrf: string, body: unknown): Promise<Response
   }
 }
 
-/** Saves a description, tags, or both. "same" means the save changed nothing. */
-export async function editObject(csrf: string, object: string, change: { description?: string; tags?: Record<string, string> }): Promise<"changed" | "same"> {
-  const res = await post("/v1/objects/edit", csrf, { object, ...change });
-  if (res.status !== 200) throw new ApiError(res.status);
+async function answerBody(res: Response): Promise<Record<string, unknown>> {
   try {
-    const b = (await res.json()) as Record<string, unknown>;
-    return b.changed === true ? "changed" : "same";
+    return (await res.json()) as Record<string, unknown>;
   } catch {
     throw new ApiError(res.status);
   }
+}
+
+/** True when a 403 says that a change rule, not a missing privilege, refused the change. */
+async function ruled(res: Response): Promise<boolean> {
+  if (res.status !== 403) return false;
+  try {
+    return ((await res.json()) as Record<string, unknown>).refused_by_rule === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What became of a save: "changed" at once, "same" (nothing differed), "waiting" for
+ * approval, "partly" (some fields changed, the others wait), or "ruled" (a change rule
+ * refused it and nothing changed).
+ */
+export type SaveResult = "changed" | "same" | "waiting" | "partly" | "ruled";
+
+/** Saves a description, tags, or both. The change rules decide what applies at once. */
+export async function editObject(csrf: string, object: string, change: { description?: string; tags?: Record<string, string> }): Promise<SaveResult> {
+  const res = await post("/v1/objects/edit", csrf, { object, ...change });
+  if (await ruled(res.clone())) return "ruled";
+  if (res.status !== 200 && res.status !== 202) throw new ApiError(res.status);
+  const b = await answerBody(res);
+  const waiting = Array.isArray(b.waiting) && b.waiting.length > 0;
+  if (b.changed === true) return waiting ? "partly" : "changed";
+  return waiting ? "waiting" : "same";
+}
+
+/**
+ * Changes an object's data class. "review" means a lowering waits for security,
+ * "waiting" that a raise waits for approval, "ruled" that a change rule refused it.
+ */
+export async function changeClass(csrf: string, object: string, dataClass: string): Promise<"applied" | "review" | "waiting" | "ruled"> {
+  const res = await post("/v1/objects/class", csrf, { object, class: dataClass });
+  if (await ruled(res.clone())) return "ruled";
+  if (res.status === 200) return "applied";
+  if (res.status !== 202) throw new ApiError(res.status);
+  return (await answerBody(res)).review ? "review" : "waiting";
 }
 
 /** One field of a version: its value before and after. null means "not there". */
@@ -303,10 +325,15 @@ export interface ChangeRequest {
   reason: string;
   requester: string;
   assignee: string;
+  /** The role that decides: "owner" or "security". */
+  approver: string;
   status: string;
   created: string;
   decidedBy: string;
   decisionReason: string;
+  /** What the signed-in person may do with this request. */
+  mayDecide: boolean;
+  mayWithdraw: boolean;
 }
 
 function orNull(v: unknown): string | null {
@@ -325,6 +352,9 @@ function request(v: unknown): ChangeRequest {
     reason: str(r.reason),
     requester: str(r.requester),
     assignee: str(r.assignee),
+    approver: str(r.approver),
+    mayDecide: r.may_decide === true,
+    mayWithdraw: r.may_withdraw === true,
     status: r.status,
     created: str(r.created),
     decidedBy: str(r.decided_by),
@@ -348,11 +378,15 @@ export async function fileRequest(csrf: string, object: string, field: string, v
 
 /**
  * Approves, rejects or withdraws a request. "stale" means nothing was applied because the
- * object changed after the request was filed, or someone else closed the request first.
+ * object changed after the request was filed, or someone else closed the request first;
+ * "passed" that the approval stands but the rules send the request on to security;
+ * "ruled" that a change rule refuses the change.
  */
-export async function decideRequest(csrf: string, id: number, decision: "approve" | "reject" | "withdraw", reason = ""): Promise<"done" | "stale"> {
+export async function decideRequest(csrf: string, id: number, decision: "approve" | "reject" | "withdraw", reason = ""): Promise<"done" | "stale" | "passed" | "ruled"> {
   const res = await post(`/v1/requests/${id}/${decision}`, csrf, { reason });
+  if (await ruled(res.clone())) return "ruled";
   if (res.status === 200) return "done";
+  if (res.status === 202) return "passed";
   if (res.status === 409) return "stale";
   throw new ApiError(res.status);
 }
