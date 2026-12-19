@@ -9,12 +9,18 @@ GOLANGCI_LINT_VERSION := v2.14.0
 GOSEC_VERSION := v2.30.0
 GOVULNCHECK_VERSION := v1.11.0
 
-.PHONY: help build test cover lint sec vuln check tools env up down logs seed integration smoke load
+.PHONY: help web web-check build test cover lint sec vuln check tools env up down logs seed integration smoke load
 
 help: ## Show this list
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-12s %s\n", $$1, $$2}'
 
-build: ## Build the ostrog binary into bin/
+web: ## Build the web interface into internal/webui/dist (needs Node 22 or newer)
+	cd web && npm ci --no-audit --no-fund && npm run build
+
+web-check: ## Type check, tests and licence check of the web interface
+	cd web && npm ci --no-audit --no-fund && npm run typecheck && npm test && npm run licenses
+
+build: ## Build the ostrog binary into bin/ (run "make web" first to include the interface)
 	CGO_ENABLED=0 go build -trimpath -o bin/ostrog ./cmd/ostrog
 
 test: ## Unit tests with the race detector
