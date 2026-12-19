@@ -1215,3 +1215,112 @@ describe("access explainer", () => {
   });
 });
 
+describe("audit screen", () => {
+  const guard = { status: 200, body: { sign_in: true, user: "alice", groups: ["security"], csrf: "c-1", security: true } };
+  const denial = { seq: 41, time: "2026-12-19T10:00:00Z", actor: "sp:research-agent", on_behalf_of: "user:bob", action: "trino.allow", object: "tpch.tiny.orders", decision: "deny", policies: ["deny-agents-orders"], request_id: "q-7", details: { reason: "no SELECT" }, prev_hash: "aa11", hash: "bb22" };
+  const second = { seq: 42, time: "2026-12-19T10:00:01Z", actor: "sp:research-agent", action: "trino.rowFilters", decision: "deny", request_id: "q-7", prev_hash: "bb22", hash: "cc33" };
+
+  function openAudit(routes: Record<string, { status: number; body: unknown }>, ses = guard) {
+    const live: Record<string, { status: number; body: unknown }> = { ...up, "/v1/session": ses, "/v1/uploads/config": { status: 200, body: { enabled: false } }, ...routes };
+    answer(live);
+    window.history.replaceState(null, "", BASE + "audit");
+    render(<App />);
+    return live;
+  }
+  const audits = () => calls.filter((c) => c.path.startsWith("/v1/audit"));
+
+  it("Scenario: Idle screen - sends no audit query until the person asks", async () => {
+    openAudit({ "/v1/audit": { status: 200, body: { records: [] } } });
+    expect((await screen.findByRole("link", { name: "Аудит" })).getAttribute("aria-current")).toBe("page");
+    await screen.findByRole("button", { name: "Шукати" });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(audits()).toHaveLength(0);
+  });
+
+  it("Scenario: One agent's denials for a day - lists them in order with their policies", async () => {
+    openAudit({ "/v1/audit": { status: 200, body: { records: [denial, second] } } });
+    fireEvent.change(await screen.findByRole("textbox", { name: "Хто діяв" }), { target: { value: " sp:research-agent " } });
+    fireEvent.change(screen.getByRole("combobox", { name: "Рішення" }), { target: { value: "deny" } });
+    fireEvent.change(screen.getByLabelText("Від"), { target: { value: "2026-12-19T00:00" } });
+    fireEvent.change(screen.getByLabelText("До"), { target: { value: "2026-12-20T00:00" } });
+    fireEvent.click(screen.getByRole("button", { name: "Шукати" }));
+    const rows = await screen.findAllByRole("row");
+    expect(rows.map((r) => r.querySelector("th")?.textContent).slice(1)).toEqual(["41", "42"]);
+    expect(rows[1].textContent).toContain("deny-agents-orders");
+    expect(rows[1].textContent).toContain("від імені user:bob");
+    const asked = new URLSearchParams(audits()[0].path.split("?")[1]);
+    expect(asked.get("actor")).toBe("sp:research-agent");
+    expect(asked.get("decision")).toBe("deny");
+    expect(asked.get("from")).toBe(new Date("2026-12-19T00:00").toISOString());
+    expect(asked.get("to")).toBe(new Date("2026-12-20T00:00").toISOString());
+    expect(asked.get("limit")).toBe("200");
+    expect(asked.has("object")).toBe(false);
+    expect(screen.getByText("Записів: 2.")).toBeTruthy();
+  });
+
+  it("opens one record, lists all records of its request and saves the result to a file", async () => {
+    openAudit({ "/v1/audit": { status: 200, body: { records: [denial] } } });
+    fireEvent.click(await screen.findByRole("button", { name: "Шукати" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Відкрити запис 41" }));
+    const region = screen.getByRole("region", { name: "Запис 41" });
+    expect(region.textContent).toContain("bb22");
+    expect(region.textContent).toContain("aa11");
+    expect(region.textContent).toContain("no SELECT");
+    expect(region.textContent).toContain("q-7");
+
+    const made: Blob[] = [];
+    const create = vi.fn((b: Blob) => {
+      made.push(b);
+      return "blob:x";
+    });
+    const revoke = vi.fn();
+    vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: create, revokeObjectURL: revoke }));
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    fireEvent.click(screen.getByRole("button", { name: "Зберегти результат у файл" }));
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(revoke).toHaveBeenCalledWith("blob:x");
+    expect(JSON.parse(await made[0].text())[0].seq).toBe(41);
+    click.mockRestore();
+
+    fireEvent.click(within(region).getByRole("button", { name: "Усі записи цього запиту" }));
+    await waitFor(() => expect(audits()).toHaveLength(2));
+    const asked = new URLSearchParams(audits()[1].path.split("?")[1]);
+    expect([...asked.keys()].sort()).toEqual(["limit", "request_id"]);
+    expect(asked.get("request_id")).toBe("q-7");
+    await screen.findByRole("button", { name: "Відкрити запис 41" });
+    expect(screen.queryByRole("region", { name: "Запис 41" })).toBeNull();
+  });
+
+  it("Scenario: Chain broken - shows the first broken sequence number", async () => {
+    const routes = openAudit({ "/v1/audit/verify": { status: 200, body: { intact: false, first_broken_seq: 17, head: "x" } } });
+    fireEvent.click(await screen.findByRole("button", { name: "Перевірити ланцюжок" }));
+    const alert = await screen.findByText(/Ланцюжок порушено/);
+    expect(alert.getAttribute("role")).toBe("alert");
+    expect(alert.textContent).toContain("17");
+    routes["/v1/audit/verify"] = { status: 200, body: { intact: true, first_broken_seq: 0, head: "x" } };
+    fireEvent.click(screen.getByRole("button", { name: "Перевірити ланцюжок" }));
+    expect(await screen.findByText(/Ланцюжок цілий/)).toBeTruthy();
+    routes["/v1/audit/verify"] = { status: 500, body: {} };
+    fireEvent.click(screen.getByRole("button", { name: "Перевірити ланцюжок" }));
+    expect(await screen.findByText(/500/)).toBeTruthy();
+    expect(screen.queryByText(/Ланцюжок цілий/)).toBeNull();
+  });
+
+  it("Scenario: Hidden route called directly - a refusal or a failure is never shown as an empty result", async () => {
+    const routes = openAudit({ "/v1/audit": { status: 403, body: {} } }, { status: 200, body: { sign_in: true, user: "bob", groups: ["staff"], csrf: "c-2", security: false } });
+    expect(screen.queryByRole("link", { name: "Аудит" })).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "Шукати" }));
+    expect((await screen.findByText("Журнал аудиту читає лише служба безпеки.")).getAttribute("role")).toBe("alert");
+    expect(screen.queryByText(/записів немає/)).toBeNull();
+    routes["/v1/audit"] = { status: 400, body: {} };
+    fireEvent.click(screen.getByRole("button", { name: "Шукати" }));
+    expect(await screen.findByText(/Сервіс не прийняв цей пошук/)).toBeTruthy();
+    routes["/v1/audit"] = { status: 503, body: {} };
+    fireEvent.click(screen.getByRole("button", { name: "Шукати" }));
+    expect(await screen.findByText(/503/)).toBeTruthy();
+    routes["/v1/audit"] = { status: 200, body: { records: [] } };
+    fireEvent.click(screen.getByRole("button", { name: "Шукати" }));
+    expect(await screen.findByText("За цим пошуком записів немає.")).toBeTruthy();
+  });
+});
+
