@@ -205,7 +205,7 @@ func serve(args []string) error {
 	}
 	if cfg.MCPListen != "" {
 		svc := &brain.Service{Authz: rt.Authz, Audit: rt.Audit, Querier: q}
-		servers = append(servers, newServer(cfg.MCPListen, metrics.HTTP(rt.Metrics, "mcp", mcpserver.HTTPHandler(svc, rt.Directory.Authenticate, cfg.ToolsFor)), 5*time.Minute))
+		servers = append(servers, newServer(cfg.MCPListen, metrics.HTTP(rt.Metrics, "mcp", mcpserver.HTTPHandler(svc, rt.Authenticate, cfg.ToolsFor)), 5*time.Minute))
 	}
 
 	if len(cfg.UnityCatalog.DiscoverCatalogs) > 0 {

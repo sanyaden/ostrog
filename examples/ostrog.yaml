@@ -37,6 +37,13 @@ identity:
   #   token_env: OSTROG_SCIM_TOKEN
   # sync_interval: 15m
   token_ttl: 1h
+  # Accept access tokens of an OpenID Connect provider (Keycloak and others). Ostrog only
+  # validates them: people and machine clients get their tokens from the provider.
+  # oidc:
+  #   issuer: https://idp.example.com/realms/data   # exactly as in the tokens' "iss"
+  #   audience: ostrog                              # tokens for other services are refused
+  #   groups_source: directory                      # or "token": groups from the "groups" claim
+  # own_tokens: false   # POST /v1/tokens; on without oidc, off with it unless set here
 
 admin_token_env: OSTROG_ADMIN_TOKEN
 gateway_only_class: confidential   # confidential and above: never readable through file credentials

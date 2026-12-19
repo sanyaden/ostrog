@@ -136,7 +136,7 @@ func (s *Server) admin(h http.HandlerFunc) http.HandlerFunc {
 // user requires the token of an active user.
 func (s *Server) user(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		p, err := s.RT.Directory.Authenticate(bearer(r))
+		p, err := s.RT.Authenticate(bearer(r))
 		if err != nil || p.Kind != model.KindUser {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="ostrog"`)
 			fail(w, http.StatusUnauthorized, "user token required")
@@ -304,6 +304,10 @@ func (s *Server) issueToken(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, 1<<16, &req) {
 		return
 	}
+	if !s.RT.Config.OwnTokens() {
+		fail(w, http.StatusForbidden, config.ErrOwnTokensOff.Error())
+		return
+	}
 	if _, err := s.RT.Directory.Resolve(req.Principal); err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
@@ -312,7 +316,7 @@ func (s *Server) issueToken(w http.ResponseWriter, r *http.Request) {
 	if !s.audited(w, r, audit.Record{Actor: "admin", Action: "token.issue", Object: req.Principal, Decision: "allow"}) {
 		return
 	}
-	tok, exp, err := s.RT.Directory.IssueToken(req.Principal)
+	tok, exp, err := s.RT.IssueToken(req.Principal)
 	if err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
@@ -380,7 +384,7 @@ func (s *Server) verifyAudit(w http.ResponseWriter, r *http.Request) {
 // auditChangeAttempt refuses every attempt to change the log and records the attempt.
 func (s *Server) auditChangeAttempt(w http.ResponseWriter, r *http.Request) {
 	actor := "anonymous"
-	if p, err := s.RT.Directory.Authenticate(bearer(r)); err == nil {
+	if p, err := s.RT.Authenticate(bearer(r)); err == nil {
 		actor = p.Ref()
 	} else if s.isAdmin(r) {
 		actor = "admin"
