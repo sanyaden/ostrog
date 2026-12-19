@@ -62,3 +62,8 @@ a:focus-visible, button:focus-visible, select:focus-visible { outline: 2px solid
 @media (max-width: 48rem) {
   .shell { grid-template: "top" auto "side" auto "main" 1fr / 1fr; }
   }
+
+.account { display: inline-flex; align-items: center; gap: 0.75rem; margin-left: auto; }
+.account-who { font-weight: 600; }
+.account-groups { color: var(--muted); font-size: 0.875rem; }
+.account-action { margin-left: auto; }

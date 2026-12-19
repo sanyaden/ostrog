@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -47,20 +48,110 @@ func TestProviderTokenOfAPerson(t *testing.T) {
 	}
 }
 
-// Scenario: a token for a person the directory does not hold, or holds as inactive, is refused.
-func TestProviderTokenOfAnUnknownPersonIsRefused(t *testing.T) {
+func created(t *testing.T, rt *Runtime) []string {
+	t.Helper()
+	recs, err := rt.Audit.Query(ctx, audit.Filter{Action: "identity.user_created_at_sign_in"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make([]string, len(recs))
+	for i, r := range recs {
+		out[i] = r.Object
+	}
+	return out
+}
+
+// Scenarios: first sign-in; no access until something grants it; a disabled person is
+// not created again; machine clients are never created.
+func TestPersonCreatedAtFirstSignIn(t *testing.T) {
 	rt, p := withProvider(t, "")
+	tok := p.Token(t, map[string]any{"sub": "x", "preferred_username": "mallory", "azp": "ostrog-web", "groups": []string{"security"}})
+	m, err := rt.Authenticate(tok)
+	if err != nil || m.ID != "mallory" || len(m.Groups) != 0 || len(m.Attributes) != 0 {
+		t.Fatalf("created with no groups and no attributes: %+v %v", m, err)
+	}
+	if _, err := rt.Authenticate(tok); err != nil {
+		t.Fatal(err)
+	}
+	if got := created(t, rt); len(got) != 1 || got[0] != "user:mallory" {
+		t.Fatalf("the creation is recorded once: %v", got)
+	}
+	// Nothing is granted to them: not even what all staff read.
+	if _, d := rt.Authz.Read(m, "tpch.tiny.nation", nil); d.Allow {
+		t.Fatal("a person created at sign-in must have no access")
+	}
+	// A person the directory holds as inactive is refused, not created again.
+	res := rt.Directory.ForceSync(ctx, snapshot{Users: []identity.SnapshotUser{{ID: "alice", Active: true}, {ID: "mallory", Active: false}}})
+	if res.Failed {
+		t.Fatal(res.Error)
+	}
+	if _, err := rt.Authenticate(tok); !errors.Is(err, identity.ErrBadToken) {
+		t.Fatalf("disabled: %v", err)
+	}
+	// A person cannot name themselves into a service principal, and a token that names nobody is refused.
 	for _, c := range []map[string]any{
-		{"sub": "x", "preferred_username": "mallory", "azp": "ostrog-web"},
-		{"sub": "x", "preferred_username": "research-agent", "azp": "ostrog-web"}, // a person cannot name themselves into a service principal
-		{"sub": "x"}, // names nobody
+		{"sub": "x", "preferred_username": "research-agent", "azp": "ostrog-web"},
+		{"sub": "x", "preferred_username": "not a valid id", "azp": "ostrog-web"},
+		{"sub": "x"},
 	} {
 		if _, err := rt.Authenticate(p.Token(t, c)); !errors.Is(err, identity.ErrBadToken) {
 			t.Errorf("%v: %v", c, err)
 		}
 	}
-	if got := refusals(t, rt); len(got) != 3 || !strings.Contains(got[2], "neither a user") {
+	if got := refusals(t, rt); len(got) != 4 || !strings.Contains(got[3], "neither a user") {
 		t.Fatalf("every refusal is recorded with its reason: %v", got)
+	}
+	if got := created(t, rt); len(got) != 1 {
+		t.Fatalf("nobody else was created: %v", got)
+	}
+}
+
+type snapshot identity.Snapshot
+
+func (s snapshot) Snapshot(context.Context) (identity.Snapshot, error) {
+	return identity.Snapshot(s), nil
+}
+
+// Scenario: directory sync leaves a person created at sign-in alone until its source knows them.
+func TestSyncAndPeopleCreatedAtSignIn(t *testing.T) {
+	rt, p := withProvider(t, "")
+	tok := p.Token(t, map[string]any{"sub": "x", "preferred_username": "mallory"})
+	if _, err := rt.Authenticate(tok); err != nil {
+		t.Fatal(err)
+	}
+	everyone := []identity.SnapshotUser{{ID: "alice", Active: true}, {ID: "bob", Active: true}, {ID: "carol", Active: true}, {ID: "rita", Active: true}, {ID: "dave", Active: true}}
+	res := rt.Directory.Sync(ctx, snapshot{Users: everyone})
+	if res.Failed || res.Removed != 0 {
+		t.Fatalf("a source that does not list them leaves them alone: %+v", res)
+	}
+	if _, err := rt.Authenticate(tok); err != nil {
+		t.Fatal(err)
+	}
+	// Once the source lists them, the source decides.
+	res = rt.Directory.Sync(ctx, snapshot{Users: append(everyone, identity.SnapshotUser{ID: "mallory", Active: true, Groups: []string{"staff"}})})
+	if m, err := rt.Authenticate(tok); res.Failed || err != nil || strings.Join(m.Groups, ",") != "staff" {
+		t.Fatalf("%+v %+v %v", res, m, err)
+	}
+	res = rt.Directory.Sync(ctx, snapshot{Users: everyone})
+	if res.Failed || res.Removed != 1 {
+		t.Fatalf("now the source removes them: %+v", res)
+	}
+	if _, err := rt.Authenticate(tok); err == nil {
+		t.Fatal("removed by the source, so refused and not created again")
+	}
+}
+
+// Scenario: the setting is "refuse".
+func TestUnknownPersonRefusedWhenConfigured(t *testing.T) {
+	rt, p := withProvider(t, "    unknown_users: refuse\n")
+	if _, err := rt.Authenticate(p.Token(t, map[string]any{"sub": "x", "preferred_username": "mallory", "azp": "ostrog-web"})); !errors.Is(err, identity.ErrBadToken) {
+		t.Fatal(err)
+	}
+	if got := refusals(t, rt); len(got) != 1 || !strings.Contains(got[0], "mallory") {
+		t.Fatalf("refusals: %v", got)
+	}
+	if len(created(t, rt)) != 0 {
+		t.Fatal("nobody is created")
 	}
 }
 
@@ -134,9 +225,13 @@ func TestGroupsFromTheToken(t *testing.T) {
 	if err != nil || len(dave.Groups) != 0 {
 		t.Fatalf("%+v %v", dave, err)
 	}
-	// The person still has to be an active user of the directory.
-	if _, err := rt.Authenticate(p.Token(t, map[string]any{"sub": "u3", "email_name": "mallory", "roles": []string{"security"}})); err == nil {
-		t.Fatal("unknown user accepted")
+	// A person created at sign-in gets the token's groups like anyone else.
+	m, err := rt.Authenticate(p.Token(t, map[string]any{"sub": "u3", "email_name": "mallory", "roles": []string{"staff"}}))
+	if err != nil || strings.Join(m.Groups, ",") != "staff" {
+		t.Fatalf("%+v %v", m, err)
+	}
+	if _, d := rt.Authz.Read(m, "tpch.tiny.nation", nil); !d.Allow {
+		t.Fatalf("staff reads reference data: %+v", d)
 	}
 	// A service principal's groups stay those of its registration.
 	a, err := rt.Authenticate(p.Token(t, map[string]any{"sub": "s", "email_name": "svc-research-agent", "client_id": "research-agent", "roles": []string{"security"}}))
@@ -231,6 +326,27 @@ func TestOIDCValidation(t *testing.T) {
 	v := cfg.Identity.OIDC.verifier()
 	if v.Skew != time.Minute || v.RefreshInterval != 5*time.Minute || len(v.Algorithms) != 3 || cfg.OwnTokens() {
 		t.Fatalf("%+v", v)
+	}
+	// Sign-in to the web interface: built only when configured, with its secret from the environment.
+	web := "  oidc: {issuer: 'https://idp.example.com', audience: ostrog, groups_source: token, browser: {client_id: ostrog-web, client_secret_env: OSTROG_TEST_WEB_SECRET, public_url: 'https://ostrog.example.com', scopes: [openid, profile, groups], session_ttl: 4h, idle_ttl: 10m}}\n"
+	cfg, err = Load(testenv.Examples(t, "../..", at, at+web))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfg.Build(ctx); err == nil {
+		t.Fatal("a missing client secret must stop the start")
+	}
+	t.Setenv("OSTROG_TEST_WEB_SECRET", "0123456789abcdef0123")
+	rt, err := cfg.Build(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	if m := rt.Sessions; m == nil || m.Cfg.ClientSecret == "" || m.Cfg.GroupsClaim != "groups" || m.IDTokens.Audience != "ostrog-web" || m.Admit == nil || m.Cfg.SessionTTL != 4*time.Hour {
+		t.Fatalf("%+v", rt.Sessions)
+	}
+	if plain := build(t); plain.Sessions != nil {
+		t.Fatal("no sign-in without configuration")
 	}
 	if clipDetail(strings.Repeat("x", 400)) != strings.Repeat("x", 300) {
 		t.Fatal("clip")

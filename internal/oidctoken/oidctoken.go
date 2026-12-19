@@ -386,6 +386,35 @@ func (v *Verifier) getJSON(ctx context.Context, url string, out any) error {
 	return json.Unmarshal(body, out)
 }
 
+// Endpoints are the provider's addresses a sign-in in the browser needs.
+type Endpoints struct {
+	Authorization string
+	Token         string
+}
+
+// Endpoints reads the provider's discovery document. The document must name this
+// verifier's issuer, and an https issuer must publish https endpoints.
+func (v *Verifier) Endpoints(ctx context.Context) (Endpoints, error) {
+	var doc struct {
+		Issuer string `json:"issuer"`
+		Auth   string `json:"authorization_endpoint"`
+		Token  string `json:"token_endpoint"`
+	}
+	if err := v.getJSON(ctx, strings.TrimRight(v.Issuer, "/")+"/.well-known/openid-configuration", &doc); err != nil {
+		return Endpoints{}, fmt.Errorf("discovery: %w", err)
+	}
+	if doc.Issuer != v.Issuer {
+		return Endpoints{}, errors.New("discovery: the document names another issuer")
+	}
+	if doc.Auth == "" || doc.Token == "" {
+		return Endpoints{}, errors.New("discovery: no authorization or token endpoint")
+	}
+	if strings.HasPrefix(v.Issuer, "https://") && (!strings.HasPrefix(doc.Auth, "https://") || !strings.HasPrefix(doc.Token, "https://")) {
+		return Endpoints{}, errors.New("discovery: an endpoint is not https")
+	}
+	return Endpoints{Authorization: doc.Auth, Token: doc.Token}, nil
+}
+
 type jwk struct {
 	Kty string `json:"kty"`
 	Kid string `json:"kid"`

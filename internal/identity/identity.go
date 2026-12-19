@@ -80,14 +80,17 @@ const maxRuns = 100
 
 // Directory is the in-memory view of principals. It is safe for concurrent use.
 type Directory struct {
-	mu      sync.RWMutex
-	users   map[string]*SnapshotUser
-	groups  map[string]bool
-	sps     map[string]*ServicePrincipal
-	tokens  map[string]token // sha256(token) -> principal; raw tokens are never stored
-	onEvent func(Event)
-	runs    []SyncResult
-	now     func() time.Time
+	mu    sync.RWMutex
+	users map[string]*SnapshotUser
+	// admitted holds the users created at their first sign-in. A sync whose source does
+	// not list them leaves them alone; once the source lists one, the source decides.
+	admitted map[string]bool
+	groups   map[string]bool
+	sps      map[string]*ServicePrincipal
+	tokens   map[string]token // sha256(token) -> principal; raw tokens are never stored
+	onEvent  func(Event)
+	runs     []SyncResult
+	now      func() time.Time
 
 	// TokenTTL is the lifetime of issued tokens. Zero means DefaultTokenTTL.
 	TokenTTL time.Duration
@@ -102,12 +105,13 @@ func NewDirectory(onEvent func(Event)) *Directory {
 		onEvent = func(Event) {}
 	}
 	return &Directory{
-		users:   map[string]*SnapshotUser{},
-		groups:  map[string]bool{},
-		sps:     map[string]*ServicePrincipal{},
-		tokens:  map[string]token{},
-		onEvent: onEvent,
-		now:     time.Now,
+		users:    map[string]*SnapshotUser{},
+		admitted: map[string]bool{},
+		groups:   map[string]bool{},
+		sps:      map[string]*ServicePrincipal{},
+		tokens:   map[string]token{},
+		onEvent:  onEvent,
+		now:      time.Now,
 	}
 }
 
@@ -175,7 +179,7 @@ func (d *Directory) sync(ctx context.Context, p Provider, force bool) SyncResult
 			continue
 		}
 		active++
-		if n, ok := seen[id]; !ok || !n.Active {
+		if n, ok := seen[id]; (!ok && !d.admitted[id]) || (ok && !n.Active) {
 			removing++
 		}
 	}
@@ -206,6 +210,7 @@ func (d *Directory) sync(ctx context.Context, p Provider, force bool) SyncResult
 		}
 		cp := *su
 		cp.Groups = append([]string(nil), su.Groups...)
+		delete(d.admitted, id) // the source knows this person now, so it decides
 		if u, ok := d.users[id]; ok {
 			wasActive := u.Active
 			d.users[id] = &cp
@@ -220,7 +225,7 @@ func (d *Directory) sync(ctx context.Context, p Provider, force bool) SyncResult
 		}
 	}
 	for id, u := range d.users {
-		if _, ok := seen[id]; !ok && u.Active {
+		if _, ok := seen[id]; !ok && u.Active && !d.admitted[id] {
 			u.Active = false
 			res.Removed++
 			d.deactivateLocked(id)
@@ -397,6 +402,32 @@ func (d *Directory) userLocked(id string) (model.Principal, error) {
 		attrs[k] = v
 	}
 	return model.Principal{ID: id, Kind: model.KindUser, Groups: groups, Attributes: attrs}, nil
+}
+
+// AdmitUser creates the user as active, with no groups and no attributes, when the
+// directory does not hold them. It is for a person the identity provider has just signed
+// in. A person the directory holds as inactive is not created again, and an id that
+// belongs to a service principal is refused. It reports whether the user was created.
+func (d *Directory) AdmitUser(id string) (bool, error) {
+	if !model.ValidID(id) {
+		return false, fmt.Errorf("%q is not a valid user id", id)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if u, ok := d.users[id]; ok {
+		if !u.Active {
+			return false, fmt.Errorf("user %q is not active", id)
+		}
+		return false, nil
+	}
+	if _, clash := d.sps[id]; clash {
+		return false, fmt.Errorf("%q is the id of a service principal", id)
+	}
+	d.users[id] = &SnapshotUser{ID: id, Active: true}
+	d.admitted[id] = true
+	d.onEvent(Event{Action: "identity.user_created_at_sign_in", Object: model.PrefixUser + id,
+		Detail: "signed in by the identity provider and not in the directory; created with no groups and no attributes"})
+	return true, nil
 }
 
 // UserWithGroups resolves an active user by id and gives the principal the groups passed

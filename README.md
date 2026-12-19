@@ -9,7 +9,7 @@ Ostrog is an open governance layer for [Unity Catalog OSS](https://github.com/un
 Open-source Unity Catalog gives you the catalog core: catalogs, schemas, Delta and Iceberg tables, views, volumes, functions, models, credential vending and basic grants. It does not have the governance layer that managed catalogs add on top of the same APIs. Ostrog builds that layer as one self-hosted Go binary that runs next to an **unmodified** upstream Unity Catalog server:
 
 - users, groups and service principals synced from your identity provider (SCIM 2.0);
-- sign-in with access tokens of your OpenID Connect provider, for people and for machine clients; Ostrog validates tokens and keeps no passwords;
+- sign-in through your OpenID Connect provider, with its access tokens for people and machine clients and in the browser for the web interface; Ostrog validates tokens and keeps no passwords;
 - the full privilege set, ownership and grants to groups, kept as code;
 - governed tags and a mandatory data class on every object;
 - attribute-based access control (ABAC): policies as code, with tests that must pass before a policy applies;
@@ -18,7 +18,7 @@ Open-source Unity Catalog gives you the catalog core: catalogs, schemas, Delta a
 - an append-only, hash-chained audit log of every decision, in a file or in PostgreSQL;
 - Prometheus metrics for operating it;
 - an MCP server, so AI agents search and query only what the user they act for may see;
-- a web interface served by the same binary; today it shows the service state, and its screens are on the [roadmap](#web-interface);
+- a web interface served by the same binary; today it signs people in and shows the service state, and its screens are on the [roadmap](#web-interface);
 - a connector registry with an owner, a data class and a retention period for every source.
 
 **Status: early.** The MVP below is implemented and tested, including against real Unity Catalog and Trino, and it has not run in production yet. [Roadmap to production](#roadmap-to-production) says what is in place and what is still ahead.
@@ -73,8 +73,10 @@ All of it is one Go binary and one process. It needs no database of its own unle
 
 Every request to the security API and to MCP carries a bearer token, and Ostrog turns it into a principal on every request, so a person who was disabled or an agent that was suspended is refused at once, whatever their token says. There are two kinds of token:
 
-- **Access tokens of your OpenID Connect provider** (`identity.oidc`). Ostrog does not sign anyone in and stores no passwords: people and machine clients get a token from the provider, and Ostrog checks its signature against the provider's published keys, its issuer, its audience and its validity period. A person's token maps to the active user of the directory with the same id. A machine client's own token (client credentials) maps to the service principal registered under the client's id; a client that nobody registered is refused. A refused token of the provider is recorded in the audit log with the reason.
+- **Access tokens of your OpenID Connect provider** (`identity.oidc`). Ostrog does not sign anyone in and stores no passwords: people and machine clients get a token from the provider, and Ostrog checks its signature against the provider's published keys, its issuer, its audience and its validity period. A person's token maps to the active user of the directory with the same id; a person the provider signs in and the directory does not hold yet is created at that moment, with no groups and no attributes ([People the directory does not hold](#people-the-directory-does-not-hold)). A machine client's own token (client credentials) maps to the service principal registered under the client's id; a client that nobody registered is refused. A refused token of the provider is recorded in the audit log with the reason.
 - **Ostrog's own tokens** (`POST /v1/tokens` with the admin token). These are for development and for deployments without a provider. Once a provider is configured they are switched off unless `identity.own_tokens: true` says otherwise.
+
+- **A session of the web interface.** A person signs in at the provider from the browser and gets a cookie that scripts cannot read ([Web interface](#web-interface)). The session only names the person; they are looked up in the directory on every request, like anyone else.
 
 Groups come from exactly one place: the directory (the default) or a claim of the token (`groups_source: token`). The two are never merged. A service principal's groups are always those of its registration.
 
@@ -208,8 +210,15 @@ identity:
     # client_claim: azp
     # service_account_prefix: service-account-
     # groups_source: directory  # or "token", then groups_claim (default "groups") lists them
+    # unknown_users: create     # a person the directory does not hold: "create" or "refuse"
     # clock_skew: 30s
     # keys_refresh_interval: 1m # a token signed with an unknown key re-reads the keys at most this often
+    # browser:                  # sign-in to the web interface; leave out and the interface offers none
+    #   client_id: ostrog-web
+    #   public_url: https://ostrog.example.com   # the provider must allow <public_url>/ui/auth/callback
+    #   client_secret_env: OSTROG_WEB_CLIENT_SECRET   # only for a confidential client
+    #   session_ttl: 8h
+    #   idle_ttl: 30m
   # own_tokens: false           # the default once oidc is set
 ```
 
@@ -218,7 +227,7 @@ identity:
 The defaults above match Keycloak, so `issuer` and `audience` are the only settings. In the realm that holds your people:
 
 1. **Audience.** Create a client scope, say `ostrog-audience`, and give it a mapper of type *Audience* with `ostrog` as the included custom audience, added to the access token. Add this scope as a default scope to every client below. Without it Keycloak's tokens do not carry `aud: ostrog` and are refused.
-2. **A client for people.** A public OpenID Connect client with the standard flow (authorization code) and PKCE with S256; no client secret, no direct access grants. This is the client a person's tool signs in through. Keycloak's built-in `profile` scope puts `preferred_username` into the token; keep it among the client's default scopes.
+2. **A client for people.** A public OpenID Connect client with the standard flow (authorization code) and PKCE with S256; no client secret, no direct access grants. This is the client the web interface signs people in through (`browser.client_id`): allow exactly one redirect address, `<public_url>/ui/auth/callback`. Keycloak's built-in `profile` scope puts `preferred_username` into the tokens; keep it among the client's default scopes. If groups come from the token, the *Group Membership* mapper of step 4 must add them to the ID token as well.
 3. **A client per machine caller.** A confidential client (client authentication on) with only *service accounts roles* enabled, named exactly as its service principal, for example `research-agent`. Keycloak gives it a service-account user called `service-account-research-agent`, which is how Ostrog recognises the token as the client's own. Keep the client secret in your secret store; Ostrog never sees it.
 4. **Groups, if they should come from the token.** Add a mapper of type *Group Membership* with the claim name `groups` and *full group path* switched off, and set `groups_source: token`. Group names must be valid Ostrog ids (letters, digits and `. _ @ + -`); a name that is not is dropped, and a leading `/` is removed. With the default `groups_source: directory` no mapper is needed.
 5. **Lifetimes.** Keep the realm's access-token lifespan short; Keycloak's default is five minutes.
@@ -237,10 +246,22 @@ TOKEN=$(curl -s https://idp.example.com/realms/data/protocol/openid-connect/toke
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
 ```
 
-Two things to know before you plan a deployment around Keycloak:
+How this was tested: the test suite checks every rule above, and the whole sign-in in the browser, against a stand-in provider that signs real tokens and runs the authorization code flow. A test against a running Keycloak is not part of the stack yet; the claim names and steps above follow Keycloak's documented behaviour.
 
-- **People still have to be in the directory.** A valid token for someone the directory does not hold as an active user is refused. Keycloak has no SCIM endpoint of its own, so with Keycloak people are listed in `directory.yaml`, or synced from a SCIM service you run beside it. Taking groups from the token removes the need to keep memberships in two places, not the need for the user to exist.
-- **How this was tested.** The test suite checks every rule above against a stand-in provider that signs real tokens. A test against a running Keycloak is not part of the stack yet; the claim names and steps above follow Keycloak's documented behaviour.
+### People the directory does not hold
+
+The provider can sign in a person whom Ostrog's directory has never seen. Keycloak, for one, has no SCIM endpoint of its own, so with it the directory is a file. `identity.oidc.unknown_users` says what happens then:
+
+- `create`, the default: at their first valid token or sign-in the person becomes an active user with no groups and no attributes, and the audit log records it (`identity.user_created_at_sign_in`). They can sign in and see who they are. They get data only when a grant or a policy names their user id or one of their groups; with groups from the directory they have none, so they get nothing. With `groups_source: token` their groups are the token's, exactly as for anyone else, so there the provider's group mapping is what gives access.
+- `refuse`: the token or the sign-in is refused and the refusal is recorded.
+
+What stays true either way:
+
+- A person the directory holds as inactive is refused and never created again.
+- A machine client is never created: a service principal needs an owner, so it has to be registered.
+- A directory sync leaves such a person alone until its source lists them; from then on the source decides, including making them inactive.
+- They live in memory like the rest of the directory. After a restart they are created again at their next sign-in, with a new audit record.
+- To block someone the directory's source does not list, disable them at the provider. Tokens they already hold work until they expire, and a session of the web interface until its idle time or lifetime ends; list them as inactive in the directory to end both at once.
 
 Commands:
 
@@ -253,7 +274,7 @@ ostrog mcp-stdio -config ostrog.yaml -agent A -user U
 ostrog healthcheck                                  for container health checks
 ```
 
-API on port 8181: `POST /v1/decisions`, `GET /v1/credentials/check`, `POST /v1/policies/validate`, `POST /v1/policies/reload`, `POST /v1/identity/sync`, `POST /v1/catalog/discover`, `POST /v1/tokens` (admin token); `GET /v1/audit`, `GET /v1/audit/verify`, `GET /v1/reviews`, `POST /v1/reviews/{id}/approve` (a user in the security group); `POST /v1/objects/class` (a user with MODIFY on the object); `GET /healthz`, `GET /readyz`, `GET /metrics`.
+API on port 8181: `POST /v1/decisions`, `GET /v1/credentials/check`, `POST /v1/policies/validate`, `POST /v1/policies/reload`, `POST /v1/identity/sync`, `POST /v1/catalog/discover`, `POST /v1/tokens` (admin token); `GET /v1/audit`, `GET /v1/audit/verify`, `GET /v1/reviews`, `POST /v1/reviews/{id}/approve` (a user in the security group); `POST /v1/objects/class` (a user with MODIFY on the object); `GET /v1/session` (anyone: whether sign-in is offered and who is signed in); `GET /healthz`, `GET /readyz`, `GET /metrics`. Sign-in to the web interface, when configured: `GET /ui/auth/login`, `GET /ui/auth/callback`, `POST /ui/auth/logout`.
 
 ## Tests and checks
 
@@ -352,7 +373,7 @@ With the audit log in PostgreSQL, several ostrog processes can run from the same
 | Shared | Per process |
 | --- | --- |
 | The audit log: one chain, written and read by all of them | Tokens issued by `POST /v1/tokens`: a token works only on the process that issued it |
-| Access tokens of the identity provider: every process validates them by itself | |
+| Access tokens of the identity provider: every process validates them by itself | Sessions of the web interface, and people created at first sign-in: each process has its own |
 | Grants, classes, policies and connectors, as long as every process reads the same files | A class changed through the API and a pending review: only the process that took the call knows them, and they are gone when it restarts |
 | The identity provider and Unity Catalog | Identity sync and table discovery: each process runs its own, so for up to one interval two processes can answer differently |
 | | The guard's map of table and volume ids: a client has to look an object up and ask for its credentials through the same process |
@@ -372,12 +393,12 @@ In place:
 - Decisions fail closed, and every one is on record before it takes effect.
 - Tests against real Unity Catalog, PostgreSQL and Trino, static analysis, vulnerability scanning and a load test run on every pull request.
 - Prometheus metrics, health and readiness checks, optional TLS on every listener, graceful shutdown.
-- Access tokens of an OpenID Connect provider for people and for machine clients, on the security API and on MCP.
+- Access tokens of an OpenID Connect provider for people and for machine clients, on the security API and on MCP, and sign-in to the web interface through the same provider.
 - The audit log in PostgreSQL, shared by several processes and writable by a least-privilege role.
 
 Next, in this order:
 
-1. **Shared state for tokens, class changes and reviews**, so that every listener can run on several processes and nothing set at run time is lost on restart. Today these live in memory and are rebuilt from the files at start.
+1. **Shared state for tokens, sessions, class changes and reviews**, so that every listener can run on several processes and nothing set at run time is lost on restart. Today these live in memory and are rebuilt from the files at start.
 2. **An anchor for the audit head** outside the database, written on a schedule, so that cutting records off the end of the log is detected without a manual export.
 3. **Following renames.** Objects are tracked by name: a table renamed directly in Unity Catalog, not through the guard, becomes unregistered. It stays closed, but it has to be classified again.
 4. **Retention that deletes.** The connector registry computes what has expired; deleting it is still left to the connector.
@@ -397,6 +418,7 @@ Later phases add lineage capture from the gateway, permission-aware search, auto
 
 What it does today:
 
+- signs a person in through the identity provider, shows who they are and their groups, and signs them out, when `identity.oidc.browser` is configured; without it the interface offers no sign-in;
 - shows the service state: whether the service is ready, the policy version in force, the number of registered objects and where the audit log is kept;
 - works in Ukrainian and English;
 - carries the Ostrog logo and name.
@@ -405,19 +427,29 @@ That is all of it. The interface offers only what works end to end, so it has no
 
 Screens ahead, in this order:
 
-1. Sign-in in the browser through the organisation's identity provider. The service already accepts the provider's tokens ([Who is calling](#who-is-calling)); what is ahead is the browser's own flow, with the session kept in a cookie the page cannot read.
-2. Catalog: search with filters by type, data class, tag and owner; a person sees only objects they hold BROWSE on.
-3. Object page: description, columns, class, tags, owner, the actions this person is allowed, and the version history of changes.
-4. Adding data and deleting it, with a soft delete that can be undone before the data is removed for good.
-5. Change requests for descriptions and tags, and export and import of descriptions with a trial run.
-6. For security: the review queue, the access explainer and the audit log.
-7. For operators: policies in force and operator actions.
+1. Catalog: search with filters by type, data class, tag and owner; a person sees only objects they hold BROWSE on.
+2. Object page: description, columns, class, tags, owner, the actions this person is allowed, and the version history of changes.
+3. Adding data and deleting it, with a soft delete that can be undone before the data is removed for good.
+4. Change requests for descriptions and tags, and export and import of descriptions with a trial run.
+5. For security: the review queue, the access explainer and the audit log.
+6. For operators: policies in force and operator actions.
 
 How it is built:
 
 - Static files embedded in the binary. Nothing is loaded from another origin, so it works with no internet access.
 - Sent with a Content-Security-Policy that forbids inline scripts and framing.
 - It holds no token and has no rights of its own; a failed request is shown as an error, never as an empty result.
+
+How sign-in works:
+
+- The authorization code flow with PKCE, a state bound to the browser that started it, and a nonce. Ostrog shows no password form and never sees a password.
+- Ostrog exchanges the code and validates the ID token itself, then drops it. The browser gets one cookie with a random value: `HttpOnly`, `Secure`, `SameSite=Lax`, for this host only. No token is readable by the page or kept in the browser's storage.
+- The session names a person and nothing more. Every request looks them up in the directory, so a disabled person is out at their next request. A session ends after `idle_ttl` without requests (30 minutes by default) and at `session_ttl` at the latest (8 hours).
+- A request that changes something must carry the session's anti-forgery value in a header and come from the service's own origin; another site cannot use the cookie to act for the person. Requests with a bearer token are not affected.
+- After sign-in the browser returns only to a page of the interface.
+- Sign-in, sign-out and every refused sign-in are in the audit log, without any token, code or cookie value.
+- `public_url` must be `https`, because the cookie is sent over HTTPS only; `insecure_http: true` lifts this for a provider and a service on your own machine.
+- Sessions live in the memory of one process, like the other run-time state ([More than one process](#more-than-one-process)): a restart signs everyone out, and with several processes a person has to reach the one that holds their session.
 - Everything it ships is under MIT, BSD or Apache-2.0 and listed in `NOTICE`; CI fails otherwise.
 
 `make web` builds it into `internal/webui/dist` (Node 22 or newer), and the Docker image builds it by itself, so `make up` is enough to see it. A binary built without it answers `/ui/` with a message that says so.

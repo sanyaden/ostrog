@@ -11,6 +11,7 @@ import (
 	"github.com/sanyaden/ostrog/internal/identity"
 	"github.com/sanyaden/ostrog/internal/model"
 	"github.com/sanyaden/ostrog/internal/oidctoken"
+	"github.com/sanyaden/ostrog/internal/websession"
 )
 
 // OIDC configures the OpenID Connect provider whose access tokens ostrog accepts.
@@ -40,13 +41,121 @@ type OIDC struct {
 	// GroupsClaim names the claim that lists groups when GroupsSource is "token".
 	// Empty means groups.
 	GroupsClaim string `yaml:"groups_claim"`
+	// UnknownUsers says what happens to a person the provider signs in and the directory
+	// does not hold: "create" (default) makes them an active user with no groups and no
+	// attributes, "refuse" turns them away. A machine client is never created.
+	UnknownUsers string `yaml:"unknown_users"`
 	// ClockSkew is the tolerated clock difference. Zero means 30s; at most 5m.
 	ClockSkew Duration `yaml:"clock_skew"`
 	// KeysRefreshInterval is the shortest time between two reads of the provider's
 	// keys. Zero means 1m.
 	KeysRefreshInterval Duration `yaml:"keys_refresh_interval"`
-	// InsecureHTTP allows an http:// issuer. For local development only.
+	// InsecureHTTP allows an http:// issuer and an http:// public address of the web
+	// interface. For local development only.
 	InsecureHTTP bool `yaml:"insecure_http"`
+	// Browser, when its client is set, lets people sign in to the web interface.
+	Browser Browser `yaml:"browser"`
+}
+
+// Browser configures sign-in to the web interface: the authorization code flow with
+// PKCE against the same provider.
+type Browser struct {
+	// ClientID is the provider's client for the web interface.
+	ClientID string `yaml:"client_id"`
+	// ClientSecretEnv names the variable with the client's secret. Leave it out for a
+	// public client.
+	ClientSecretEnv string `yaml:"client_secret_env"`
+	// PublicURL is the address people open the service at: scheme and host, no path.
+	// The provider must allow <public_url>/ui/auth/callback as a redirect address.
+	PublicURL string `yaml:"public_url"`
+	// Scopes asked of the provider. Empty means openid and profile.
+	Scopes []string `yaml:"scopes"`
+	// SessionTTL bounds a session's life (default 8h, at most 24h); IdleTTL ends it
+	// after this long without a request (default 30m).
+	SessionTTL Duration `yaml:"session_ttl"`
+	IdleTTL    Duration `yaml:"idle_ttl"`
+}
+
+// Enabled reports whether sign-in to the web interface is configured.
+func (b Browser) Enabled() bool { return b.ClientID != "" }
+
+func (o OIDC) browserProblems() []string {
+	b := o.Browser
+	var out []string
+	if !b.Enabled() {
+		if b.PublicURL != "" || b.ClientSecretEnv != "" || len(b.Scopes) > 0 || b.SessionTTL != 0 || b.IdleTTL != 0 {
+			out = append(out, "browser.client_id is required when any other browser setting is given")
+		}
+		return out
+	}
+	u, err := url.Parse(b.PublicURL)
+	switch {
+	case b.PublicURL == "":
+		out = append(out, "browser.public_url is required")
+	case err != nil || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil:
+		out = append(out, fmt.Sprintf("browser.public_url: %q must be a scheme and a host, with no path", b.PublicURL))
+	case u.Scheme == "https":
+	case u.Scheme == "http" && o.InsecureHTTP:
+	default:
+		out = append(out, "browser.public_url must be https: the session cookie is sent over HTTPS only (insecure_http allows http for local development)")
+	}
+	openid := len(b.Scopes) == 0
+	for _, s := range b.Scopes {
+		if s == "openid" {
+			openid = true
+		}
+		if s == "" || strings.ContainsAny(s, " \t\"\\") {
+			out = append(out, fmt.Sprintf("browser.scopes: %q is not a scope", s))
+		}
+	}
+	if !openid {
+		out = append(out, "browser.scopes must include openid")
+	}
+	ttl, idle := time.Duration(b.SessionTTL), time.Duration(b.IdleTTL)
+	if ttl < 0 || ttl > 24*time.Hour {
+		out = append(out, "browser.session_ttl must be between 0 and 24h")
+	}
+	if idle < 0 || (ttl > 0 && idle > ttl) || idle > 24*time.Hour {
+		out = append(out, "browser.idle_ttl must not be negative or longer than the session")
+	}
+	return out
+}
+
+// sessions builds the sign-in manager of the web interface, or nil when it is not configured.
+func (rt *Runtime) sessions() (*websession.Manager, error) {
+	o := rt.Config.Identity.OIDC
+	if !o.Enabled() || !o.Browser.Enabled() {
+		return nil, nil
+	}
+	secret, err := Secret("identity.oidc.browser.client_secret_env", o.Browser.ClientSecretEnv, 16)
+	if err != nil {
+		return nil, err
+	}
+	ids := o.verifier()
+	ids.Audience = o.Browser.ClientID
+	m := &websession.Manager{
+		Cfg: websession.Config{ClientID: o.Browser.ClientID, ClientSecret: secret, PublicURL: o.Browser.PublicURL,
+			Scopes: o.Browser.Scopes, SessionTTL: time.Duration(o.Browser.SessionTTL), IdleTTL: time.Duration(o.Browser.IdleTTL),
+			UserClaim: o.userClaim()},
+		IDTokens: ids,
+		Resolve: func(user string, groups []string, fromToken bool) (model.Principal, error) {
+			if fromToken {
+				return rt.Directory.UserWithGroups(user, groups)
+			}
+			return rt.Directory.User(user)
+		},
+		Record: func(action, actor, detail string) { rt.sys(action, actor, "", clipDetail(detail)) },
+	}
+	if o.GroupsSource == "token" {
+		m.Cfg.GroupsClaim = o.groupsClaim()
+	}
+	if o.createsUnknownUsers() {
+		m.Admit = func(user string) error {
+			_, err := rt.Directory.AdmitUser(user)
+			return err
+		}
+	}
+	return m, nil
 }
 
 // Enabled reports whether a provider is configured.
@@ -80,10 +189,13 @@ func (o OIDC) groupsClaim() string {
 	return "groups"
 }
 
+// createsUnknownUsers reports whether a person the directory does not hold is created at sign-in.
+func (o OIDC) createsUnknownUsers() bool { return o.UnknownUsers != "refuse" }
+
 func (o OIDC) problems() []string {
 	var out []string
 	if !o.Enabled() {
-		if o.Audience != "" || o.KeysURL != "" || len(o.Algorithms) > 0 || o.GroupsSource != "" {
+		if o.Audience != "" || o.KeysURL != "" || len(o.Algorithms) > 0 || o.GroupsSource != "" || o.UnknownUsers != "" || o.Browser.Enabled() || o.Browser.PublicURL != "" {
 			out = append(out, "issuer is required when any other oidc setting is given")
 		}
 		return out
@@ -117,13 +229,18 @@ func (o OIDC) problems() []string {
 	default:
 		out = append(out, fmt.Sprintf("groups_source must be \"directory\" or \"token\", got %q", o.GroupsSource))
 	}
+	switch o.UnknownUsers {
+	case "", "create", "refuse":
+	default:
+		out = append(out, fmt.Sprintf("unknown_users must be \"create\" or \"refuse\", got %q", o.UnknownUsers))
+	}
 	if d := time.Duration(o.ClockSkew); d < 0 || d > 5*time.Minute {
 		out = append(out, "clock_skew must be between 0 and 5m")
 	}
 	if d := time.Duration(o.KeysRefreshInterval); d < 0 {
 		out = append(out, "keys_refresh_interval must not be negative")
 	}
-	return out
+	return append(out, o.browserProblems()...)
 }
 
 func (o OIDC) verifier() *oidctoken.Verifier {
@@ -213,6 +330,11 @@ func (rt *Runtime) fromProvider(tok string) (model.Principal, error) {
 	}
 	if user == "" {
 		return model.Principal{}, fmt.Errorf("the token names neither a user (%s) nor a client of its own (%s)", o.userClaim(), o.clientClaim())
+	}
+	if o.createsUnknownUsers() {
+		if _, err := rt.Directory.AdmitUser(user); err != nil {
+			return model.Principal{}, err
+		}
 	}
 	if o.GroupsSource == "token" {
 		groups := claims.Strings(o.groupsClaim())

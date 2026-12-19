@@ -454,3 +454,36 @@ func TestDefaultsApply(t *testing.T) {
 		t.Fatalf("clip: %d", len(got))
 	}
 }
+
+func TestEndpointsComeFromDiscovery(t *testing.T) {
+	srv := discoveryServer(t, func(b string) map[string]string {
+		return map[string]string{"issuer": b, "authorization_endpoint": b + "/auth", "token_endpoint": b + "/token"}
+	})
+	e, err := (&Verifier{Issuer: srv.URL}).Endpoints(context.Background())
+	if err != nil || e.Authorization != srv.URL+"/auth" || e.Token != srv.URL+"/token" {
+		t.Fatalf("%+v %v", e, err)
+	}
+	for why, doc := range map[string]func(string) map[string]string{
+		"another issuer": func(b string) map[string]string {
+			return map[string]string{"issuer": b + "/x", "authorization_endpoint": b + "/auth", "token_endpoint": b + "/token"}
+		},
+		"no authorization or token endpoint": func(b string) map[string]string {
+			return map[string]string{"issuer": b, "authorization_endpoint": b + "/auth"}
+		},
+	} {
+		srv := discoveryServer(t, doc)
+		if _, err := (&Verifier{Issuer: srv.URL}).Endpoints(context.Background()); err == nil || !strings.Contains(err.Error(), why) {
+			t.Errorf("%s: %v", why, err)
+		}
+	}
+	if _, err := (&Verifier{Issuer: "http://127.0.0.1:1"}).Endpoints(context.Background()); err == nil {
+		t.Fatal("unreachable")
+	}
+	tls := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"issuer": "https://" + r.Host, "authorization_endpoint": "https://" + r.Host + "/auth", "token_endpoint": "http://" + r.Host + "/token"})
+	}))
+	t.Cleanup(tls.Close)
+	if _, err := (&Verifier{Issuer: tls.URL, Client: tls.Client()}).Endpoints(context.Background()); err == nil || !strings.Contains(err.Error(), "not https") {
+		t.Fatalf("%v", err)
+	}
+}
