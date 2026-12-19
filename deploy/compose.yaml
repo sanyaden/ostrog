@@ -2,7 +2,7 @@
 # Trino accepts any user name here, and nothing is served over TLS.
 #
 #   make env   # writes deploy/.env with random keys
-#   make up    # starts PostgreSQL, Unity Catalog, Trino and ostrog
+#   make up    # starts PostgreSQL, Unity Catalog, Trino, an object store and ostrog
 #   make seed  # creates the sample catalog in Unity Catalog
 #
 # Unity Catalog runs from the unmodified upstream image.
@@ -41,6 +41,18 @@ services:
       interval: 5s
       timeout: 5s
       retries: 60
+
+  # An S3-compatible object store, so that the integration tests check ostrog's S3 store
+  # for uploaded files against a real one. Development keys; the bucket is the directory
+  # made before the server starts. ostrog in this stack does not use it.
+  objectstore:
+    image: minio/minio:${MINIO_VERSION:-latest}
+    environment:
+      MINIO_ROOT_USER: ostrog-dev
+      MINIO_ROOT_PASSWORD: ostrog-dev-only
+    entrypoint: ["sh", "-c", "mkdir -p /data/ostrog-uploads && exec minio server /data"]
+    ports:
+      - "127.0.0.1:9000:9000"
 
   ostrog:
     build:
