@@ -183,6 +183,7 @@ API on port 8181: `POST /v1/decisions`, `GET /v1/credentials/check`, `POST /v1/p
 | `make smoke` | 13 quick end-to-end checks against the running stack |
 | `make load` | Load test with [Locust](https://locust.io) (`pip install -r loadtest/requirements.txt`) |
 | `make check` | Everything that needs no stack; `make tools` installs the analysis tools |
+| `make web-check` | The web interface: type check, tests, and a check that everything it ships is under MIT, BSD or Apache-2.0 and listed in `NOTICE` |
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs all of it on every pull request and once a week: unit tests with the coverage threshold, static analysis, gosec, govulncheck, then the stack with integration, smoke and a short load test. Dependabot watches Go modules, Actions, the Docker base image and the load-test requirements.
 
@@ -281,12 +282,22 @@ Boundaries that are part of the design, not items to finish:
 
 Later phases add lineage capture from the gateway, permission-aware search, automatic classification, ontology and data-quality monitoring. The product requirements and the feature comparison with managed Unity Catalog are in [docs/PRD.md](docs/PRD.md).
 
+## Web interface (skeleton)
+
+`ostrog` serves a web interface under `/ui/` on the API listener. Today it is a skeleton: the frame, the navigation in Ukrainian and English, and one live page that shows the service state. Sign-in, search, the object page, adding and deleting data, reviews, the access explainer and the audit screen are not built yet, and the pages say so.
+
+The interface is static files embedded in the binary. It loads nothing from another origin, is sent with a Content-Security-Policy that forbids inline scripts and framing, holds no token, and shows a failed request as an error, never as an empty result.
+
+`make web` builds it into `internal/webui/dist` (Node 22 or newer); the Docker image builds it by itself. A binary built without it answers `/ui/` with a message that says so.
+
 ## Repository layout
 
 | Path | What it holds |
 | --- | --- |
 | `cmd/ostrog/` | The binary |
 | `internal/` | One package per capability: `identity`, `grants`, `tags`, `policy`, `audit`, `authz`, `gateway`, `catalog`, `connectors`, `brain`, `mcpserver`, `api`, `metrics`, `config` |
+| `web/` | The web interface: TypeScript and React, built with Vite |
+| `internal/webui/` | Serves the built interface from the binary |
 | `examples/` | A complete example configuration |
 | `deploy/` | Docker Compose stack: PostgreSQL, Unity Catalog, Trino, ostrog |
 | `test/integration/`, `scripts/`, `loadtest/` | Integration tests, seed and smoke scripts, Locust scenarios |

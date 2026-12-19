@@ -20,6 +20,7 @@ import (
 	"github.com/sanyaden/ostrog/internal/gateway"
 	"github.com/sanyaden/ostrog/internal/model"
 	"github.com/sanyaden/ostrog/internal/policy"
+	"github.com/sanyaden/ostrog/internal/webui"
 )
 
 // Server serves the API.
@@ -67,6 +68,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/reviews", s.security(s.listReviews))
 	mux.HandleFunc("POST /v1/reviews/{id}/approve", s.security(s.approveReview))
 	mux.HandleFunc("POST /v1/objects/class", s.user(s.setClass))
+
+	// The web interface: static files only. It gets no token and no rights of its own.
+	mux.Handle(webui.Prefix, webui.Handler())
+	mux.Handle("GET /ui", http.RedirectHandler(webui.Prefix, http.StatusPermanentRedirect))
+	mux.Handle("GET /{$}", http.RedirectHandler(webui.Prefix, http.StatusFound))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
