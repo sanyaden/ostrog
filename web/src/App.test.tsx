@@ -11,7 +11,7 @@ function answer(routes: Record<string, { status: number; body: unknown } | "down
     "fetch",
     vi.fn(async (path: string, init?: RequestInit) => {
       calls.push({ path, method: init?.method ?? "GET", headers: (init?.headers ?? {}) as Record<string, string> });
-      const r = routes[path];
+      const r = routes[path] ?? routes[path.split("?")[0]];
       if (r === undefined || r === "down") throw new TypeError("network");
       return new Response(r.status === 204 ? null : JSON.stringify(r.body), { status: r.status });
     }),
@@ -190,5 +190,127 @@ describe("Sign-in goes through the identity provider", () => {
     expect(screen.getByRole("heading", { name: "Увійти не вдалося" })).toBeTruthy();
     expect(screen.getByRole("alert").textContent).toContain(text);
     expect(screen.getByRole("link", { name: "Спробувати ще раз" }).getAttribute("href")).toBe("/ui/auth/login?return=%2Fui%2F");
+  });
+});
+
+const alice = { status: 200, body: { sign_in: true, user: "alice", groups: ["staff"], csrf: "c-1" } };
+const found = {
+  total: 2,
+  offset: 0,
+  items: [
+    { name: "tpch.tiny.customer", type: "table", data_class: "internal", owner: "user:alice", comment: "Customers", tags: { domain: "sales" }, readable: true },
+    { name: "tpch.tiny.orders", data_class: "internal", readable: false },
+  ],
+  types: [{ value: "table", count: 1 }, { value: "", count: 1 }],
+  classes: [{ value: "internal", count: 2 }, { value: "public", count: 3 }],
+  tags: [{ value: "domain=sales", count: 1 }],
+  owners: [{ value: "user:alice", count: 2 }],
+};
+
+function catalogCalls(): string[] {
+  return calls.filter((c) => c.path.startsWith("/v1/catalog/search")).map((c) => c.path);
+}
+
+describe("Catalog", () => {
+  it("offers the catalog only to a signed-in person", async () => {
+    answer({ ...up, "/v1/session": alice, "/v1/catalog/search": { status: 200, body: found } });
+    render(<App />);
+    const nav = await screen.findByRole("navigation");
+    expect(nav.textContent).toContain("Каталог");
+    fireEvent.click(screen.getByRole("link", { name: "Каталог" }));
+    expect(window.location.pathname).toBe(BASE + "catalog");
+    expect(await screen.findByText("tpch.tiny.customer")).toBeTruthy();
+  });
+
+  it("asks a person who is not signed in to sign in, and asks the service for nothing", async () => {
+    answer({ ...up, "/v1/session": { status: 200, body: { sign_in: true } } });
+    window.history.replaceState(null, "", BASE + "catalog");
+    render(<App />);
+    expect(await screen.findByText(/спершу увійдіть/)).toBeTruthy();
+    expect(screen.getAllByRole("link", { name: "Увійти" }).some((a) => a.getAttribute("href") === "/ui/auth/login?return=%2Fui%2Fcatalog")).toBe(true);
+    expect(catalogCalls()).toHaveLength(0);
+  });
+
+  it("has no catalog page when sign-in is not configured", async () => {
+    answer(up);
+    window.history.replaceState(null, "", BASE + "catalog");
+    render(<App />);
+    await waitFor(() => expect(calls.some((c) => c.path === "/v1/session")).toBe(true));
+    expect(screen.getByRole("heading", { name: "Такої сторінки немає" })).toBeTruthy();
+    expect(catalogCalls()).toHaveLength(0);
+  });
+
+  it("Requirement: Search filters carry counts - shows each value with its count", async () => {
+    answer({ ...up, "/v1/session": alice, "/v1/catalog/search": { status: 200, body: found } });
+    window.history.replaceState(null, "", BASE + "catalog");
+    render(<App />);
+    expect(await screen.findByText("Знайдено об'єктів: 2")).toBeTruthy();
+    const publicBox = screen.getByRole("checkbox", { name: /public/ });
+    expect(publicBox.closest("label")?.textContent).toBe("public3");
+    expect(screen.getByRole("checkbox", { name: /domain=sales/ }).closest("label")?.textContent).toBe("domain=sales1");
+    expect(screen.getByRole("checkbox", { name: /не вказано/ })).toBeTruthy();
+    const row = screen.getByRole("row", { name: /tpch.tiny.orders/ });
+    expect(row.textContent).toContain("немає доступу");
+    expect(screen.getByRole("row", { name: /tpch.tiny.customer/ }).textContent).toContain("дозволено");
+  });
+
+  it("Scenario: Filters combine - a picked value goes to the service and into the address", async () => {
+    answer({ ...up, "/v1/session": alice, "/v1/catalog/search": { status: 200, body: found } });
+    window.history.replaceState(null, "", BASE + "catalog");
+    render(<App />);
+    fireEvent.click(await screen.findByRole("checkbox", { name: /public/ }));
+    await waitFor(() => expect(catalogCalls().at(-1)).toBe("/v1/catalog/search?class=public&limit=50"));
+    expect(window.location.search).toBe("?class=public");
+    fireEvent.click(await screen.findByRole("checkbox", { name: /user:alice/ }));
+    await waitFor(() => expect(catalogCalls().at(-1)).toBe("/v1/catalog/search?class=public&owner=user%3Aalice&limit=50"));
+    fireEvent.click(await screen.findByRole("button", { name: "Скинути фільтри" }));
+    await waitFor(() => expect(catalogCalls().at(-1)).toBe("/v1/catalog/search?limit=50"));
+    expect(window.location.search).toBe("");
+  });
+
+  it("searches by text and keeps the search in the address", async () => {
+    answer({ ...up, "/v1/session": alice, "/v1/catalog/search": { status: 200, body: found } });
+    window.history.replaceState(null, "", BASE + "catalog?tag=domain%3Dsales&offset=50");
+    render(<App />);
+    await waitFor(() => expect(catalogCalls()[0]).toBe("/v1/catalog/search?tag=domain%3Dsales&offset=50&limit=50"));
+    fireEvent.change(await screen.findByRole("searchbox"), { target: { value: " customers " } });
+    fireEvent.click(screen.getByRole("button", { name: "Знайти" }));
+    await waitFor(() => expect(catalogCalls().at(-1)).toBe("/v1/catalog/search?q=customers&tag=domain%3Dsales&limit=50"));
+    expect(window.location.search).toBe("?q=customers&tag=domain%3Dsales");
+  });
+
+  it("pages through a long result", async () => {
+    const items = Array.from({ length: 50 }, (_, i) => ({ name: `main.web.t${i}`, data_class: "public", readable: true }));
+    answer({ ...up, "/v1/session": alice, "/v1/catalog/search": { status: 200, body: { ...found, total: 120, items } } });
+    window.history.replaceState(null, "", BASE + "catalog");
+    render(<App />);
+    expect(await screen.findByText("Показано 1–50 з 120")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Попередні" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Наступні" }));
+    await waitFor(() => expect(catalogCalls().at(-1)).toBe("/v1/catalog/search?offset=50&limit=50"));
+  });
+
+  it("says so when nothing the person may see matches", async () => {
+    answer({ ...up, "/v1/session": alice, "/v1/catalog/search": { status: 200, body: { total: 0, offset: 0, items: [], types: [], classes: [], tags: [], owners: [] } } });
+    window.history.replaceState(null, "", BASE + "catalog");
+    render(<App />);
+    expect(await screen.findByText(/Немає об'єктів, які ви маєте право бачити/)).toBeTruthy();
+    expect(screen.queryByRole("table")).toBeNull();
+  });
+
+  it("Scenario: API unreachable - a failed search is an error, not an empty catalog", async () => {
+    answer({ ...up, "/v1/session": alice, "/v1/catalog/search": { status: 503, body: { error: "audit" } } });
+    window.history.replaceState(null, "", BASE + "catalog");
+    render(<App />);
+    expect((await screen.findByRole("alert")).textContent).toContain("503");
+    expect(screen.queryByText(/Знайдено об'єктів/)).toBeNull();
+    expect(screen.queryByText(/Немає об'єктів/)).toBeNull();
+  });
+
+  it("treats an answer of the wrong shape as an error", async () => {
+    answer({ ...up, "/v1/session": alice, "/v1/catalog/search": { status: 200, body: { total: 3 } } });
+    window.history.replaceState(null, "", BASE + "catalog");
+    render(<App />);
+    expect(await screen.findByRole("alert")).toBeTruthy();
   });
 });

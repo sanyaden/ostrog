@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { type MouseEvent, useCallback, useEffect, useState } from "react";
 import { ApiError, type ServiceState, type Session, serviceState, session, signInAddress, signOut } from "./api";
+import { CatalogPageView } from "./Catalog";
 import { type Key, type Lang, initialLang, saveLang, translate } from "./i18n";
 import { Logo } from "./Logo";
 
@@ -98,56 +99,64 @@ function RefusedPage({ t }: { t: T }) {
   );
 }
 
+type SessionState = { ses: Session | null; failed: boolean; reload: () => void };
+
 /** Who is signed in, with the way in or out. Nothing is shown when sign-in is not offered. */
-function Account({ t }: { t: T }) {
-  const [ses, setSes] = useState<Session | null>(null);
-  const [failed, setFailed] = useState<"unknown" | "signOutFailed" | null>(null);
-
-  const load = useCallback(() => {
-    session()
-      .then((s) => {
-        setSes(s);
-        setFailed(null);
-      })
-      .catch(() => setFailed("unknown"));
-  }, []);
-  useEffect(load, [load]);
-
-  if (failed === "unknown") return <span role="status">{t("session.unknown")}</span>;
+function Account({ state, t }: { state: SessionState; t: T }) {
+  const [signOutFailed, setSignOutFailed] = useState(false);
+  const { ses } = state;
+  if (state.failed) return <span role="status">{t("session.unknown")}</span>;
   if (!ses || !ses.signIn) return null;
   if (!ses.user || !ses.csrf) {
     return (
-      <a className="account-action" href={signInAddress(window.location.pathname)}>
+      <a className="account-action" href={signInAddress(window.location.pathname + window.location.search)}>
         {t("session.signIn")}
       </a>
     );
   }
   const csrf = ses.csrf;
+  const groups = ses.groups.length ? t("session.groups", { groups: ses.groups.join(", ") }) : t("session.noGroups");
   return (
     <span className="account">
-      <span className="account-who" title={ses.groups.length ? t("session.groups", { groups: ses.groups.join(", ") }) : t("session.noGroups")}>
-        {ses.user}
-      </span>
-      <span className="account-groups">{ses.groups.length ? t("session.groups", { groups: ses.groups.join(", ") }) : t("session.noGroups")}</span>
+      <span className="account-who">{ses.user}</span>
+      <span className="account-groups">{groups}</span>
       <button
         type="button"
         onClick={() => {
           signOut(csrf)
-            .then(load)
-            .catch(() => setFailed("signOutFailed"));
+            .then(() => {
+              setSignOutFailed(false);
+              state.reload();
+            })
+            .catch(() => setSignOutFailed(true));
         }}
       >
         {t("session.signOut")}
       </button>
-      {failed === "signOutFailed" && <span role="alert">{t("session.signOutFailed")}</span>}
+      {signOutFailed && <span role="alert">{t("session.signOutFailed")}</span>}
     </span>
   );
 }
+
+const CATALOG = "catalog";
 
 export function App() {
   const [lang, setLang] = useState<Lang>(initialLang);
   const [path, setPath] = useState(currentPath);
   const t: T = useCallback((key, vars) => translate(lang, key, vars), [lang]);
+
+  const [ses, setSes] = useState<Session | null>(null);
+  const [sesFailed, setSesFailed] = useState(false);
+  const loadSession = useCallback(() => {
+    session()
+      .then((s) => {
+        setSes(s);
+        setSesFailed(false);
+      })
+      .catch(() => setSesFailed(true));
+  }, []);
+  useEffect(loadSession, [loadSession]);
+  const signedIn = Boolean(ses?.signIn && ses.user);
 
   useEffect(() => {
     const onPop = () => setPath(currentPath());
@@ -173,7 +182,17 @@ export function App() {
           <Logo />
           <span>Ostrog</span>
         </a>
-        <Account t={t} />
+        {signedIn && (
+          <nav aria-label={t("nav.label")}>
+            <a href={BASE + CATALOG} aria-current={path === CATALOG ? "page" : undefined} onClick={(e) => go(e, CATALOG)}>
+              {t("nav.catalog")}
+            </a>
+            <a href={BASE} aria-current={path === "" ? "page" : undefined} onClick={(e) => go(e, "")}>
+              {t("nav.state")}
+            </a>
+          </nav>
+        )}
+        <Account state={{ ses, failed: sesFailed, reload: loadSession }} t={t} />
         <label>
           <span className="visually-hidden">{t("lang.label")}</span>
           <select value={lang} onChange={(e) => setLang(e.target.value === "en" ? "en" : "uk")}>
@@ -187,6 +206,16 @@ export function App() {
           <StatePage t={t} />
         ) : path === REFUSED ? (
           <RefusedPage t={t} />
+        ) : path === CATALOG && signedIn ? (
+          <CatalogPageView t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
+        ) : path === CATALOG && ses?.signIn ? (
+          <section aria-labelledby="page-title">
+            <h1 id="page-title">{t("catalog.title")}</h1>
+            <p>{t("catalog.signIn")}</p>
+            <p>
+              <a href={signInAddress(BASE + CATALOG)}>{t("session.signIn")}</a>
+            </p>
+          </section>
         ) : (
           <section aria-labelledby="page-title">
             <h1 id="page-title">{t("notfound.title")}</h1>

@@ -685,3 +685,48 @@ func TestNoSignInWithoutConfiguration(t *testing.T) {
 		}
 	}
 }
+
+// Requirement: Search honours BROWSE; Search filters carry counts. Over HTTP, with a
+// token and with a session of the web interface.
+func TestCatalogSearchRoute(t *testing.T) {
+	p := testenv.NewOIDCProvider(t)
+	e, browser := signInEnv(t, p, "")
+	base := e.srv.URL
+	if code, _, _ := getJSON(t, http.DefaultClient, "GET", base+"/v1/catalog/search", nil); code != http.StatusUnauthorized {
+		t.Fatalf("nobody signed in: %d", code)
+	}
+	bob := map[string]string{"Authorization": "Bearer " + p.Token(t, map[string]any{"sub": "u-bob", "preferred_username": "bob"})}
+	code, out, _ := getJSON(t, http.DefaultClient, "GET", base+"/v1/catalog/search?class=internal&q=tpch", bob)
+	if code != 200 || out["total"] != float64(2) || len(out["items"].([]any)) != 2 {
+		t.Fatalf("%d %v", code, out)
+	}
+	first := out["items"].([]any)[0].(map[string]any)
+	if first["name"] != "tpch.tiny.customer" || first["owner"] != "user:alice" || first["readable"] != true || first["columns"] != nil {
+		t.Fatalf("an item is metadata only: %v", first)
+	}
+	for _, facet := range []string{"types", "classes", "tags", "owners"} {
+		if _, ok := out[facet].([]any); !ok {
+			t.Fatalf("%s: %v", facet, out[facet])
+		}
+	}
+	for _, bad := range []string{"limit=x", "offset=-1", "q=" + strings.Repeat("a", 201), "tag=" + strings.Repeat("a&tag=", 21)} {
+		if code, _, _ := getJSON(t, http.DefaultClient, "GET", base+"/v1/catalog/search?"+bad, bob); code != http.StatusBadRequest {
+			t.Errorf("%s: %d", bad[:8], code)
+		}
+	}
+	// A person created at first sign-in holds no BROWSE: an empty catalog, through the session.
+	p.SignInAs = "mallory"
+	_, _, _ = getJSON(t, browser, "GET", base+"/ui/auth/login", nil)
+	code, out, _ = getJSON(t, browser, "GET", base+"/v1/catalog/search", nil)
+	if code != 200 || out["total"] != float64(0) || len(out["items"].([]any)) != 0 || len(out["tags"].([]any)) != 0 {
+		t.Fatalf("%d %v", code, out)
+	}
+	if recs := e.audit(audit.Filter{Action: "catalog.search"}); len(recs) != 2 || recs[0].Actor != "user:bob" || recs[1].Actor != "user:mallory" {
+		t.Fatalf("searches are recorded: %+v", recs)
+	}
+	// No audit, no search.
+	_ = e.rt.Audit.Close()
+	if code, out, _ := getJSON(t, http.DefaultClient, "GET", base+"/v1/catalog/search", bob); code != http.StatusServiceUnavailable || out["items"] != nil {
+		t.Fatalf("%d %v", code, out)
+	}
+}
