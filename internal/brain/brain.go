@@ -1,5 +1,5 @@
 // Package brain is what agents can do with the catalog: search, read metadata,
-// query through the gateway. Every call is authorized and audited (spec: mcp-server).
+// query through the gateway. Every call is authorized and audited.
 package brain
 
 import (

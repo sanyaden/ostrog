@@ -1,5 +1,5 @@
 // Package connectors registers every data source with an owner, data class,
-// retention and legal basis (spec: connector-registry).
+// retention and legal basis.
 package connectors
 
 import (

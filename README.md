@@ -219,7 +219,7 @@ Treat these as a baseline for spotting regressions on the same machine, not as c
 | Next | Persistent grants and reviews, metrics, lineage capture from the gateway, permission-aware search |
 | Later | Automatic classification, ontology, quality monitoring, more gateways and identity providers |
 
-The product requirements and the feature comparison with managed Unity Catalog are in [docs/PRD.md](docs/PRD.md). Each capability has a specification of requirements and scenarios under [openspec/specs](openspec/specs).
+The product requirements and the feature comparison with managed Unity Catalog are in [docs/PRD.md](docs/PRD.md).
 
 ## Repository layout
 
@@ -230,11 +230,11 @@ The product requirements and the feature comparison with managed Unity Catalog a
 | `examples/` | A complete example configuration |
 | `deploy/` | Docker Compose stack: PostgreSQL, Unity Catalog, Trino, ostrog |
 | `test/integration/`, `scripts/`, `loadtest/` | Integration tests, seed and smoke scripts, Locust scenarios |
-| `docs/PRD.md`, `openspec/` | Requirements and specifications |
+| `docs/PRD.md` | Product requirements and the feature comparison |
 
 ## Contributing
 
-A change starts as a spec change under `openspec/changes/`, then code, then tests; `make check` must pass. Improvements that belong in the catalog itself are proposed upstream to Unity Catalog.
+A change starts as an issue that says what should behave differently, then code with tests; `make check` must pass. Improvements that belong in the catalog itself are proposed upstream to Unity Catalog.
 
 ## Licence and trademarks
 
