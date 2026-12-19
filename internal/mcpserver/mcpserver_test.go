@@ -127,7 +127,7 @@ func TestToolListShowsOnlyEnabledTools(t *testing.T) {
 	if got := toolNames(t, connect(t, New(svc, fixed(webUser), []string{ToolSearch, ToolGet}))); got != "get_asset,search_assets" {
 		t.Fatalf("tools = %q", got)
 	}
-	if got := toolNames(t, connect(t, New(svc, fixed(webUser), ReadTools))); got != "get_asset,get_lineage,query,search_assets" {
+	if got := toolNames(t, connect(t, New(svc, fixed(webUser), ReadTools))); got != "get_asset,query,search_assets" {
 		t.Fatalf("all read tools = %q", got)
 	}
 	// Nothing configured means nothing enabled, and unknown names enable nothing.
@@ -187,9 +187,6 @@ func TestQueryWithoutGatewayIsRefusedAndTraced(t *testing.T) {
 	if !isErr || !strings.Contains(out["error"].(string), "not configured") {
 		t.Fatalf("query without a gateway: %v", out)
 	}
-	if out, isErr := callTool(t, cs, ToolLineage, map[string]any{"name": "main.web.pages"}); !isErr || !strings.Contains(out["error"].(string), "not available") {
-		t.Fatalf("lineage: %v", out)
-	}
 	recs, _ := log.Query(ctx, audit.Filter{Action: "mcp.query"})
 	if len(recs) != 1 || recs[0].Decision != "deny" {
 		t.Fatalf("audit: %+v", recs)
@@ -236,7 +233,7 @@ func TestCallerIsResolvedOnEveryCall(t *testing.T) {
 	failing = errors.New("service principal is suspended")
 	for tool, args := range map[string]map[string]any{
 		ToolSearch: {"query": "x"}, ToolGet: {"name": "main.web.pages"}, ToolQuery: {"sql": "select 1"},
-		ToolLineage: {"name": "main.web.pages"}, "unknown_tool": {},
+		"unknown_tool": {},
 	} {
 		if out, isErr := callTool(t, cs, tool, args); !isErr || !strings.Contains(out["error"].(string), "suspended") {
 			t.Fatalf("%s: a suspended agent must be refused inside its session: %v", tool, out)

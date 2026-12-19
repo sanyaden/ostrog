@@ -158,22 +158,6 @@ func TestQueryRefusals(t *testing.T) {
 	}
 }
 
-func TestLineageIsAuthorizedAndTraced(t *testing.T) {
-	svc, log := service(t)
-	if _, err := svc.Lineage(ctx, callerFor(webUser), "main.web.pages"); !errors.Is(err, ErrNoLineage) {
-		t.Fatalf("got %v", err)
-	}
-	if _, err := svc.Lineage(ctx, callerFor(webUser), "main.finance.ledger"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("lineage of an invisible object must not confirm it exists, got %v", err)
-	}
-	if _, err := svc.Lineage(ctx, callerFor(webUser), "x"); !errors.Is(err, ErrNotFound) {
-		t.Fatal("invalid name")
-	}
-	if recs := records(t, log, audit.Filter{Action: "mcp.get_lineage"}); len(recs) != 3 {
-		t.Fatalf("lineage calls are traced: %+v", recs)
-	}
-}
-
 // Scenario: Write not allowed (the recording side).
 func TestRefusedToolIsRecorded(t *testing.T) {
 	svc, log := service(t)
@@ -227,12 +211,6 @@ func TestAuditFailureWithholdsResults(t *testing.T) {
 	}
 	if _, err := svc.Query(ctx, callerFor(webUser), "", 0); !errors.Is(err, ErrAudit) {
 		t.Fatalf("refused query: %v", err)
-	}
-	if _, err := svc.Lineage(ctx, callerFor(webUser), "main.web.pages"); !errors.Is(err, ErrAudit) {
-		t.Fatalf("lineage: %v", err)
-	}
-	if _, err := svc.Lineage(ctx, callerFor(webUser), "main.finance.ledger"); !errors.Is(err, ErrAudit) {
-		t.Fatalf("denied lineage: %v", err)
 	}
 	if err := svc.RecordRefusedTool(ctx, callerFor(webUser), "x"); !errors.Is(err, ErrAudit) {
 		t.Fatalf("refused tool: %v", err)

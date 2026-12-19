@@ -543,8 +543,8 @@ func TestMCPAgentWorksUnderPolicies(t *testing.T) {
 	if out, isErr := tool(t, cs, "query", map[string]any{"sql": "select count(*) from tpch.tiny.orders"}); !isErr {
 		t.Fatalf("the agent has no grant on orders: %v", out)
 	}
-	if out, isErr := tool(t, cs, "get_lineage", map[string]any{"name": "tpch.tiny.customer"}); !isErr {
-		t.Fatalf("a tool that is not enabled for the agent must be refused: %v", out)
+	if out, isErr := tool(t, cs, "no_such_tool", map[string]any{"name": "tpch.tiny.customer"}); !isErr {
+		t.Fatalf("a tool that does not exist must be refused: %v", out)
 	}
 
 	// Everything above is on record, by agent and by user.

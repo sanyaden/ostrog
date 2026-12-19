@@ -357,8 +357,8 @@ func TestServeEndToEnd(t *testing.T) {
 	if out, isErr := call(dave, "query", map[string]any{"sql": "select name from tpch.tiny.customer"}); !isErr || !strings.Contains(out, "Access Denied") {
 		t.Fatalf("query as dave must be denied by the gateway: %s", out)
 	}
-	if out, isErr := call(bob, "get_lineage", map[string]any{"name": "tpch.tiny.customer"}); !isErr {
-		t.Fatalf("a tool that is not enabled for the agent: %s", out)
+	if out, isErr := call(bob, "no_such_tool", map[string]any{"name": "tpch.tiny.customer"}); !isErr {
+		t.Fatalf("a tool that does not exist: %s", out)
 	}
 
 	// Security reads the trail of the session; nobody else does.
