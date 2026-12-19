@@ -145,6 +145,7 @@ func (rt *Runtime) sessions() (*websession.Manager, error) {
 			return rt.Directory.User(user)
 		},
 		Record: func(action, actor, detail string) { rt.sys(action, actor, "", clipDetail(detail)) },
+		Store:  rt.Shared,
 	}
 	if o.GroupsSource == "token" {
 		m.Cfg.GroupsClaim = o.groupsClaim()

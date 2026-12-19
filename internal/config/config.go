@@ -32,6 +32,7 @@ import (
 	"github.com/sanyaden/ostrog/internal/model"
 	"github.com/sanyaden/ostrog/internal/oidctoken"
 	"github.com/sanyaden/ostrog/internal/policy"
+	"github.com/sanyaden/ostrog/internal/shared"
 	"github.com/sanyaden/ostrog/internal/tags"
 	"github.com/sanyaden/ostrog/internal/uploads"
 	"github.com/sanyaden/ostrog/internal/versions"
@@ -337,7 +338,10 @@ type Runtime struct {
 	versionMu   sync.Mutex
 	// Sessions signs people in to the web interface. Nil when that is not configured.
 	Sessions *websession.Manager
-	syncMu   sync.Mutex
+	// Shared holds the state all processes of one deployment see: sign-ins in progress
+	// and sessions of the web interface.
+	Shared *shared.Store
+	syncMu sync.Mutex
 }
 
 // sys writes a system event to the audit log. A failure is logged loudly: governance
@@ -570,6 +574,10 @@ func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
 		return nil, fmt.Errorf("tags: %w", err)
 	}
 	if rt.Versions, err = versions.Open(ctx, rt.Audit.DB(), rt.Audit.Backend() == "postgres"); err != nil {
+		return nil, err
+	}
+	// What every process of the deployment has to see lives beside the audit log.
+	if rt.Shared, err = shared.Open(ctx, rt.Audit.DB(), rt.Audit.Backend() == "postgres"); err != nil {
 		return nil, err
 	}
 	rt.Objects.PersistWith(func(e tags.Event) error {
