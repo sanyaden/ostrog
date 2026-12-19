@@ -49,7 +49,7 @@ func main() {
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) < 1 {
-		fmt.Fprint(stderr, usage)
+		_, _ = fmt.Fprint(stderr, usage)
 		return 2
 	}
 	var err error
@@ -67,13 +67,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "healthcheck":
 		err = healthcheck(args[1:])
 	case "version":
-		fmt.Fprintln(stdout, version)
+		_, err = fmt.Fprintln(stdout, version)
 	default:
-		fmt.Fprint(stderr, usage)
+		_, _ = fmt.Fprint(stderr, usage)
 		return 2
 	}
 	if err != nil {
-		fmt.Fprintln(stderr, "ostrog:", err)
+		_, _ = fmt.Fprintln(stderr, "ostrog:", err)
 		return 1
 	}
 	return 0
@@ -330,8 +330,8 @@ func validatePolicies(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "ok: %d policies, version %s\n", len(set.Policies()), set.Version())
-	return nil
+	_, err = fmt.Fprintf(stdout, "ok: %d policies, version %s\n", len(set.Policies()), set.Version())
+	return err
 }
 
 // validateConfig loads the configuration and every governance file, exactly as serve
@@ -352,9 +352,9 @@ func validateConfig(args []string, stdout io.Writer) error {
 		return err
 	}
 	defer func() { _ = rt.Close() }()
-	fmt.Fprintf(stdout, "ok: %d objects, %d policies (version %s), %d connectors\n",
+	_, err = fmt.Fprintf(stdout, "ok: %d objects, %d policies (version %s), %d connectors\n",
 		rt.Objects.Len(), len(rt.Policies.Current().Policies()), rt.Policies.Current().Version(), len(rt.Connectors.Specs()))
-	return nil
+	return err
 }
 
 func auditVerify(args []string, stdout io.Writer) error {
@@ -378,8 +378,8 @@ func auditVerify(args []string, stdout io.Writer) error {
 	if res.FirstBroken != 0 {
 		return fmt.Errorf("audit chain broken at record %d", res.FirstBroken)
 	}
-	fmt.Fprintf(stdout, "ok: audit chain intact, %d records, head %s\n", res.Head.Count, res.Head.Hash)
-	return nil
+	_, err = fmt.Fprintf(stdout, "ok: audit chain intact, %d records, head %s\n", res.Head.Count, res.Head.Hash)
+	return err
 }
 
 // healthcheck is for container health checks: the image has no shell and no curl.
@@ -393,8 +393,13 @@ func healthcheck(args []string) error {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return errors.New("healthcheck: -url must be an http or https URL")
 	}
-	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get(u.String())
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err
 	}

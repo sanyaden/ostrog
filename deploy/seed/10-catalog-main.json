@@ -1,0 +1,7 @@
+{
+  "endpoint": "catalogs",
+  "body": {
+    "name": "main",
+    "comment": "Sample catalog for the local stack"
+  }
+}

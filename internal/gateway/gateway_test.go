@@ -134,7 +134,7 @@ func table(op, cat, schema, tbl string) string {
 func masksFor(cols ...string) string {
 	var parts []string
 	for _, c := range cols {
-		parts = append(parts, `{"column":{"catalogName":"main","schemaName":"sales","tableName":"orders","columnName":"`+c+`","columnType":"varchar"}}`)
+		parts = append(parts, `{"column":{"catalogName":"main","schemaName":"sales","tableName":"orders","columnName":"`+c+`","columnType":"varchar(64)"}}`)
 	}
 	return `{"operation":"GetColumnMask","filterResources":[` + strings.Join(parts, ",") + `]}`
 }
@@ -159,7 +159,7 @@ func TestReadThroughGatewayAppliesFilterAndMask(t *testing.T) {
 		t.Fatalf("only the tagged column is masked: %v", masks)
 	}
 	m := masks[0].(map[string]any)
-	if m["index"] != float64(1) || m["viewExpression"].(map[string]any)["expression"] != `regexp_replace("email", '^[^@]+', '***')` {
+	if m["index"] != float64(1) || m["viewExpression"].(map[string]any)["expression"] != `CAST(regexp_replace("email", '^[^@]+', '***') AS varchar(64))` {
 		t.Fatalf("mask = %v", m)
 	}
 	recs := f.records(t, audit.Filter{Actor: "user:eu-rep"})
@@ -746,5 +746,20 @@ func TestGuardBoundsItsMemory(t *testing.T) {
 	}
 	if callerHint(httptest.NewRequest(http.MethodGet, "/", nil)) != "anonymous" {
 		t.Fatal("a request without a token is anonymous")
+	}
+}
+
+func TestMaskKeepsColumnType(t *testing.T) {
+	for in, want := range map[string]string{
+		"varchar(15)":                     "CAST(x AS varchar(15))",
+		"timestamp(3) with time zone":     "CAST(x AS timestamp(3) with time zone)",
+		"row(a varchar, b array(bigint))": "CAST(x AS row(a varchar, b array(bigint)))",
+		"":                                "x",
+		"varchar); drop table t--":        "x",
+		"varchar' or '1'='1":              "x",
+	} {
+		if got := castTo("x", in); got != want {
+			t.Errorf("castTo(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

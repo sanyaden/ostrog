@@ -1,0 +1,8 @@
+{
+  "endpoint": "schemas",
+  "body": {
+    "name": "hr",
+    "catalog_name": "main",
+    "comment": "People data"
+  }
+}

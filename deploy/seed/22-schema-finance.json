@@ -1,0 +1,8 @@
+{
+  "endpoint": "schemas",
+  "body": {
+    "name": "finance",
+    "catalog_name": "main",
+    "comment": "Finance"
+  }
+}

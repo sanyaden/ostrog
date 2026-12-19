@@ -1,0 +1,30 @@
+{
+  "endpoint": "tables",
+  "body": {
+    "name": "pageviews",
+    "catalog_name": "main",
+    "schema_name": "web",
+    "table_type": "EXTERNAL",
+    "data_source_format": "DELTA",
+    "storage_location": "file:///tmp/ostrog/web/pageviews",
+    "comment": "Page views per URL",
+    "columns": [
+      {
+        "name": "url",
+        "type_name": "STRING",
+        "type_text": "string",
+        "type_json": "{\"name\": \"url\", \"type\": \"string\", \"nullable\": true, \"metadata\": {}}",
+        "position": 0,
+        "nullable": true
+      },
+      {
+        "name": "views",
+        "type_name": "LONG",
+        "type_text": "bigint",
+        "type_json": "{\"name\": \"views\", \"type\": \"long\", \"nullable\": true, \"metadata\": {}}",
+        "position": 1,
+        "nullable": true
+      }
+    ]
+  }
+}

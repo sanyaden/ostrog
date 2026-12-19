@@ -1,0 +1,23 @@
+version: "2"
+linters:
+  default: standard
+  enable:
+    - gosec
+    - bodyclose
+    - errorlint
+    - misspell
+    - unconvert
+    - noctx
+    - rowserrcheck
+    - sqlclosecheck
+    - gocritic
+    - revive
+  exclusions:
+    rules:
+      # Tests build fixtures from variables, use fake credentials and short-lived
+      # requests; these checks are about production code paths.
+      - path: (_test\.go|internal/testenv/)
+        linters: [gosec, noctx, errcheck]
+      - path: _test\.go
+        linters: [revive]
+        text: unused-parameter

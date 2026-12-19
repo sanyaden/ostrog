@@ -1,0 +1,30 @@
+{
+  "endpoint": "tables",
+  "body": {
+    "name": "ledger",
+    "catalog_name": "main",
+    "schema_name": "finance",
+    "table_type": "EXTERNAL",
+    "data_source_format": "DELTA",
+    "storage_location": "file:///tmp/ostrog/finance/ledger",
+    "comment": "General ledger",
+    "columns": [
+      {
+        "name": "account",
+        "type_name": "STRING",
+        "type_text": "string",
+        "type_json": "{\"name\": \"account\", \"type\": \"string\", \"nullable\": true, \"metadata\": {}}",
+        "position": 0,
+        "nullable": true
+      },
+      {
+        "name": "amount",
+        "type_name": "DOUBLE",
+        "type_text": "double",
+        "type_json": "{\"name\": \"amount\", \"type\": \"double\", \"nullable\": true, \"metadata\": {}}",
+        "position": 1,
+        "nullable": true
+      }
+    ]
+  }
+}

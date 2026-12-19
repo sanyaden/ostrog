@@ -50,7 +50,7 @@ func ParseRef(s string) (Ref, error) {
 	case strings.HasPrefix(s, PrefixSP):
 		r = Ref{KindServicePrincipal, strings.TrimPrefix(s, PrefixSP)}
 	default:
-		return Ref{}, fmt.Errorf("principal reference %q must start with user:, group: or sp:", s)
+		return Ref{}, fmt.Errorf("principal reference %q must start with user:, group: or sp: prefix", s)
 	}
 	if !ValidID(r.ID) {
 		return Ref{}, fmt.Errorf("principal reference %q has an invalid id", s)

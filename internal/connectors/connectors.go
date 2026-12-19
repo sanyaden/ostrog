@@ -95,8 +95,8 @@ func (r *Registry) Register(s Spec) error {
 	if err := l.Check(s.DataClass); err != nil {
 		return err
 	}
-	if max := r.objs.SchemaMax(s.Target()); max != "" && l.Rank(s.DataClass) > l.Rank(max) {
-		return fmt.Errorf("data class %s is above the limit %s of %s", s.DataClass, max, s.Target())
+	if limit := r.objs.SchemaMax(s.Target()); limit != "" && l.Rank(s.DataClass) > l.Rank(limit) {
+		return fmt.Errorf("data class %s is above the limit %s of %s", s.DataClass, limit, s.Target())
 	}
 	if !r.dir.IsActiveUser(s.Owner) {
 		return fmt.Errorf("owner %q is not an active user", s.Owner)

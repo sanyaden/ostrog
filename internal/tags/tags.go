@@ -99,8 +99,8 @@ func NewRegistry(cfg Config, onEvent func(Event)) (*Registry, error) {
 		}
 	}
 	for s, def := range cfg.SchemaDefaults {
-		if max, ok := cfg.SchemaMax[s]; ok && cfg.Classes.Rank(def) > cfg.Classes.Rank(max) {
-			return nil, fmt.Errorf("schema %s: default class %s is above its limit %s", s, def, max)
+		if limit, ok := cfg.SchemaMax[s]; ok && cfg.Classes.Rank(def) > cfg.Classes.Rank(limit) {
+			return nil, fmt.Errorf("schema %s: default class %s is above its limit %s", s, def, limit)
 		}
 	}
 	return &Registry{cfg: cfg, dict: dict, objects: map[string]*model.Resource{}, reviews: map[int]Review{}, nextID: 1, onEvent: onEvent}, nil
@@ -153,8 +153,8 @@ func (r *Registry) Register(res model.Resource) (model.Resource, error) {
 	if err := r.cfg.Classes.Check(res.DataClass); err != nil {
 		return model.Resource{}, err
 	}
-	if max := r.cfg.SchemaMax[schemaOf(res.Name)]; max != "" && r.cfg.Classes.Rank(res.DataClass) > r.cfg.Classes.Rank(max) {
-		return model.Resource{}, fmt.Errorf("%w: %s is above %s for %s", ErrAboveSchemaLimit, res.DataClass, max, schemaOf(res.Name))
+	if limit := r.cfg.SchemaMax[schemaOf(res.Name)]; limit != "" && r.cfg.Classes.Rank(res.DataClass) > r.cfg.Classes.Rank(limit) {
+		return model.Resource{}, fmt.Errorf("%w: %s is above %s for %s", ErrAboveSchemaLimit, res.DataClass, limit, schemaOf(res.Name))
 	}
 	if res.Owner != "" {
 		if _, err := model.ParseRef(res.Owner); err != nil {
@@ -233,8 +233,8 @@ func (r *Registry) SetClass(by model.Principal, name, class string) (*Review, er
 	if err := r.cfg.Classes.Check(class); err != nil {
 		return nil, err
 	}
-	if max := r.cfg.SchemaMax[schemaOf(name)]; max != "" && r.cfg.Classes.Rank(class) > r.cfg.Classes.Rank(max) {
-		return nil, fmt.Errorf("%w: %s is above %s for %s", ErrAboveSchemaLimit, class, max, schemaOf(name))
+	if limit := r.cfg.SchemaMax[schemaOf(name)]; limit != "" && r.cfg.Classes.Rank(class) > r.cfg.Classes.Rank(limit) {
+		return nil, fmt.Errorf("%w: %s is above %s for %s", ErrAboveSchemaLimit, class, limit, schemaOf(name))
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

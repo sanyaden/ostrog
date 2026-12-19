@@ -1,11 +1,13 @@
 .env
 *.db
+*.db-shm
+*.db-wal
 *.sqlite
 __pycache__/
 .venv/
-node_modules/
-target/
-dist/
+bin/
+coverage.out
+loadtest/results/
 .idea/
 .vscode/
 .DS_Store

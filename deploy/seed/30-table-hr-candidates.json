@@ -1,0 +1,38 @@
+{
+  "endpoint": "tables",
+  "body": {
+    "name": "candidates",
+    "catalog_name": "main",
+    "schema_name": "hr",
+    "table_type": "EXTERNAL",
+    "data_source_format": "DELTA",
+    "storage_location": "file:///tmp/ostrog/hr/candidates",
+    "comment": "Job candidates",
+    "columns": [
+      {
+        "name": "id",
+        "type_name": "LONG",
+        "type_text": "bigint",
+        "type_json": "{\"name\": \"id\", \"type\": \"long\", \"nullable\": true, \"metadata\": {}}",
+        "position": 0,
+        "nullable": true
+      },
+      {
+        "name": "full_name",
+        "type_name": "STRING",
+        "type_text": "string",
+        "type_json": "{\"name\": \"full_name\", \"type\": \"string\", \"nullable\": true, \"metadata\": {}}",
+        "position": 1,
+        "nullable": true
+      },
+      {
+        "name": "email",
+        "type_name": "STRING",
+        "type_text": "string",
+        "type_json": "{\"name\": \"email\", \"type\": \"string\", \"nullable\": true, \"metadata\": {}}",
+        "position": 2,
+        "nullable": true
+      }
+    ]
+  }
+}

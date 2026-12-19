@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -23,7 +24,7 @@ type Resolver func(id string) (model.Principal, error)
 
 // AgentCredentialKey is the Trino extra credential that names the agent acting for the user.
 // Configure Trino with opa.identity.extra-credentials-keys including this key.
-const AgentCredentialKey = "ostrog_agent"
+const AgentCredentialKey = "ostrog_agent" // #nosec G101 -- the name of a credential key, not a credential
 
 // Trino serves the endpoints of Trino's OPA access-control plugin:
 // opa.policy.uri, opa.policy.row-filters-uri and opa.policy.batch-column-masking-uri.
@@ -61,6 +62,7 @@ type columnRef struct {
 	SchemaName  string `json:"schemaName"`
 	TableName   string `json:"tableName"`
 	ColumnName  string `json:"columnName"`
+	ColumnType  string `json:"columnType"`
 }
 
 type opaInput struct {
@@ -433,7 +435,9 @@ func (t *Trino) ColumnMasks(w http.ResponseWriter, r *http.Request) {
 			}
 			for k, v := range d.Masks {
 				if strings.EqualFold(k, col) {
-					out = append(out, mask{Index: i, ViewExpression: map[string]string{"expression": v}})
+					out = append(out, mask{Index: i, ViewExpression: map[string]string{
+						"expression": castTo(v, in.Input.Action.FilterResources[i].Column.ColumnType),
+					}})
 					break
 				}
 			}
@@ -441,6 +445,19 @@ func (t *Trino) ColumnMasks(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Index < out[j].Index })
 	reply(w, out)
+}
+
+// trinoType accepts the type names Trino sends, such as varchar(15), decimal(12,2),
+// timestamp(3) with time zone or row(a varchar, b array(bigint)).
+var trinoType = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_ ,()"]{0,255}$`)
+
+// castTo makes a mask keep its column's type. Trino rejects a mask whose type is wider
+// than the column, for example varchar for a varchar(15) column.
+func castTo(expr, columnType string) string {
+	if !trinoType.MatchString(columnType) {
+		return expr
+	}
+	return "CAST(" + expr + " AS " + columnType + ")"
 }
 
 func (t *Trino) keyed(h http.HandlerFunc) http.HandlerFunc {

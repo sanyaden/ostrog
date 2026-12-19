@@ -202,7 +202,7 @@ func Parse(src []byte, ladder model.Ladder) (*Set, error) {
 			}
 		}
 		for _, m := range placeholder.FindAllStringSubmatch(p.RowFilter+" "+p.Mask, -1) {
-			if !validPlaceholder.MatchString(m[1]) && !(m[1] == "column" && p.Effect == EffectMask) {
+			if !validPlaceholder.MatchString(m[1]) && (m[1] != "column" || p.Effect != EffectMask) {
 				fail("unknown placeholder ${%s}", m[1])
 			}
 		}
@@ -327,7 +327,7 @@ func (s *Set) decideOne(p model.Principal, r model.Resource, columns []string, c
 			cols = append(cols, c.Name)
 		}
 	}
-	deny := func(pol Policy, reason string) {
+	deny := func(reason string) {
 		d.Allow = false
 		if d.Reason == "" {
 			d.Reason = reason
@@ -341,13 +341,13 @@ func (s *Set) decideOne(p model.Principal, r model.Resource, columns []string, c
 		case EffectDeny:
 			d.Policies = append(d.Policies, pol.ID)
 			d.Matched = append(d.Matched, pol.ID+": "+describe(pol.Match, r, ""))
-			deny(pol, "denied by policy "+pol.ID)
+			deny("denied by policy " + pol.ID)
 		case EffectRowFilter:
 			d.Policies = append(d.Policies, pol.ID)
 			d.Matched = append(d.Matched, pol.ID+": "+describe(pol.Match, r, ""))
 			expr, err := render(pol.RowFilter, ctx, "")
 			if err != nil {
-				deny(pol, "policy "+pol.ID+": "+err.Error())
+				deny("policy " + pol.ID + ": " + err.Error())
 				continue
 			}
 			d.RowFilters = append(d.RowFilters, expr)
@@ -364,7 +364,7 @@ func (s *Set) decideOne(p model.Principal, r model.Resource, columns []string, c
 				d.Matched = append(d.Matched, pol.ID+": "+describe(pol.Match, r, col.Name))
 				expr, err := render(pol.Mask, ctx, col.Name)
 				if err != nil {
-					deny(pol, "policy "+pol.ID+": "+err.Error())
+					deny("policy " + pol.ID + ": " + err.Error())
 					continue
 				}
 				if d.Masks == nil {
