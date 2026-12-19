@@ -47,6 +47,7 @@ PY
 
 check "ostrog is live"                         200 "$(status "$API_URL/healthz")"
 check "ostrog is ready"                        200 "$(status "$API_URL/readyz")"
+check "metrics are served"                     1 "$(curl -s "$API_URL/metrics" | grep -c '^ostrog_audit_backend{')"
 check "Unity Catalog answers through the guard" 200 "$(status "$GUARD_URL/api/2.1/unity-catalog/catalogs")"
 check "MCP refuses a caller without tokens"    401 "$(status -X POST "$MCP_URL" -H 'Content-Type: application/json' -d '{}')"
 check "admin API refuses a wrong token"        401 "$(status -X POST "$API_URL/v1/decisions" -H 'Authorization: Bearer wrong' -d '{}')"

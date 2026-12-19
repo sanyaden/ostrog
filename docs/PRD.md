@@ -114,7 +114,7 @@ State as of 19 December 2026. "OSS" means present in the open-source project, "C
 
 ## 8. Requirements
 
-Each requirement is a spec under `openspec/specs/<capability>/spec.md`; changes go through `openspec/changes/`. MVP specs: identity-sync, privileges-parity, governed-tags, abac-policies, row-column-enforcement, audit-log, mcp-server, connector-registry. Later specs (lineage, classification, search-discovery, ontology, quality-monitoring, backup-restore) are added when their phase starts.
+The MVP covers eight capabilities: identity-sync, privileges-parity, governed-tags, abac-policies, row-column-enforcement, audit-log, mcp-server and connector-registry. Later capabilities (lineage, classification, search-discovery, ontology, quality-monitoring, backup-restore) are specified when their phase starts.
 
 ## 9. Security
 
@@ -146,7 +146,7 @@ Each requirement is a spec under `openspec/specs/<capability>/spec.md`; changes 
 ## 12. Phases
 
 - **Phase 0: verification.** Deploy UC 0.7.0 on stage; test S3-compatible storage, identity-provider sign-in, the privilege set, the ontology branch and its licence. Choose the policy engine and the gateway engine. Output: decision record.
-- **Phase 1: MVP.** MVP specs, data classes, one connector and MCP for one agent.
+- **Phase 1: MVP.** The MVP capabilities, data classes, one connector and MCP for one agent.
 - **Phase 2: coverage.** Remaining connectors, lineage, classification, search.
 - **Phase 3: growth.** Ontology with reviews, quality monitoring, regular restore tests.
 

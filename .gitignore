@@ -11,3 +11,6 @@ loadtest/results/
 .idea/
 .vscode/
 .DS_Store
+node_modules/
+internal/webui/dist/*
+!internal/webui/dist/placeholder.txt

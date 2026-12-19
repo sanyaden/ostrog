@@ -1,4 +1,4 @@
-// Package audit is the append-only, hash-chained audit log (spec: audit-log).
+// Package audit is the append-only, hash-chained audit log, kept in SQLite or PostgreSQL.
 package audit
 
 import (
@@ -9,12 +9,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	_ "modernc.org/sqlite" // pure-Go SQLite driver
+	_ "github.com/jackc/pgx/v5/stdlib" // PostgreSQL driver, registered as "pgx"
+	_ "modernc.org/sqlite"             // pure-Go SQLite driver
 )
 
 // Record is one audit entry.
@@ -53,12 +56,22 @@ const (
 	maxDetails = 64 << 10
 )
 
-// Log is an append-only audit log stored in SQLite.
+// Log is an append-only audit log, stored in a SQLite file or in PostgreSQL.
+//
+// In SQLite one process owns the file. In PostgreSQL any number of processes may append
+// to the same log: each append takes a transaction-scoped advisory lock, so the records
+// of all writers form one gapless chain.
 type Log struct {
-	db  *sql.DB
-	mu  sync.Mutex
-	now func() time.Time
+	db       *sql.DB
+	postgres bool
+	mu       sync.Mutex
+	now      func() time.Time
+	observe  func(Record, time.Duration, error)
 }
+
+// Observe registers a function called after every append with the record, how long the
+// append took and its error. It is meant for metrics and must not block.
+func (l *Log) Observe(f func(r Record, took time.Duration, err error)) { l.observe = f }
 
 const schema = `
 CREATE TABLE IF NOT EXISTS audit (
@@ -84,6 +97,129 @@ BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit
 BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
 `
+
+// pgLockKey is the advisory lock that serialises appends and schema changes across
+// processes. The value is arbitrary ("ostrog" and a 1 in ASCII); it only has to be the same everywhere.
+const pgLockKey int64 = 0x6f7374726f670001
+
+// pgSchema needs PostgreSQL 14 or newer (CREATE OR REPLACE TRIGGER).
+const pgSchema = `
+CREATE TABLE IF NOT EXISTS audit (
+  seq BIGINT PRIMARY KEY,
+  ts TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  on_behalf_of TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL,
+  object TEXT NOT NULL DEFAULT '',
+  decision TEXT NOT NULL DEFAULT '',
+  policies TEXT NOT NULL DEFAULT '[]',
+  request_id TEXT NOT NULL DEFAULT '',
+  details TEXT NOT NULL DEFAULT '',
+  prev_hash TEXT NOT NULL,
+  hash TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS audit_actor_ts ON audit(actor, ts);
+CREATE INDEX IF NOT EXISTS audit_obo_ts ON audit(on_behalf_of, ts);
+CREATE INDEX IF NOT EXISTS audit_object_ts ON audit(object, ts);
+CREATE INDEX IF NOT EXISTS audit_request ON audit(request_id);
+CREATE OR REPLACE FUNCTION ostrog_audit_append_only() RETURNS trigger AS $$
+BEGIN
+  RAISE EXCEPTION 'audit log is append-only';
+END;
+$$ LANGUAGE plpgsql;
+CREATE OR REPLACE TRIGGER audit_no_change BEFORE UPDATE OR DELETE ON audit
+  FOR EACH ROW EXECUTE FUNCTION ostrog_audit_append_only();
+CREATE OR REPLACE TRIGGER audit_no_truncate BEFORE TRUNCATE ON audit
+  FOR EACH STATEMENT EXECUTE FUNCTION ostrog_audit_append_only();
+`
+
+// OpenPostgres opens the log in a PostgreSQL database (version 14 or newer), creating the
+// table and its append-only triggers when they are missing. dsn is a connection URL or
+// a key=value connection string.
+func OpenPostgres(ctx context.Context, dsn string) (*Log, error) {
+	if strings.TrimSpace(dsn) == "" {
+		return nil, errors.New("audit: PostgreSQL connection string is required")
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("audit: %w", err)
+	}
+	db.SetMaxOpenConns(8)
+	db.SetConnMaxIdleTime(5 * time.Minute)
+	l := &Log{db: db, postgres: true, now: time.Now}
+	if err := l.migratePostgres(ctx); err != nil {
+		_ = db.Close()
+		// The driver's error can repeat the connection string; never pass a password on.
+		return nil, fmt.Errorf("audit: PostgreSQL: %s", redactDSN(err.Error(), dsn))
+	}
+	return l, nil
+}
+
+// pgReady reports whether the table and both append-only triggers are in place.
+const pgReady = `SELECT to_regclass('audit') IS NOT NULL AND (
+  SELECT count(*) FROM pg_trigger
+  WHERE tgrelid = to_regclass('audit') AND NOT tgisinternal AND tgname IN ('audit_no_change', 'audit_no_truncate')) = 2`
+
+// migratePostgres creates the schema under the append lock, so that processes starting
+// at the same moment do not race each other. When the table and its triggers exist
+// already, nothing is changed: the service can then run as a role that may only
+// SELECT and INSERT, and cannot drop the triggers that keep the log append-only.
+func (l *Log) migratePostgres(ctx context.Context) error {
+	var ready bool
+	if err := l.db.QueryRowContext(ctx, pgReady).Scan(&ready); err != nil {
+		return err
+	}
+	if ready {
+		return nil
+	}
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, pgLockKey); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, pgSchema); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// redactDSN removes the connection string and its password from an error text.
+func redactDSN(msg, dsn string) string {
+	msg = strings.ReplaceAll(msg, dsn, "[connection string]")
+	if u, err := url.Parse(dsn); err == nil && u.User != nil {
+		if pw, ok := u.User.Password(); ok && pw != "" {
+			msg = strings.ReplaceAll(msg, pw, "[password]")
+			msg = strings.ReplaceAll(msg, url.QueryEscape(pw), "[password]")
+		}
+	}
+	for _, f := range strings.Fields(dsn) {
+		if v, ok := strings.CutPrefix(f, "password="); ok && v != "" {
+			msg = strings.ReplaceAll(msg, v, "[password]")
+		}
+	}
+	return msg
+}
+
+// q adapts a statement written with ? placeholders to the database in use.
+func (l *Log) q(stmt string) string {
+	if !l.postgres {
+		return stmt
+	}
+	var b strings.Builder
+	n := 0
+	for _, c := range stmt {
+		if c == '?' {
+			n++
+			b.WriteString("$" + strconv.Itoa(n))
+			continue
+		}
+		b.WriteRune(c)
+	}
+	return b.String()
+}
 
 // tsLayout is fixed width, so that timestamps sort as text exactly as they sort in time.
 const tsLayout = "2006-01-02T15:04:05.000000000Z"
@@ -115,6 +251,14 @@ func Open(path string) (*Log, error) {
 		return nil, fmt.Errorf("audit schema: %w", err)
 	}
 	return &Log{db: db, now: time.Now}, nil
+}
+
+// Backend names where the log is stored: "postgres" or "sqlite".
+func (l *Log) Backend() string {
+	if l.postgres {
+		return "postgres"
+	}
+	return "sqlite"
 }
 
 // SetClock replaces the time source, for tests.
@@ -163,6 +307,22 @@ func check(r Record) error {
 
 // Append adds a record, chaining it to the previous one. Seq, Time, PrevHash and Hash are set by the log.
 func (l *Log) Append(ctx context.Context, r Record) (Record, error) {
+	start := time.Now()
+	out, err := l.append(ctx, r)
+	if err != nil && ctx.Err() != nil {
+		// The caller went away or ran out of time. Say so, whatever the driver reported.
+		err = errors.Join(ctx.Err(), err)
+	}
+	if l.observe != nil {
+		if err != nil {
+			out = r
+		}
+		l.observe(out, time.Since(start), err)
+	}
+	return out, err
+}
+
+func (l *Log) append(ctx context.Context, r Record) (Record, error) {
 	if err := check(r); err != nil {
 		return Record{}, err
 	}
@@ -170,15 +330,25 @@ func (l *Log) Append(ctx context.Context, r Record) (Record, error) {
 	if err != nil {
 		return Record{}, err
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	if !l.postgres {
+		// One process owns a SQLite file; the mutex orders its writers.
+		l.mu.Lock()
+		defer l.mu.Unlock()
+	}
 	tx, err := l.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Record{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if l.postgres {
+		// Held until commit or rollback: every writer, in any process, appends in turn.
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, pgLockKey); err != nil {
+			return Record{}, err
+		}
+	}
 	prev := Genesis
-	if err := tx.QueryRowContext(ctx, `SELECT hash FROM audit ORDER BY seq DESC LIMIT 1`).Scan(&prev); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	var prevSeq int64
+	if err := tx.QueryRowContext(ctx, `SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1`).Scan(&prevSeq, &prev); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Record{}, err
 	}
 	r.Time = l.now().UTC()
@@ -187,15 +357,26 @@ func (l *Log) Append(ctx context.Context, r Record) (Record, error) {
 		r.Details = nil
 	}
 	r.Hash = hashOf(r)
-	res, err := tx.ExecContext(ctx, `INSERT INTO audit(ts, actor, on_behalf_of, action, object, decision, policies, request_id, details, prev_hash, hash)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		r.Time.Format(tsLayout), r.Actor, r.OnBehalfOf, r.Action, r.Object, r.Decision,
-		string(pols), r.RequestID, string(r.Details), r.PrevHash, r.Hash)
-	if err != nil {
-		return Record{}, err
-	}
-	if r.Seq, err = res.LastInsertId(); err != nil {
-		return Record{}, err
+	args := []any{r.Time.Format(tsLayout), r.Actor, r.OnBehalfOf, r.Action, r.Object, r.Decision,
+		string(pols), r.RequestID, string(r.Details), r.PrevHash, r.Hash}
+	if l.postgres {
+		// The number is assigned here, under the lock, so the chain has no gaps even when
+		// a transaction rolls back. A database sequence would leave holes.
+		r.Seq = prevSeq + 1
+		_, err = tx.ExecContext(ctx, l.q(`INSERT INTO audit(ts, actor, on_behalf_of, action, object, decision, policies, request_id, details, prev_hash, hash, seq)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`), append(args, r.Seq)...)
+		if err != nil {
+			return Record{}, err
+		}
+	} else {
+		res, err := tx.ExecContext(ctx, `INSERT INTO audit(ts, actor, on_behalf_of, action, object, decision, policies, request_id, details, prev_hash, hash)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?)`, args...)
+		if err != nil {
+			return Record{}, err
+		}
+		if r.Seq, err = res.LastInsertId(); err != nil {
+			return Record{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return Record{}, err
@@ -253,7 +434,7 @@ func (l *Log) Query(ctx context.Context, f Filter) ([]Record, error) {
 	}
 	q += " ORDER BY seq LIMIT ?"
 	args = append(args, limit)
-	rows, err := l.db.QueryContext(ctx, q, args...)
+	rows, err := l.db.QueryContext(ctx, l.q(q), args...)
 	if err != nil {
 		return nil, err
 	}

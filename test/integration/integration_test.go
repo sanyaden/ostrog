@@ -665,3 +665,43 @@ func TestTokensAreIssuedOnlyForKnownActivePrincipals(t *testing.T) {
 		t.Error("tokens are issued only to the administrator")
 	}
 }
+
+// ---- operations: metrics and the shared audit log ----
+
+func TestAuditLogLivesInPostgres(t *testing.T) {
+	code, out := call(t, http.MethodGet, apiURL+"/readyz", "", nil)
+	if code != http.StatusOK || out["audit"] != env("OSTROG_EXPECT_AUDIT", "postgres") {
+		t.Fatalf("the stack keeps its audit log in PostgreSQL: %d %v", code, out)
+	}
+}
+
+func TestMetricsDescribeTheServiceAndNameNobody(t *testing.T) {
+	mustQuery(t, "bob", "", "select count(*) from tpch.tiny.customer")
+	mustDeny(t, "dave", "", "select count(*) from tpch.tiny.customer")
+	code, raw, err := do(http.MethodGet, apiURL+"/metrics", "", nil, nil)
+	if err != nil || code != http.StatusOK {
+		t.Fatalf("metrics: %d %v", code, err)
+	}
+	text := string(raw)
+	for _, want := range []string{
+		`ostrog_audit_backend{backend="postgres"} 1`,
+		`ostrog_audit_records_total{component="gateway",decision="allow"}`,
+		`ostrog_audit_records_total{component="gateway",decision="deny"}`,
+		`ostrog_audit_append_errors_total{reason="failed"} 0`,
+		`ostrog_audit_append_duration_seconds_count`,
+		`ostrog_http_requests_total{listener="api",code="2xx"}`,
+		`ostrog_http_requests_total{listener="guard",`,
+		`ostrog_operations_total{operation="catalog_discovery",result="ok"}`,
+		`ostrog_registered_objects`,
+		`ostrog_build_info{version=`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("metrics lack %s", want)
+		}
+	}
+	for _, name := range []string{"bob", "dave", "alice", "customer", "candidates"} {
+		if strings.Contains(text, name) {
+			t.Errorf("metrics must not name users or objects, found %q", name)
+		}
+	}
+}

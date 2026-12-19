@@ -122,6 +122,10 @@ class AdminAPI(HttpUser):
     def ready(self):
         self.client.get("/readyz", name="api readyz")
 
+    @task
+    def metrics(self):
+        self.client.get("/metrics", name="api metrics")
+
 
 class Guard(HttpUser):
     host = GUARD

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sanyaden/ostrog/internal/audit"
+	"github.com/sanyaden/ostrog/internal/metrics"
 	"github.com/sanyaden/ostrog/internal/model"
 	"github.com/sanyaden/ostrog/internal/testenv"
 )
@@ -443,5 +444,151 @@ func TestSystemEventsAfterAuditLoss(t *testing.T) {
 	testenv.Edit(t, filepath.Join(rt.Config.Path("x"), "..", "ostrog.yaml"), "policies.yaml", "Personal data is readable", "Personal data stays readable")
 	if _, err := rt.ReloadPolicies(); err == nil || rt.Policies.Current() != before {
 		t.Fatalf("a policy change that cannot be recorded must not be applied: %v", err)
+	}
+}
+
+func metricsText(t *testing.T, rt *Runtime) string {
+	t.Helper()
+	var b strings.Builder
+	if err := rt.Metrics.Write(&b); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+func TestComponentOfAnAction(t *testing.T) {
+	for action, want := range map[string]string{
+		"gateway.SelectFromColumns":    "gateway",
+		"mcp.query":                    "mcp",
+		"guard.refuse":                 "guard",
+		"object.class_change":          "object",
+		"policy":                       "policy",
+		"":                             "other",
+		".x":                           "other",
+		"Bad-Name.x":                   "other",
+		"user:bob.x":                   "other",
+		strings.Repeat("a", 30) + ".x": "other",
+	} {
+		if got := component(action); got != want {
+			t.Errorf("component(%q) = %q, want %q", action, got, want)
+		}
+	}
+}
+
+func TestMetricsFollowTheAuditLogAndOperations(t *testing.T) {
+	rt := build(t)
+	for _, r := range []audit.Record{
+		{Actor: "user:bob", Action: "gateway.SelectFromColumns", Object: "tpch.tiny.customer", Decision: "allow"},
+		{Actor: "user:bob", Action: "gateway.SelectFromColumns", Object: "tpch.tiny.customer", Decision: "allow"},
+		{Actor: "user:dave", Action: "gateway.SelectFromColumns", Object: "tpch.tiny.customer", Decision: "deny"},
+		{Actor: "sp:research-agent", OnBehalfOf: "user:bob", Action: "mcp.query", Decision: "error"},
+		{Actor: "ostrog", Action: "test.note"},
+		{Actor: "ostrog", Action: "test.odd", Decision: "maybe"},
+	} {
+		if err := rt.Audit.Write(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := rt.ReloadPolicies(); err != nil {
+		t.Fatal(err)
+	}
+	got := metricsText(t, rt)
+	for _, line := range []string{
+		`ostrog_audit_records_total{component="gateway",decision="allow"} 2`,
+		`ostrog_audit_records_total{component="gateway",decision="deny"} 1`,
+		`ostrog_audit_records_total{component="mcp",decision="error"} 1`,
+		`ostrog_audit_records_total{component="test",decision="none"} 2`,
+		`ostrog_audit_append_errors_total{reason="failed"} 0`,
+		`ostrog_audit_append_errors_total{reason="canceled"} 0`,
+		`ostrog_operations_total{operation="identity_sync",result="ok"} 1`,
+		`ostrog_operations_total{operation="policy_reload",result="ok"} 2`, // once at startup, once here
+		`ostrog_registered_objects 5`,
+		`ostrog_policies 5`,
+	} {
+		if !strings.Contains(got, line+"\n") {
+			t.Errorf("missing %q", line)
+		}
+	}
+	if !strings.Contains(got, `ostrog_operation_last_success_timestamp_seconds{operation="policy_reload"} 1`) {
+		t.Errorf("the time of the last successful reload must be exported:\n%s", got)
+	}
+	// Who did what belongs in the audit log, never in a metric.
+	for _, secret := range []string{"bob", "dave", "research-agent", "tpch.tiny.customer"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("metrics must not name %q:\n%s", secret, got)
+		}
+	}
+
+	// When the audit log is gone, every refused write is counted, and so is the failed reload.
+	gone, cancel := context.WithCancel(ctx)
+	cancel()
+	_ = rt.Audit.Write(gone, audit.Record{Actor: "user:bob", Action: "gateway.SelectFromColumns", Decision: "allow"}) // the caller hung up
+	_ = rt.Audit.Close()
+	_ = rt.Audit.Write(ctx, audit.Record{Actor: "user:bob", Action: "gateway.SelectFromColumns", Decision: "allow"})
+	if _, err := rt.ReloadPolicies(); err == nil {
+		t.Fatal("a reload without an audit log must fail")
+	}
+	got = metricsText(t, rt)
+	if !strings.Contains(got, `ostrog_operations_total{operation="policy_reload",result="error"} 1`) ||
+		!strings.Contains(got, `ostrog_audit_append_errors_total{reason="failed"} 2`) || // the write and the reload's record
+		!strings.Contains(got, `ostrog_audit_append_errors_total{reason="canceled"} 1`) ||
+		!strings.Contains(got, `ostrog_audit_records_total{component="gateway",decision="allow"} 2`) {
+		t.Fatalf("failures must be counted, and a failed write is not a record:\n%s", got)
+	}
+}
+
+func TestGaugesBeforeTheRuntimeIsComplete(t *testing.T) {
+	log, err := audit.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	rt := &Runtime{Audit: log, Metrics: metrics.New()}
+	rt.instrument()
+	if got := metricsText(t, rt); !strings.Contains(got, "ostrog_registered_objects 0\n") || !strings.Contains(got, "ostrog_policies 0\n") {
+		t.Fatalf("gauges must read zero before objects and policies are loaded:\n%s", got)
+	}
+}
+
+func TestAuditLogInPostgres(t *testing.T) {
+	t.Setenv("OSTROG_TEST_AUDIT_DSN", "")
+	path := testenv.Examples(t, "../..", "audit_db: ostrog-audit.db", "audit_postgres_dsn_env: OSTROG_TEST_AUDIT_DSN")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfg.Build(ctx); err == nil || !strings.Contains(err.Error(), "OSTROG_TEST_AUDIT_DSN is empty") {
+		t.Fatalf("a named but empty connection string must stop startup: %v", err)
+	}
+	t.Setenv("OSTROG_TEST_AUDIT_DSN", "postgres://ostrog:s3cr3t-pass@127.0.0.1:1/audit?sslmode=disable&connect_timeout=2")
+	if _, err := cfg.Build(ctx); err == nil || strings.Contains(err.Error(), "s3cr3t-pass") {
+		t.Fatalf("an unreachable database must stop startup without leaking the password: %v", err)
+	}
+
+	t.Setenv("OSTROG_TEST_AUDIT_DSN", testenv.PostgresSchema(t)) // skips without a database
+	one, err := cfg.Build(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer one.Close()
+	two, err := cfg.Build(ctx) // a second process on the same log
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer two.Close()
+	for i := 0; i < 5; i++ {
+		for _, rt := range []*Runtime{one, two} {
+			if err := rt.Audit.Write(ctx, audit.Record{Actor: "user:bob", Action: "gateway.read", Decision: "allow"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	res, err := one.Audit.Verify(ctx)
+	if err != nil || res.FirstBroken != 0 || res.Head.Count != res.Head.Seq || res.Head.Count < 10 {
+		t.Fatalf("both processes must write one intact chain: %+v %v", res, err)
+	}
+	seen, _ := two.Audit.Query(ctx, audit.Filter{Action: "gateway.read"})
+	if len(seen) != 10 {
+		t.Fatalf("each process must see the other's records, got %d", len(seen))
 	}
 }

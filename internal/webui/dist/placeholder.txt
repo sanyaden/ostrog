@@ -1,0 +1,2 @@
+The web interface is built into this directory by "make web". This file keeps the
+directory in the repository so that the Go package builds without Node.

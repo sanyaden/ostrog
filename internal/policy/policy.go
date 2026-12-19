@@ -1,5 +1,4 @@
-// Package policy evaluates attribute-based access policies kept as code
-// (spec: abac-policies, row-column-enforcement).
+// Package policy evaluates attribute-based access policies kept as code.
 package policy
 
 import (

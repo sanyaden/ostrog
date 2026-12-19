@@ -12,11 +12,12 @@ Open-source Unity Catalog gives you the catalog core: catalogs, schemas, Delta a
 - attribute-based access control (ABAC): policies as code, with tests that must pass before a policy applies;
 - row filters and column masks, enforced in a governed query gateway (Trino);
 - a credential guard, so nobody reads protected data around the gateway;
-- an append-only, hash-chained audit log of every decision;
+- an append-only, hash-chained audit log of every decision, in a file or in PostgreSQL;
+- Prometheus metrics for operating it;
 - an MCP server, so AI agents search and query only what the user they act for may see;
 - a connector registry with an owner, a data class and a retention period for every source.
 
-**Status: pre-alpha.** The MVP below is implemented and tested, including against real Unity Catalog and Trino. It has not run in production. Read [Known gaps](#known-gaps) before you rely on it.
+**Status: early.** The MVP below is implemented and tested, including against real Unity Catalog and Trino, and it has not run in production yet. [Roadmap to production](#roadmap-to-production) says what is in place and what is still ahead.
 
 ## How it works
 
@@ -140,7 +141,7 @@ One YAML file plus the governance files it points to. [`examples/`](examples) is
 
 | File | What it holds |
 | --- | --- |
-| `ostrog.yaml` | Listeners, Unity Catalog and Trino addresses, identity provider, the gateway-only class, tools per agent |
+| `ostrog.yaml` | Listeners, Unity Catalog and Trino addresses, identity provider, where the audit log lives, the gateway-only class, tools per agent |
 | `tags.yaml` | Data classes from lowest to highest, the governed tag dictionary, default and maximum class per schema |
 | `directory.yaml` | Service principals and their owners; users and groups too when no identity provider is configured |
 | `grants.yaml` | Owners and grants. Principals are typed: `user:ID`, `group:ID`, `sp:ID` |
@@ -159,82 +160,153 @@ Things worth knowing:
 Commands:
 
 ```text
-ostrog serve -config ostrog.yaml [-audit-db path]   run the services
+ostrog serve -config ostrog.yaml [-audit-db path | -audit-postgres-dsn-env NAME]   run the services
 ostrog validate-config -config ostrog.yaml          load everything and run the policy tests, then exit
 ostrog validate-policies policies.yaml              run one policy file's tests
-ostrog audit-verify -db audit.db                    check the audit hash chain offline
+ostrog audit-verify -db audit.db | -postgres-dsn-env NAME   check the audit hash chain
 ostrog mcp-stdio -config ostrog.yaml -agent A -user U
 ostrog healthcheck                                  for container health checks
 ```
 
-API on port 8181: `POST /v1/decisions`, `GET /v1/credentials/check`, `POST /v1/policies/validate`, `POST /v1/policies/reload`, `POST /v1/identity/sync`, `POST /v1/catalog/discover`, `POST /v1/tokens` (admin token); `GET /v1/audit`, `GET /v1/audit/verify`, `GET /v1/reviews`, `POST /v1/reviews/{id}/approve` (a user in the security group); `POST /v1/objects/class` (a user with MODIFY on the object); `GET /healthz`, `GET /readyz`.
+API on port 8181: `POST /v1/decisions`, `GET /v1/credentials/check`, `POST /v1/policies/validate`, `POST /v1/policies/reload`, `POST /v1/identity/sync`, `POST /v1/catalog/discover`, `POST /v1/tokens` (admin token); `GET /v1/audit`, `GET /v1/audit/verify`, `GET /v1/reviews`, `POST /v1/reviews/{id}/approve` (a user in the security group); `POST /v1/objects/class` (a user with MODIFY on the object); `GET /healthz`, `GET /readyz`, `GET /metrics`.
 
 ## Tests and checks
 
 | Command | What it runs |
 | --- | --- |
-| `make test` | Unit tests with the race detector |
+| `make test` | Unit tests with the race detector. Set `OSTROG_TEST_POSTGRES_DSN` to a scratch database to include the PostgreSQL audit tests; CI always does |
 | `make cover` | The same with coverage. Fails below 85% of statements; the suite is at about 96% |
 | `make lint` | golangci-lint: staticcheck, errcheck, govet, gosec, errorlint, bodyclose and others ([`.golangci.yml`](.golangci.yml)) |
 | `make sec` | gosec on its own |
 | `make vuln` | govulncheck: known vulnerabilities in dependencies and the standard library |
-| `make integration` | 16 tests against the running stack: real Unity Catalog on PostgreSQL, real Trino, MCP, audit |
-| `make smoke` | 12 quick end-to-end checks against the running stack |
+| `make integration` | 18 tests against the running stack: real Unity Catalog on PostgreSQL, real Trino, MCP, audit, metrics |
+| `make smoke` | 13 quick end-to-end checks against the running stack |
 | `make load` | Load test with [Locust](https://locust.io) (`pip install -r loadtest/requirements.txt`) |
 | `make check` | Everything that needs no stack; `make tools` installs the analysis tools |
+| `make web-check` | The web interface: type check, tests, and a check that everything it ships is under MIT, BSD or Apache-2.0 and listed in `NOTICE` |
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs all of it on every pull request and once a week: unit tests with the coverage threshold, static analysis, gosec, govulncheck, then the stack with integration, smoke and a short load test. Dependabot watches Go modules, Actions, the Docker base image and the load-test requirements.
 
 ### Load test baseline
 
-`make load` mixes the calls Trino makes while planning a query (the hot path: a policy decision plus a synchronous audit record each), admin API calls, catalog calls through the guard and MCP tool calls. One run on a 4-core, 16 GB virtual machine that also hosted Locust, Trino, Unity Catalog and PostgreSQL, 50 users for 30 seconds:
+`make load` mixes the calls Trino makes while planning a query (the hot path: a policy decision plus a synchronous audit record each), admin API calls, catalog calls through the guard and MCP tool calls. Runs on a 4-core, 16 GB virtual machine that also hosted Locust, Trino, Unity Catalog and PostgreSQL, 50 users for 30 seconds:
 
-| | Requests/s | p50 | p95 | p99 | Errors |
+| Audit log in | Requests/s | p50 | p95 | p99 | Errors |
 | --- | --- | --- | --- | --- | --- |
-| All requests | about 1,000 | 28 ms | 54 ms | 78 ms | 0 of 30,547 |
-| Trino access-control calls | about 900 | 28 ms | 51 ms | 65 ms | 0 |
-| MCP `search_assets` / `get_asset` | about 40 | 38 ms | 68 ms | 84 ms | 0 |
-| MCP `query` (through Trino) | about 5 | 490 ms | 820 ms | 930 ms | 0 |
+| SQLite file | about 1,000 | 28 ms | 54 ms | 78 ms | 0 of 30,547 |
+| PostgreSQL (the local stack's setting), three runs | 730 to 1,020 | 25 to 35 ms | 78 to 130 ms | 130 to 210 ms | 0 of 81,224 |
+
+Of these, the access-control calls from Trino are about nine in ten; MCP `query`, which runs a real query through Trino, takes 0.5 to 1 second. An audit write in PostgreSQL is a network round trip and a commit under a lock, where SQLite writes a local file; on this machine the difference stayed within the spread between runs.
 
 Treat these as a baseline for spotting regressions on the same machine, not as capacity figures: the load generator shared the CPU with everything it was testing.
 
-## Known gaps
+## Running it for real
 
-- **Not production-hardened.** No high availability: one ostrog process, one SQLite audit file. No metrics endpoint yet.
-- **Grants, classes and reviews live in memory** and are rebuilt from the files at start. A class changed at run time through the API, and a pending review, are lost on restart; only the audit log is persistent.
-- **The direct path relies on Unity Catalog's own grants.** The guard decides whether an object may leave through file credentials at all; who may get credentials for an unprotected object is still Unity Catalog's authorization.
-- **Trino holds the storage credentials for protected data.** Storage must be reachable only from Trino and the catalog server; Ostrog cannot enforce that for you.
-- **The audit hash chain detects changed or removed records, not a truncated tail.** Anchor the head hash (`audit-verify` prints it) somewhere outside the machine.
-- **The local stack is for development**: Trino accepts any user name without a password, and nothing is served over TLS.
-- **Objects are tracked by name.** A table renamed directly in Unity Catalog, not through the guard, becomes an unregistered table: closed, but it needs classifying again.
-- **Retention is recorded, not executed.** The connector registry computes what has expired; deleting it is left to the connector.
-- **Identity providers:** SCIM 2.0 only. **Gateways:** Trino only.
-- Lineage, automatic classification, search ranking, ontology and data-quality monitoring are later phases (see the PRD).
+### Metrics
 
-## Roadmap
+`GET /metrics` on the API port serves Prometheus metrics. Set `metrics_token_env` to make it require a bearer token.
 
-| Phase | Scope |
+| Metric | What it tells you |
 | --- | --- |
-| MVP (this repository) | Identity sync, privileges, governed tags and classes, ABAC, row and column enforcement, credential guard, audit log, MCP server, connector registry |
-| Next | Persistent grants and reviews, metrics, lineage capture from the gateway, permission-aware search |
-| Later | Automatic classification, ontology, quality monitoring, more gateways and identity providers |
+| `ostrog_audit_records_total{component,decision}` | Every decision, by where it was taken (`gateway`, `guard`, `mcp`, `token`, `policy`, ...) and how it went (`allow`, `deny`, `error`) |
+| `ostrog_audit_append_errors_total{reason}` | Audit records that could not be written, which means actions that were refused. `canceled` is a caller that went away; alert on `failed` |
+| `ostrog_audit_append_duration_seconds` | How long one audit write takes: the floor under every decision |
+| `ostrog_http_requests_total{listener,code}`, `ostrog_http_request_duration_seconds{listener}` | Traffic and latency of the API, the guard and MCP |
+| `ostrog_operations_total{operation,result}`, `ostrog_operation_last_success_timestamp_seconds{operation}` | Identity sync, catalog discovery and policy reloads: alert when the last success grows old |
+| `ostrog_registered_objects`, `ostrog_policies`, `ostrog_audit_backend`, `ostrog_build_info` | What the process is running with |
 
-The product requirements and the feature comparison with managed Unity Catalog are in [docs/PRD.md](docs/PRD.md). Each capability has a specification of requirements and scenarios under [openspec/specs](openspec/specs).
+Labels never carry a user, an object or a query. Who did what is in the audit log, which only the security group reads.
+
+```yaml
+scrape_configs:
+  - job_name: ostrog
+    static_configs:
+      - targets: ["ostrog:8181"]
+    # authorization: {credentials_file: /etc/prometheus/ostrog-metrics-token}   # with metrics_token_env
+```
+
+### Where the audit log lives
+
+| | SQLite file (`audit_db`) | PostgreSQL 14+ (`audit_postgres_dsn_env`) |
+| --- | --- | --- |
+| Processes writing | One | Any number: appends are serialised by an advisory lock, so all of them write one gapless hash chain |
+| Survives the loss of the host | Only if you back the file up | With the database's own replication and backups |
+| Append-only | Triggers refuse `UPDATE` and `DELETE` | Triggers refuse `UPDATE`, `DELETE` and `TRUNCATE`, and the service can run as a role that cannot remove them |
+| Verify | `ostrog audit-verify -db FILE` | `ostrog audit-verify -postgres-dsn-env ENV_NAME` |
+
+For PostgreSQL, keep owning the table and writing to it apart. Let an owner role create the table once (start ostrog as that role, or run `audit-verify`), then run the service as a role that holds only `USAGE` on the schema and `SELECT, INSERT` on `audit`. When the table and its triggers exist, ostrog changes nothing in the schema, so that role is enough, and it cannot update, delete or truncate records or drop the triggers. The local stack keeps the audit log in PostgreSQL; see [`deploy/postgres/init`](deploy/postgres/init).
+
+Whichever storage you use, a database administrator can still rewrite history, and nobody can see from the chain alone that its newest records were cut off. The hash chain makes a rewrite detectable only against a head you kept elsewhere: export the head that `audit-verify` prints, on a schedule, to a system the database's administrators do not control.
+
+### More than one process
+
+With the audit log in PostgreSQL, several ostrog processes can run from the same configuration files. Here is what they share and what they do not, today:
+
+| Shared | Per process |
+| --- | --- |
+| The audit log: one chain, written and read by all of them | Tokens issued by `POST /v1/tokens`: a token works only on the process that issued it |
+| Grants, classes, policies and connectors, as long as every process reads the same files | A class changed through the API and a pending review: only the process that took the call knows them, and they are gone when it restarts |
+| The identity provider and Unity Catalog | Identity sync and table discovery: each process runs its own, so for up to one interval two processes can answer differently |
+| | The guard's map of table and volume ids: a client has to look an object up and ask for its credentials through the same process |
+
+What this gives you now:
+
+- **An audit log that outlives the host**, and a second process that can take over, or run alongside, without forking or losing the chain.
+- **Trino's access-control calls can be spread over several processes**, if classes are changed in the files and not through the API. A class raised through the API on one process is unknown to the others, and they keep deciding by the old one.
+- **The guard, MCP and the security API need each caller pinned to one process.** A process that has not issued a token or seen an id refuses the request; it does not let it through.
+
+There is no leader election and no shared cache. Running every listener on several processes behind a plain load balancer is the first item on the roadmap below, not something to rely on yet.
+
+## Roadmap to production
+
+In place:
+
+- Decisions fail closed, and every one is on record before it takes effect.
+- Tests against real Unity Catalog, PostgreSQL and Trino, static analysis, vulnerability scanning and a load test run on every pull request.
+- Prometheus metrics, health and readiness checks, optional TLS on every listener, graceful shutdown.
+- The audit log in PostgreSQL, shared by several processes and writable by a least-privilege role.
+
+Next, in this order:
+
+1. **Shared state for tokens, class changes and reviews**, so that every listener can run on several processes and nothing set at run time is lost on restart. Today these live in memory and are rebuilt from the files at start.
+2. **An anchor for the audit head** outside the database, written on a schedule, so that cutting records off the end of the log is detected without a manual export.
+3. **Following renames.** Objects are tracked by name: a table renamed directly in Unity Catalog, not through the guard, becomes unregistered. It stays closed, but it has to be classified again.
+4. **Retention that deletes.** The connector registry computes what has expired; deleting it is still left to the connector.
+5. **More gateways and identity providers.** Trino and SCIM 2.0 are the ones supported now.
+
+Boundaries that are part of the design, not items to finish:
+
+- **Unprotected objects still rely on Unity Catalog's own grants.** The guard decides whether an object may leave through file credentials at all; who gets credentials for an object nobody protects is Unity Catalog's authorization.
+- **Trino holds the storage credentials for protected data.** Storage must be reachable only from Trino and the catalog server. Ostrog cannot enforce that network rule for you.
+- **The local stack is for development.** In it Trino accepts any user name without a password and nothing is served over TLS; a real deployment authenticates Trino's users and turns TLS on.
+
+Later phases add lineage capture from the gateway, permission-aware search, automatic classification, ontology and data-quality monitoring. The product requirements and the feature comparison with managed Unity Catalog are in [docs/PRD.md](docs/PRD.md).
+
+## Web interface (skeleton)
+
+`ostrog` serves a web interface under `/ui/` on the API listener. Today it is a skeleton: the frame with the logo, the navigation in Ukrainian and English, and one live page that shows the service state. Sign-in, search, the object page, adding and deleting data, reviews, the access explainer and the audit screen are not built yet, and the pages say so.
+
+The interface is static files embedded in the binary. It loads nothing from another origin, is sent with a Content-Security-Policy that forbids inline scripts and framing, holds no token, and shows a failed request as an error, never as an empty result.
+
+`make web` builds it into `internal/webui/dist` (Node 22 or newer); the Docker image builds it by itself. A binary built without it answers `/ui/` with a message that says so.
 
 ## Repository layout
 
 | Path | What it holds |
 | --- | --- |
 | `cmd/ostrog/` | The binary |
-| `internal/` | One package per capability: `identity`, `grants`, `tags`, `policy`, `audit`, `authz`, `gateway`, `catalog`, `connectors`, `brain`, `mcpserver`, `api`, `config` |
+| `internal/` | One package per capability: `identity`, `grants`, `tags`, `policy`, `audit`, `authz`, `gateway`, `catalog`, `connectors`, `brain`, `mcpserver`, `api`, `metrics`, `config` |
+| `web/` | The web interface: TypeScript and React, built with Vite |
+| `internal/webui/` | Serves the built interface from the binary |
 | `examples/` | A complete example configuration |
 | `deploy/` | Docker Compose stack: PostgreSQL, Unity Catalog, Trino, ostrog |
 | `test/integration/`, `scripts/`, `loadtest/` | Integration tests, seed and smoke scripts, Locust scenarios |
-| `docs/PRD.md`, `openspec/` | Requirements and specifications |
+| `docs/PRD.md` | Product requirements and the feature comparison |
+| `docs/logo/` | The Ostrog mark and wordmark |
 
 ## Contributing
 
-A change starts as a spec change under `openspec/changes/`, then code, then tests; `make check` must pass. Improvements that belong in the catalog itself are proposed upstream to Unity Catalog.
+A change starts as an issue that says what should behave differently, then code with tests; `make check` must pass. Improvements that belong in the catalog itself are proposed upstream to Unity Catalog.
 
 ## Licence and trademarks
 
