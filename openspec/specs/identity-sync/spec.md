@@ -38,3 +38,24 @@ The system SHALL record each sync run with its start time, end time, counts of c
 #### Scenario: Sync fails
 - WHEN the identity provider cannot be reached
 - THEN no principal is removed, the run is recorded as failed, and an alert is raised
+
+### Requirement: Typed principal references
+Grants, owners, policies and audit records SHALL name principals with their kind: `user:ID`, `group:ID` or `sp:ID`.
+
+#### Scenario: Group and user with the same id
+- WHEN a group and a user share an id and a grant names the group
+- THEN the user does not receive the grant unless they are a member
+
+### Requirement: A broken directory answer does not empty the directory
+A sync that would deactivate more than half of the active users SHALL be refused unless an administrator forces it.
+
+#### Scenario: Provider returns an empty list
+- WHEN the identity provider answers with no users
+- THEN the sync fails and the previous directory stays in force
+
+### Requirement: Tokens expire
+Tokens issued by the system SHALL expire (one hour by default, 24 hours at most) and SHALL be stored only as hashes.
+
+#### Scenario: Old token
+- WHEN a token is used after its expiry
+- THEN it is refused

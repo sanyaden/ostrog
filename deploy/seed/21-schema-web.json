@@ -1,0 +1,8 @@
+{
+  "endpoint": "schemas",
+  "body": {
+    "name": "web",
+    "catalog_name": "main",
+    "comment": "Public web analytics"
+  }
+}

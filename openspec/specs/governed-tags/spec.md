@@ -34,3 +34,10 @@ Lowering an object's data class SHALL require approval from a member of the secu
 #### Scenario: Class raised
 - WHEN anyone with MODIFY raises a class
 - THEN the new class applies immediately and is audited
+
+### Requirement: Discovery from the catalog
+Tables found in the configured Unity Catalog catalogs SHALL be registered automatically with their schema's default class. A table in a schema with no default class SHALL stay unregistered, and therefore closed, until somebody classifies it. Discovery SHALL never lower a class.
+
+#### Scenario: New table in a classified schema
+- WHEN a table appears in a schema whose default class is personal
+- THEN it is registered as personal without anyone listing it

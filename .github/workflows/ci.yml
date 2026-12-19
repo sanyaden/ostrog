@@ -1,0 +1,100 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1" # weekly, so new vulnerability reports are noticed without a push
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GO_VERSION: "1.27.x"
+
+jobs:
+  test:
+    name: unit tests and coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Format
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - name: Vet
+        run: |
+          go vet ./...
+          go vet -tags integration ./test/...
+      - name: Unit tests, race detector, coverage threshold
+        run: ./scripts/coverage.sh
+      - name: Validate the example configuration and policies
+        env:
+          OSTROG_ADMIN_TOKEN: validate-only-admin-token-000
+          OSTROG_OPA_PATH_KEY: validate-only-path-key-00000
+        run: |
+          go run ./cmd/ostrog validate-policies examples/policies.yaml
+          go run ./cmd/ostrog validate-config -config examples/ostrog.yaml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage.out
+
+  analysis:
+    name: static analysis and security
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Install golangci-lint, gosec and govulncheck
+        run: make tools
+      - name: golangci-lint (staticcheck, errcheck, gosec, govet and more)
+        run: make lint
+      - name: gosec
+        run: make sec
+      - name: govulncheck
+        run: make vuln
+
+  stack:
+    name: integration, smoke and load tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Start PostgreSQL, Unity Catalog, Trino and ostrog
+        run: make up
+      - name: Seed the sample catalog
+        run: make seed
+      - name: Integration tests
+        run: make integration
+      - name: Smoke test
+        run: make smoke
+      - name: Load test (short)
+        run: |
+          pip install -r loadtest/requirements.txt
+          make load LOAD_USERS=30 LOAD_TIME=20s
+      - name: Logs
+        if: failure()
+        run: docker compose --project-directory deploy -f deploy/compose.yaml logs --no-color --tail 300
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: load-test
+          path: loadtest/results/
+          if-no-files-found: ignore

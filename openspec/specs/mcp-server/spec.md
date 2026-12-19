@@ -30,3 +30,14 @@ Every call SHALL be written to the audit log with the tool name, arguments with 
 #### Scenario: Trace an agent session
 - WHEN security looks up one agent session
 - THEN all its tool calls are listed in order
+
+### Requirement: Every request is authenticated as a pair
+Over HTTP, every request SHALL carry the user's token and the agent's own token, and both SHALL be checked on every request. An agent with no tools configured SHALL get none.
+
+#### Scenario: Agent suspended mid-session
+- WHEN an agent's owner is disabled while the agent is working
+- THEN its next request is refused
+
+#### Scenario: Call to a tool that is not enabled
+- WHEN an agent calls a tool that is not enabled for it
+- THEN the call never reaches the tool and is recorded as refused

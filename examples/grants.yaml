@@ -1,0 +1,20 @@
+# Grants as code. Principals are typed: user:ID, group:ID or sp:ID.
+owners:
+  tpch: user:alice
+  main: user:alice
+grants:
+  # Everybody on staff can see what exists in the sample catalog, and read reference data.
+  - {securable: tpch, grantee: "group:staff", privileges: [USE_CATALOG, BROWSE]}
+  - {securable: tpch.tiny.nation, grantee: "group:staff", privileges: [SELECT]}
+  - {securable: tpch.tiny.region, grantee: "group:staff", privileges: [SELECT]}
+  # Sales reads customers and orders; policies decide which rows and columns.
+  - {securable: tpch.tiny.customer, grantee: "group:sales", privileges: [SELECT]}
+  - {securable: tpch.tiny.orders, grantee: "group:sales", privileges: [SELECT]}
+  # Agents hold their own grants. An agent reads only what it and its user may both read.
+  - {securable: tpch, grantee: "group:agents", privileges: [USE_CATALOG, BROWSE]}
+  - {securable: tpch.tiny.nation, grantee: "group:agents", privileges: [SELECT]}
+  - {securable: tpch.tiny.customer, grantee: "group:agents", privileges: [SELECT]}
+  # The Unity Catalog catalog.
+  - {securable: main, grantee: "group:staff", privileges: [USE_CATALOG]}
+  - {securable: main.web, grantee: "group:staff", privileges: [USE_SCHEMA, SELECT]}
+  - {securable: main.hr, grantee: "group:recruiting", privileges: [USE_SCHEMA, SELECT]}

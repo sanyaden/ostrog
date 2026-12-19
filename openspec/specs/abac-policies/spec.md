@@ -34,3 +34,10 @@ Every decision SHALL carry the ids of the policies that produced it.
 #### Scenario: Security asks why
 - WHEN security looks up a denial in the audit log
 - THEN the record names the policy and the attributes that matched
+
+### Requirement: Every policy is tested
+A policy file SHALL carry tests, and every policy in it SHALL be exercised by at least one of them. Values taken from the principal SHALL be inserted into filters and masks as quoted SQL literals only.
+
+#### Scenario: Policy without a test
+- WHEN a policy file adds a policy that no test exercises
+- THEN the file is rejected and the current policies stay in force

@@ -1,0 +1,14 @@
+# Data classes, lowest first, and the dictionary of governed tags.
+classes: [public, internal, confidential, personal, restricted]
+security_group: security
+tags:
+  - {key: domain, values: [sales, hr, finance, reference], description: Business domain}
+  - {key: pii, values: [name, address, phone, email], description: Kind of personal data in a column}
+# A table found in a schema takes the schema's default class.
+schema_defaults:
+  main.hr: personal
+  main.finance: confidential
+  main.web: public
+# The highest class a schema may hold.
+schema_max:
+  main.web: public

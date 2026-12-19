@@ -1,0 +1,117 @@
+# Example policy set. Policies are evaluated in order; a denial overrides everything else.
+# Placeholders: ${principal.id}, ${principal.attr.KEY}, and ${column} in masks. Values are
+# always inserted as quoted SQL literals.
+# Every policy must be exercised by a test below, and a file whose tests fail is never applied.
+version: 1
+policies:
+  - id: personal-data-recruiting-only
+    description: Personal data is readable only by recruiting and HR.
+    match:
+      data_classes: [personal]
+    effect: deny
+    unless:
+      groups_any: [recruiting, hr]
+
+  - id: restricted-security-only
+    description: Restricted data is readable only by the security team.
+    match:
+      min_data_class: restricted
+    effect: deny
+    unless:
+      groups_any: [security]
+
+  - id: sales-by-segment
+    description: Sales people see only the customers of their own market segment.
+    match:
+      tags: {domain: sales}
+    effect: row_filter
+    row_filter: mktsegment = ${principal.attr.segment}
+    unless:
+      groups_any: [sales-leads]
+
+  - id: mask-phone
+    description: Phone numbers keep their country code only.
+    match:
+      column_tags: {pii: phone}
+    effect: mask
+    mask: "concat(substr(${column}, 1, 2), '-***-***-****')"
+    unless:
+      groups_any: [sales-leads]
+
+  - id: mask-address
+    description: Addresses are hidden from agents.
+    match:
+      column_tags: {pii: address}
+    effect: mask
+    mask: "'(hidden)'"
+    unless:
+      kinds: [user]
+
+tests:
+  - name: engineer cannot read personal data
+    principal: {id: eng1, kind: user, groups: [staff]}
+    resource: {name: main.hr.candidates, data_class: personal}
+    expect: {allow: false, policies: [personal-data-recruiting-only]}
+
+  - name: recruiter reads personal data
+    principal: {id: rec1, kind: user, groups: [recruiting]}
+    resource: {name: main.hr.candidates, data_class: personal}
+    expect: {allow: true}
+
+  - name: restricted needs security
+    principal: {id: rec1, kind: user, groups: [recruiting]}
+    resource: {name: main.vault.keys, data_class: restricted}
+    expect: {allow: false}
+
+  - name: sales rep sees own segment with phones masked
+    principal: {id: s1, kind: user, groups: [sales], attributes: {segment: BUILDING}}
+    resource:
+      name: tpch.tiny.customer
+      data_class: internal
+      tags: {domain: sales}
+      columns: [{name: name}, {name: address, tags: {pii: address}}, {name: phone, tags: {pii: phone}}]
+    expect:
+      allow: true
+      row_filters: ["mktsegment = 'BUILDING'"]
+      masks: {phone: "concat(substr(\"phone\", 1, 2), '-***-***-****')"}
+
+  - name: sales rep without a segment is denied
+    principal: {id: s2, kind: user, groups: [sales]}
+    resource: {name: tpch.tiny.customer, data_class: internal, tags: {domain: sales}}
+    expect: {allow: false}
+
+  - name: sales lead sees every segment and clear phones
+    principal: {id: lead1, kind: user, groups: [sales, sales-leads]}
+    resource:
+      name: tpch.tiny.customer
+      data_class: internal
+      tags: {domain: sales}
+      columns: [{name: phone, tags: {pii: phone}}]
+    expect: {allow: true}
+
+  - name: agent for a sales rep sees the rep's rows, with addresses hidden
+    principal:
+      id: agent-1
+      kind: service_principal
+      groups: [agents]
+      on_behalf_of: {id: s1, kind: user, groups: [sales], attributes: {segment: BUILDING}}
+    resource:
+      name: tpch.tiny.customer
+      data_class: internal
+      tags: {domain: sales}
+      columns: [{name: address, tags: {pii: address}}, {name: phone, tags: {pii: phone}}]
+    expect:
+      allow: true
+      row_filters: ["mktsegment = 'BUILDING'"]
+      masks:
+        address: "'(hidden)'"
+        phone: "concat(substr(\"phone\", 1, 2), '-***-***-****')"
+
+  - name: agent for a recruiter is limited by the agent too
+    principal:
+      id: agent-1
+      kind: service_principal
+      groups: [agents]
+      on_behalf_of: {id: rec1, kind: user, groups: [recruiting]}
+    resource: {name: main.hr.candidates, data_class: personal}
+    expect: {allow: false}

@@ -30,3 +30,17 @@ Only the security role SHALL read the audit log. It SHALL be queryable by actor,
 #### Scenario: All calls of one agent in a day
 - WHEN security asks for all calls by one agent on one day
 - THEN one query returns them in time order
+
+### Requirement: No audit, no access
+When an audit record cannot be written, the action it describes SHALL NOT happen: the gateway denies, the credential guard answers with an error, the MCP server withholds the result, tokens are not issued and policy changes are not applied.
+
+#### Scenario: Audit storage is down
+- WHEN the audit log cannot be written and a user reads through the gateway
+- THEN the read is denied
+
+### Requirement: Typed actors
+Audit records SHALL name actors with their kind: `user:ID` or `sp:ID`. Bearer tokens SHALL never be stored; where a caller is known only by a token, the record carries a hash of it.
+
+#### Scenario: Same id for a user and a group
+- WHEN a user and a group share an id
+- THEN records and grants still tell them apart

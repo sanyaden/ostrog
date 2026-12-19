@@ -1,0 +1,458 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/sanyaden/ostrog/internal/audit"
+	"github.com/sanyaden/ostrog/internal/config"
+	"github.com/sanyaden/ostrog/internal/model"
+	"github.com/sanyaden/ostrog/internal/testenv"
+)
+
+const adminToken = "admin-token-0123456789abcdef"
+
+type env struct {
+	t   *testing.T
+	rt  *config.Runtime
+	srv *httptest.Server
+}
+
+func newEnv(t *testing.T, edits ...string) *env {
+	t.Helper()
+	cfg, err := config.Load(testenv.Examples(t, "../..", edits...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := cfg.Build(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer((&Server{RT: rt, AdminToken: adminToken}).Handler())
+	t.Cleanup(func() { srv.Close(); _ = rt.Close() })
+	return &env{t: t, rt: rt, srv: srv}
+}
+
+func (e *env) do(method, path, token, body string) (int, map[string]any) {
+	e.t.Helper()
+	req, err := http.NewRequest(method, e.srv.URL+path, strings.NewReader(body))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	out := map[string]any{}
+	_ = json.Unmarshal(raw, &out)
+	if resp.Header.Get("X-Content-Type-Options") != "nosniff" || resp.Header.Get("Cache-Control") != "no-store" {
+		e.t.Errorf("%s %s: security headers missing", method, path)
+	}
+	return resp.StatusCode, out
+}
+
+func (e *env) token(ref string) string {
+	e.t.Helper()
+	code, out := e.do("POST", "/v1/tokens", adminToken, `{"principal":"`+ref+`"}`)
+	if code != http.StatusCreated {
+		e.t.Fatalf("token for %s: %d %v", ref, code, out)
+	}
+	return out["token"].(string)
+}
+
+func (e *env) audit(f audit.Filter) []audit.Record {
+	e.t.Helper()
+	recs, err := e.rt.Audit.Query(context.Background(), f)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return recs
+}
+
+func TestHealthAndReadiness(t *testing.T) {
+	e := newEnv(t)
+	if code, out := e.do("GET", "/healthz", "", ""); code != 200 || out["status"] != "ok" {
+		t.Fatalf("healthz: %d %v", code, out)
+	}
+	code, out := e.do("GET", "/readyz", "", "")
+	if code != 200 || out["status"] != "ready" || out["objects"] != float64(5) || out["policies"] == "" {
+		t.Fatalf("readyz: %d %v", code, out)
+	}
+	_ = e.rt.Audit.Close()
+	if code, _ := e.do("GET", "/readyz", "", ""); code != http.StatusServiceUnavailable {
+		t.Fatalf("without an audit log the service is not ready: %d", code)
+	}
+}
+
+func TestAdminEndpointsNeedTheAdminToken(t *testing.T) {
+	e := newEnv(t)
+	bob := e.token("user:bob")
+	paths := map[string]string{
+		"/v1/decisions": "POST", "/v1/credentials/check?object=x": "GET", "/v1/policies/validate": "POST", "/v1/policies/reload": "POST",
+		"/v1/identity/sync": "POST", "/v1/catalog/discover": "POST", "/v1/tokens": "POST",
+	}
+	for path, method := range paths {
+		for name, tok := range map[string]string{"no token": "", "wrong token": "not-the-admin-token-0123456789", "user token": bob, "prefix": adminToken[:10]} {
+			if code, _ := e.do(method, path, tok, "{}"); code != http.StatusUnauthorized {
+				t.Errorf("%s %s with %s: status %d", method, path, name, code)
+			}
+		}
+	}
+	// With no admin token configured, the admin endpoints are closed, not open.
+	closed := httptest.NewServer((&Server{RT: e.rt}).Handler())
+	defer closed.Close()
+	req, _ := http.NewRequest("POST", closed.URL+"/v1/tokens", strings.NewReader(`{"principal":"user:bob"}`))
+	req.Header.Set("Authorization", "Bearer ")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("admin endpoints must be closed without a configured token: %d", resp.StatusCode)
+	}
+}
+
+func TestDecisionEndpoint(t *testing.T) {
+	e := newEnv(t)
+	code, out := e.do("POST", "/v1/decisions", adminToken, `{"principal":"user:bob","object":"tpch.tiny.customer"}`)
+	if code != 200 || out["allow"] != true || out["row_filters"].([]any)[0] != "mktsegment = 'BUILDING'" {
+		t.Fatalf("bob: %d %v", code, out)
+	}
+	_, out = e.do("POST", "/v1/decisions", adminToken, `{"principal":"sp:research-agent","on_behalf_of":"user:bob","object":"tpch.tiny.customer","columns":["address"]}`)
+	if out["allow"] != true || out["masks"].(map[string]any)["address"] != "'(hidden)'" {
+		t.Fatalf("agent for bob: %v", out)
+	}
+	for name, body := range map[string]string{
+		"no grant":            `{"principal":"user:dave","object":"tpch.tiny.customer"}`,
+		"unknown user":        `{"principal":"user:nobody","object":"tpch.tiny.nation"}`,
+		"untyped":             `{"principal":"bob","object":"tpch.tiny.nation"}`,
+		"group":               `{"principal":"group:staff","object":"tpch.tiny.nation"}`,
+		"user for user":       `{"principal":"user:bob","on_behalf_of":"user:carol","object":"tpch.tiny.nation"}`,
+		"agent for agent":     `{"principal":"sp:research-agent","on_behalf_of":"sp:conn-files","object":"tpch.tiny.nation"}`,
+		"agent for nobody":    `{"principal":"sp:research-agent","on_behalf_of":"user:nobody","object":"tpch.tiny.nation"}`,
+		"unregistered object": `{"principal":"user:alice","object":"tpch.tiny.lineitem"}`,
+	} {
+		if code, out := e.do("POST", "/v1/decisions", adminToken, body); code != 200 || out["allow"] != false || out["reason"] == "" {
+			t.Errorf("%s: %d %v", name, code, out)
+		}
+	}
+	for name, body := range map[string]string{"not json": `{`, "unknown field": `{"principal":"user:bob","objekt":"x"}`, "too big": `{"principal":"` + strings.Repeat("x", 2<<20) + `"}`} {
+		if code, _ := e.do("POST", "/v1/decisions", adminToken, body); code != http.StatusBadRequest {
+			t.Errorf("%s: status %d", name, code)
+		}
+	}
+}
+
+func TestCredentialCheck(t *testing.T) {
+	e := newEnv(t)
+	for obj, want := range map[string]bool{"tpch.tiny.nation": true, "tpch.tiny.customer": false, "tpch.tiny.supplier": false, "nope": false} {
+		code, out := e.do("GET", "/v1/credentials/check?object="+obj, adminToken, "")
+		if code != 200 || out["allowed"] != want {
+			t.Errorf("%s: %d %v", obj, code, out)
+		}
+	}
+}
+
+func TestTokens(t *testing.T) {
+	e := newEnv(t)
+	code, out := e.do("POST", "/v1/tokens", adminToken, `{"principal":"user:bob"}`)
+	if code != http.StatusCreated || len(out["token"].(string)) != 64 || out["expires"] == "" {
+		t.Fatalf("issue: %d %v", code, out)
+	}
+	for name, body := range map[string]string{"unknown": `{"principal":"user:nobody"}`, "group": `{"principal":"group:staff"}`, "untyped": `{"principal":"bob"}`, "bad json": `[`} {
+		if code, _ := e.do("POST", "/v1/tokens", adminToken, body); code != http.StatusBadRequest {
+			t.Errorf("%s: status %d", name, code)
+		}
+	}
+	recs := e.audit(audit.Filter{Action: "token.issue"})
+	if len(recs) != 1 || recs[0].Object != "user:bob" || recs[0].Actor != "admin" {
+		t.Fatalf("issuing a token is audited: %+v", recs)
+	}
+	// No audit record, no token.
+	_ = e.rt.Audit.Close()
+	if code, out := e.do("POST", "/v1/tokens", adminToken, `{"principal":"user:bob"}`); code != http.StatusServiceUnavailable || out["token"] != nil {
+		t.Fatalf("a token that cannot be recorded must not be issued: %d %v", code, out)
+	}
+}
+
+// Scenario: Attempt to change a record. Requirement: Queryable by security.
+func TestAuditIsSecurityOnlyAndAppendOnly(t *testing.T) {
+	e := newEnv(t)
+	alice, bob := e.token("user:alice"), e.token("user:bob")
+	agent := e.token("sp:research-agent")
+	for name, tok := range map[string]string{"anonymous": "", "admin": adminToken, "agent": agent} {
+		if code, _ := e.do("GET", "/v1/audit", tok, ""); code != http.StatusUnauthorized {
+			t.Errorf("%s must not read the audit log: %d", name, code)
+		}
+	}
+	if code, _ := e.do("GET", "/v1/audit", bob, ""); code != http.StatusForbidden {
+		t.Fatal("a user outside the security group must not read the audit log")
+	}
+	if code, _ := e.do("GET", "/v1/audit/verify", bob, ""); code != http.StatusForbidden {
+		t.Fatal("a user outside the security group must not verify the audit log")
+	}
+	code, out := e.do("GET", "/v1/audit?action=token.issue&limit=2", alice, "")
+	if code != 200 || len(out["records"].([]any)) != 2 {
+		t.Fatalf("security reads the log: %d %v", code, out)
+	}
+	if code, out := e.do("GET", "/v1/audit?actor=user:nobody", alice, ""); code != 200 || len(out["records"].([]any)) != 0 {
+		t.Fatalf("an empty result is an empty list: %d %v", code, out)
+	}
+	if code, out := e.do("GET", "/v1/audit?from=2020-01-01T00:00:00Z&to=2100-01-01T00:00:00Z&decision=allow&on_behalf_of=&object=user:bob&request_id=", alice, ""); code != 200 || len(out["records"].([]any)) != 1 {
+		t.Fatalf("filters: %d %v", code, out)
+	}
+	for _, q := range []string{"from=yesterday", "to=12:00", "limit=abc", "limit=-1", "limit=0"} {
+		if code, _ := e.do("GET", "/v1/audit?"+q, alice, ""); code != http.StatusBadRequest {
+			t.Errorf("%s: status %d", q, code)
+		}
+	}
+	if recs := e.audit(audit.Filter{Action: "audit.query", Actor: "user:alice"}); len(recs) != 3 {
+		t.Fatalf("reading the audit log is itself audited: %d records", len(recs))
+	}
+	for i, m := range []string{"DELETE", "PUT", "PATCH", "POST"} {
+		tok := []string{alice, bob, adminToken, ""}[i]
+		for _, p := range []string{"/v1/audit", "/v1/audit/1"} {
+			if code, _ := e.do(m, p, tok, `{"actor":"nobody"}`); code != http.StatusMethodNotAllowed {
+				t.Errorf("%s %s: status %d", m, p, code)
+			}
+		}
+	}
+	recs := e.audit(audit.Filter{Action: "audit.modify_attempt"})
+	if len(recs) != 8 || recs[0].Actor != "user:alice" || recs[2].Actor != "user:bob" || recs[4].Actor != "admin" || recs[6].Actor != "anonymous" || recs[0].Decision != "deny" {
+		t.Fatalf("every attempt to change the log is refused and recorded: %+v", recs)
+	}
+	code, out = e.do("GET", "/v1/audit/verify", alice, "")
+	if code != 200 || out["intact"] != true || out["head"].(map[string]any)["count"].(float64) < 10 {
+		t.Fatalf("verify: %d %v", code, out)
+	}
+}
+
+// Scenario: Policy change fails its tests. Scenario: Policy change passes.
+func TestInvalidPolicyIsNotApplied(t *testing.T) {
+	e := newEnv(t)
+	good := e.rt.Policies.Current().Version()
+	path := e.rt.Config.Path(e.rt.Config.Files.Policies)
+	src, _ := os.ReadFile(path)
+	code, out := e.do("POST", "/v1/policies/validate", adminToken, string(src))
+	if code != 200 || out["valid"] != true || out["version"] != good || out["policies"] != float64(5) {
+		t.Fatalf("validate: %d %v", code, out)
+	}
+	broken := strings.Replace(string(src), "groups_any: [recruiting, hr]", "groups_any: [hr]", 1)
+	if code, out := e.do("POST", "/v1/policies/validate", adminToken, broken); code != 200 || out["valid"] != false || !strings.Contains(out["error"].(string), "recruiter reads personal data") {
+		t.Fatalf("validate broken: %d %v", code, out)
+	}
+	if code, _ := e.do("POST", "/v1/policies/validate", adminToken, strings.Repeat("#", 5<<20)); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized policy document: %d", code)
+	}
+	_ = os.WriteFile(path, []byte(broken), 0o600)
+	code, out = e.do("POST", "/v1/policies/reload", adminToken, "")
+	if code != http.StatusUnprocessableEntity || out["applied"] != false || out["active"] != good || e.rt.Policies.Current().Version() != good {
+		t.Fatalf("a failing change must not be applied: %d %v", code, out)
+	}
+	changed := strings.Replace(string(src), "Personal data is readable", "Personal data stays readable", 1)
+	_ = os.WriteFile(path, []byte(changed), 0o600)
+	code, out = e.do("POST", "/v1/policies/reload", adminToken, "")
+	if code != 200 || out["applied"] != true || out["version"] == good || e.rt.Policies.Current().Version() != out["version"] {
+		t.Fatalf("a passing change must be applied: %d %v", code, out)
+	}
+	recs := e.audit(audit.Filter{Action: "policy.apply"})
+	if len(recs) != 3 || recs[1].Decision != "deny" || recs[2].Decision != "allow" || recs[2].Object != out["version"] {
+		t.Fatalf("the policy set version is written to the audit log: %+v", recs)
+	}
+}
+
+// Scenario: Class lowered without approval. Scenario: Class raised.
+func TestClassChangeAndReview(t *testing.T) {
+	e := newEnv(t)
+	alice, bob, dave := e.token("user:alice"), e.token("user:bob"), e.token("user:dave")
+	agent := e.token("sp:research-agent")
+	body := func(obj, class string) string { return `{"object":"` + obj + `","class":"` + class + `"}` }
+	// Nobody but a holder of MODIFY (or the owner) may change a class.
+	for name, tok := range map[string]string{"no token": "", "admin": adminToken, "agent": agent} {
+		if code, _ := e.do("POST", "/v1/objects/class", tok, body("tpch.tiny.orders", "confidential")); code != http.StatusUnauthorized {
+			t.Errorf("%s: status %d", name, code)
+		}
+	}
+	for _, obj := range []string{"tpch.tiny.orders", "tpch.tiny.missing"} {
+		if code, _ := e.do("POST", "/v1/objects/class", bob, body(obj, "confidential")); code != http.StatusForbidden {
+			t.Errorf("bob on %s: SELECT is not MODIFY, and a missing object looks the same", obj)
+		}
+	}
+	// alice owns the catalog: raising applies at once.
+	if code, out := e.do("POST", "/v1/objects/class", alice, body("tpch.tiny.orders", "personal")); code != 200 || out["applied"] != true {
+		t.Fatalf("raise: %d %v", code, out)
+	}
+	if code, _ := e.do("POST", "/v1/objects/class", alice, body("tpch.tiny.orders", "galactic")); code != http.StatusBadRequest {
+		t.Fatal("unknown class accepted")
+	}
+	if code, _ := e.do("POST", "/v1/objects/class", alice, `{"object":1}`); code != http.StatusBadRequest {
+		t.Fatal("malformed body accepted")
+	}
+	// Lowering by someone outside security waits for a review. Make dave the owner of the table.
+	if err := e.rt.Grants.TransferOwnership(mustUser(t, e, "alice"), "tpch.tiny.orders", "user:dave"); err != nil {
+		t.Fatal(err)
+	}
+	code, out := e.do("POST", "/v1/objects/class", dave, body("tpch.tiny.orders", "internal"))
+	if code != http.StatusAccepted || out["applied"] != false {
+		t.Fatalf("lowering must wait: %d %v", code, out)
+	}
+	id := int(out["review"].(map[string]any)["id"].(float64))
+	if res, _ := e.rt.Objects.Get("tpch.tiny.orders"); res.DataClass != "personal" {
+		t.Fatal("the old class stays in force until approved")
+	}
+	if code, _ := e.do("GET", "/v1/reviews", dave, ""); code != http.StatusForbidden {
+		t.Fatal("only security lists reviews")
+	}
+	if code, _ := e.do("POST", "/v1/reviews/1/approve", dave, ""); code != http.StatusForbidden {
+		t.Fatal("only security approves")
+	}
+	if code, _ := e.do("POST", "/v1/reviews/1/approve", adminToken, ""); code != http.StatusUnauthorized {
+		t.Fatal("the admin token cannot approve a review")
+	}
+	code, out = e.do("GET", "/v1/reviews", alice, "")
+	if code != 200 || len(out["reviews"].([]any)) != 1 {
+		t.Fatalf("reviews: %d %v", code, out)
+	}
+	if code, _ := e.do("POST", "/v1/reviews/abc/approve", alice, ""); code != http.StatusBadRequest {
+		t.Fatal("bad review id accepted")
+	}
+	if code, _ := e.do("POST", "/v1/reviews/999/approve", alice, ""); code != http.StatusBadRequest {
+		t.Fatal("unknown review accepted")
+	}
+	if code, out := e.do("POST", "/v1/reviews/"+itoa(id)+"/approve", alice, ""); code != 200 {
+		t.Fatalf("approve: %d %v", code, out)
+	}
+	if res, _ := e.rt.Objects.Get("tpch.tiny.orders"); res.DataClass != "internal" {
+		t.Fatal("the approved class must apply")
+	}
+	recs := e.audit(audit.Filter{Object: "tpch.tiny.orders"})
+	var actions []string
+	for _, r := range recs {
+		actions = append(actions, r.Action+" by "+r.Actor)
+	}
+	want := "object.class_change by user:alice,ownership.transfer by user:alice,object.class_review_opened by user:dave,object.class_change by user:alice"
+	if !strings.HasSuffix(strings.Join(actions, ","), want) {
+		t.Fatalf("class changes are audited: %v", actions)
+	}
+}
+
+func itoa(n int) string { b, _ := json.Marshal(n); return string(b) }
+
+func mustUser(t *testing.T, e *env, id string) model.Principal {
+	t.Helper()
+	p, err := e.rt.Directory.User(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestIdentitySyncEndpoint(t *testing.T) {
+	e := newEnv(t)
+	code, out := e.do("POST", "/v1/identity/sync", adminToken, "")
+	if code != 200 || out["failed"] != false || out["updated"] != float64(5) {
+		t.Fatalf("sync: %d %v", code, out)
+	}
+	dir := filepath.Join(filepath.Dir(e.rt.Config.Path("x")), "directory.yaml")
+	_ = os.WriteFile(dir, []byte("users:\n  - {id: alice, active: true, groups: [staff, security]}\n"), 0o600)
+	if code, out := e.do("POST", "/v1/identity/sync", adminToken, ""); code != http.StatusBadGateway || !strings.Contains(out["error"].(string), "refusing") {
+		t.Fatalf("a mass removal must be refused: %d %v", code, out)
+	}
+	if code, out := e.do("POST", "/v1/identity/sync?force=true", adminToken, ""); code != 200 || out["removed"] != float64(4) {
+		t.Fatalf("forced sync: %d %v", code, out)
+	}
+	recs := e.audit(audit.Filter{Action: "identity.sync_requested"})
+	if len(recs) != 3 || !strings.Contains(string(recs[2].Details), "true") {
+		t.Fatalf("sync requests are audited: %+v", recs)
+	}
+	_ = os.WriteFile(dir, []byte("users: ["), 0o600)
+	if code, _ := e.do("POST", "/v1/identity/sync", adminToken, ""); code != http.StatusBadGateway {
+		t.Fatalf("a broken directory file: %d", code)
+	}
+	_ = e.rt.Audit.Close()
+	if code, _ := e.do("POST", "/v1/identity/sync", adminToken, ""); code != http.StatusServiceUnavailable {
+		t.Fatalf("without the audit log the sync is refused: %d", code)
+	}
+}
+
+func TestDiscoverEndpoint(t *testing.T) {
+	uc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/schemas"):
+			_, _ = io.WriteString(w, `{"schemas":[{"name":"web"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/tables"):
+			_, _ = io.WriteString(w, `{"tables":[{"name":"pages","catalog_name":"main","schema_name":"web"}]}`)
+		default:
+			_, _ = io.WriteString(w, `{"name":"pages","catalog_name":"main","schema_name":"web","columns":[{"name":"title","type_name":"STRING"}]}`)
+		}
+	}))
+	e := newEnv(t, "url: http://unitycatalog:8080", "url: "+uc.URL)
+	code, out := e.do("POST", "/v1/catalog/discover", adminToken, "")
+	if code != 200 || out["registered"] != float64(1) {
+		t.Fatalf("discover: %d %v", code, out)
+	}
+	if _, ok := e.rt.Objects.Get("main.web.pages"); !ok {
+		t.Fatal("the discovered table must be registered")
+	}
+	uc.Close()
+	if code, _ := e.do("POST", "/v1/catalog/discover", adminToken, ""); code != http.StatusBadGateway {
+		t.Fatalf("an unreachable catalog: %d", code)
+	}
+}
+
+func TestTrinoEndpointsAreMounted(t *testing.T) {
+	e := newEnv(t)
+	body := `{"input":{"context":{"identity":{"user":"bob"},"queryId":"q"},"action":{"operation":"SelectFromColumns","resource":{"table":{"catalogName":"tpch","schemaName":"tiny","tableName":"customer","columns":["name"]}}}}}`
+	if code, out := e.do("POST", "/v1/data/trino/allow", "", body); code != 200 || out["result"] != true {
+		t.Fatalf("allow: %d %v", code, out)
+	}
+	// A catalog outside the configured map is not served.
+	other := strings.Replace(body, `"catalogName":"tpch"`, `"catalogName":"system"`, 1)
+	if _, out := e.do("POST", "/v1/data/trino/allow", "", other); out["result"] != false {
+		t.Fatalf("unmapped catalog: %v", out)
+	}
+	// With a path key, the plain path is gone.
+	keyed := httptest.NewServer((&Server{RT: e.rt, AdminToken: adminToken, OPAPathKey: "0123456789abcdef01234567"}).Handler())
+	defer keyed.Close()
+	for path, want := range map[string]int{"/v1/data/trino/allow": http.StatusNotFound, "/v1/data/0123456789abcdef01234567/trino/allow": http.StatusOK, "/v1/data/wrong/trino/allow": http.StatusNotFound} {
+		resp, err := http.Post(keyed.URL+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("%s: status %d, want %d", path, resp.StatusCode, want)
+		}
+	}
+	if code, _ := e.do("GET", "/v1/nothing-here", adminToken, ""); code != http.StatusNotFound {
+		t.Fatal("unknown path")
+	}
+}
+
+func TestServiceUserFromConfiguration(t *testing.T) {
+	t.Setenv("OSTROG_TRINO_PASSWORD", "pw")
+	e := newEnv(t, "# service_user: ostrog-mcp", "service_user: ostrog-mcp", "# password_env: OSTROG_TRINO_PASSWORD", "password_env: OSTROG_TRINO_PASSWORD")
+	imp := func(caller string) string {
+		return `{"input":{"context":{"identity":{"user":"` + caller + `"}},"action":{"operation":"ImpersonateUser","resource":{"user":{"user":"bob"}}}}}`
+	}
+	if _, out := e.do("POST", "/v1/data/trino/allow", "", imp("ostrog-mcp")); out["result"] != true {
+		t.Fatal("the configured service identity may run queries as a user")
+	}
+	if _, out := e.do("POST", "/v1/data/trino/allow", "", imp("alice")); out["result"] != false {
+		t.Fatal("a user may not")
+	}
+}
