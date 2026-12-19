@@ -1,0 +1,8 @@
+Ostrog
+Copyright 2026 The Ostrog Authors
+
+This product is licensed under the Apache License, Version 2.0.
+
+Ostrog is designed to run alongside Unity Catalog (https://github.com/unitycatalog/unitycatalog),
+an LF AI & Data project licensed under the Apache License, Version 2.0. Ostrog is not affiliated
+with or endorsed by Databricks, Inc. or the Linux Foundation.

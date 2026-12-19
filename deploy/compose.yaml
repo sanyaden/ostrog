@@ -1,0 +1,41 @@
+# Local development stack. Not for production.
+# Unity Catalog is built from the upstream git tag, so no third-party image is trusted.
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: ucdb
+      POSTGRES_USER: uc
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U uc -d ucdb"]
+      interval: 5s
+      retries: 20
+
+  unitycatalog:
+    build:
+      context: https://github.com/unitycatalog/unitycatalog.git#${UC_VERSION:-v0.7.0}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      # Check these files against the upstream deployment docs for your UC version.
+      - ./uc/etc/conf/hibernate.properties:/home/unitycatalog/etc/conf/hibernate.properties:ro
+    # Clients should reach the catalog through ostrog's credential guard (port 8082), not directly.
+    expose:
+      - "8080"
+
+  trino:
+    image: trinodb/trino:${TRINO_VERSION:-484}
+    depends_on:
+      - unitycatalog
+    ports:
+      - "8081:8080"
+    volumes:
+      - ./trino/etc/access-control.properties:/etc/trino/access-control.properties:ro
+      - ./trino/etc/catalog/unity.properties:/etc/trino/catalog/unity.properties:ro
+
+volumes:
+  pgdata:
