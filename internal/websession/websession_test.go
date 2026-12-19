@@ -1,19 +1,23 @@
 package websession_test
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/sanyaden/ostrog/internal/audit"
 	"github.com/sanyaden/ostrog/internal/model"
 	"github.com/sanyaden/ostrog/internal/oidctoken"
+	"github.com/sanyaden/ostrog/internal/shared"
 	"github.com/sanyaden/ostrog/internal/testenv"
 	"github.com/sanyaden/ostrog/internal/websession"
 )
@@ -27,6 +31,23 @@ type fixture struct {
 	records  []string
 	disabled map[string]bool
 	now      time.Time
+	// other, when set, is a second process: requests go to the two managers in turn.
+	other *websession.Manager
+	turn  int
+}
+
+// pick returns the manager that takes the next request.
+func (f *fixture) pick() *websession.Manager {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.other == nil {
+		return f.m
+	}
+	f.turn++
+	if f.turn%2 == 0 {
+		return f.other
+	}
+	return f.m
 }
 
 func (f *fixture) recorded(action string) []string {
@@ -75,16 +96,17 @@ func newFixture(t *testing.T, edit func(*websession.Manager)) *fixture {
 	if edit != nil {
 		edit(f.m)
 	}
-	mux.HandleFunc("GET "+websession.LoginPath, f.m.Login)
-	mux.HandleFunc("GET "+websession.CallbackPath, f.m.Callback)
-	mux.HandleFunc("POST "+websession.LogoutPath, f.m.Logout)
+	mux.HandleFunc("GET "+websession.LoginPath, func(w http.ResponseWriter, r *http.Request) { f.pick().Login(w, r) })
+	mux.HandleFunc("GET "+websession.CallbackPath, func(w http.ResponseWriter, r *http.Request) { f.pick().Callback(w, r) })
+	mux.HandleFunc("POST "+websession.LogoutPath, func(w http.ResponseWriter, r *http.Request) { f.pick().Logout(w, r) })
 	mux.HandleFunc("/whoami", func(w http.ResponseWriter, r *http.Request) {
-		s, err := f.m.Session(r)
+		m := f.pick()
+		s, err := m.Session(r)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusUnauthorized)
 			return
 		}
-		if r.Method != http.MethodGet && !f.m.MayChange(r, s) {
+		if r.Method != http.MethodGet && !m.MayChange(r, s) {
 			http.Error(w, "forged", http.StatusForbidden)
 			return
 		}
@@ -516,3 +538,92 @@ func TestClientSecretIsSentToTheTokenEndpoint(t *testing.T) {
 type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Two processes with one store in the audit log's database: a person who signed in
+// through one is signed in on both, and signing out through one ends the session on both.
+func TestSessionsAreSharedBetweenProcesses(t *testing.T) {
+	log, err := audit.Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = log.Close() })
+	open := func() *shared.Store {
+		st, err := shared.Open(context.Background(), log.DB(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	f := newFixture(t, func(m *websession.Manager) {
+		m.Store = open()
+		m.Cfg.IdleTTL = 20 * time.Minute
+	})
+	f.m.Store.SetClock(f.m.Now)
+	f.other = &websession.Manager{Cfg: f.m.Cfg, IDTokens: f.m.IDTokens, Resolve: f.m.Resolve, Record: f.m.Record, Now: f.m.Now, Store: open()}
+	f.other.Store.SetClock(f.m.Now)
+
+	// The sign-in starts on one process and returns to the other; so does every request after.
+	b := newBrowser(t)
+	who, csrf := f.signIn(b)
+	if who != "bob staff" {
+		t.Fatalf("%q", who)
+	}
+	for i := 0; i < 4; i++ {
+		res, text := b.do("GET", f.srv.URL+"/whoami", nil)
+		if res.StatusCode != 200 || text != who || res.Header.Get("X-CSRF") != csrf {
+			t.Fatalf("request %d: %d %q", i, res.StatusCode, text)
+		}
+	}
+	// A session in use stays alive past its idle time, though its last use is stored only now and then.
+	for i := 0; i < 6; i++ {
+		f.advance(8 * time.Minute)
+		if res, _ := b.do("GET", f.srv.URL+"/whoami", nil); res.StatusCode != 200 {
+			t.Fatalf("after %d steps: %d", i+1, res.StatusCode)
+		}
+	}
+	// A state works once, whichever process gets the answer.
+	second := newBrowser(t)
+	start, _ := second.do("GET", f.srv.URL+websession.LoginPath, nil)
+	atProvider, _ := second.do("GET", start.Header.Get("Location"), nil)
+	back := atProvider.Header.Get("Location")
+	if res, _ := second.do("GET", back, nil); res.StatusCode != http.StatusFound || res.Header.Get("Location") != "/ui/" {
+		t.Fatalf("the answer on the other process: %d %s", res.StatusCode, res.Header.Get("Location"))
+	}
+	if res, _ := second.do("GET", back, nil); !strings.Contains(res.Header.Get("Location"), "reason=state") {
+		t.Fatalf("a state used twice: %s", res.Header.Get("Location"))
+	}
+	// Signing out through one process ends the session on the other.
+	u, _ := url.Parse(f.srv.URL)
+	old := b.c.Jar.Cookies(u)
+	if res, _ := b.do("POST", f.srv.URL+websession.LogoutPath, map[string]string{websession.CSRFHeader: csrf, "Origin": f.srv.URL}); res.StatusCode != http.StatusNoContent {
+		t.Fatalf("%d", res.StatusCode)
+	}
+	fresh := newBrowser(t)
+	fresh.c.Jar.SetCookies(u, old)
+	for i := 0; i < 2; i++ {
+		if res, _ := fresh.do("GET", f.srv.URL+"/whoami", nil); res.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("the ended session on process %d: %d", i, res.StatusCode)
+		}
+	}
+	// An idle session ends on both.
+	_, _ = f.signIn(second)
+	f.advance(21 * time.Minute)
+	for i := 0; i < 2; i++ {
+		if res, _ := second.do("GET", f.srv.URL+"/whoami", nil); res.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("an idle session on process %d: %d", i, res.StatusCode)
+		}
+	}
+	// Without the database nobody is signed in and no sign-in starts: closed, not open.
+	third := newBrowser(t)
+	_, csrf3 := f.signIn(third)
+	_ = log.Close()
+	if res, _ := third.do("GET", f.srv.URL+"/whoami", nil); res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("a session without its store: %d", res.StatusCode)
+	}
+	if res, _ := third.do("POST", f.srv.URL+websession.LogoutPath, map[string]string{websession.CSRFHeader: csrf3, "Origin": f.srv.URL}); res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("%d", res.StatusCode)
+	}
+	if res, _ := newBrowser(t).do("GET", f.srv.URL+websession.LoginPath, nil); res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("a sign-in without the store: %d", res.StatusCode)
+	}
+}

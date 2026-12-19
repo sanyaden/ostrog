@@ -6,6 +6,7 @@
 --   GRANT USAGE ON SCHEMA ... ; GRANT SELECT, INSERT ON audit, object_versions ... ;
 --   GRANT SELECT, INSERT, UPDATE ON change_requests ... ;
 --   GRANT SELECT, INSERT, UPDATE, DELETE ON uploads ...   (when uploads are configured)
+--   GRANT SELECT, INSERT, UPDATE, DELETE ON shared_state ...   (sign-ins and sessions of the web interface)
 -- Such a role cannot update or delete audit records or versions, nor drop the triggers
 -- that refuse it.
 CREATE ROLE ostrog LOGIN PASSWORD 'ostrog-dev-only';
