@@ -50,6 +50,7 @@ identity:
   # own_tokens: false   # POST /v1/tokens; on without oidc, off with it unless set here
 
 admin_token_env: OSTROG_ADMIN_TOKEN
+# descriptions_import: {max_bytes: 1048576, max_rows: 5000}   # limits of a CSV of descriptions that a person imports
 gateway_only_class: confidential   # confidential and above: never readable through file credentials
 allow_path_credentials: false
 

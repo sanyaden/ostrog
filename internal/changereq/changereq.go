@@ -185,12 +185,27 @@ func valueOf(res model.Resource, field string) *string {
 		}
 	case field == tags.FieldClass:
 		return &res.DataClass
+	case strings.HasPrefix(field, tags.FieldColumnPrefix):
+		for _, c := range res.Columns {
+			if c.Name == strings.TrimPrefix(field, tags.FieldColumnPrefix) && c.Comment != "" {
+				return &c.Comment
+			}
+		}
 	case strings.HasPrefix(field, tags.FieldTagPrefix):
 		if v, ok := res.Tags[strings.TrimPrefix(field, tags.FieldTagPrefix)]; ok {
 			return &v
 		}
 	}
 	return nil
+}
+
+func hasColumn(res model.Resource, column string) bool {
+	for _, c := range res.Columns {
+		if c.Name == column {
+			return true
+		}
+	}
+	return false
 }
 
 func same(a, b *string) bool {
@@ -238,8 +253,15 @@ func (s *Service) File(ctx context.Context, p model.Principal, object, field str
 		if err := s.Authz.Objects.ValidateTags(probe); err != nil {
 			return Request{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 		}
+	case strings.HasPrefix(field, tags.FieldColumnPrefix):
+		if !hasColumn(res, strings.TrimPrefix(field, tags.FieldColumnPrefix)) {
+			return Request{}, fmt.Errorf("%w: %w", ErrInvalid, tags.ErrNoColumn)
+		}
+		if value != nil && len(*value) > tags.MaxDescription {
+			return Request{}, fmt.Errorf("%w: a description is at most %d characters", ErrInvalid, tags.MaxDescription)
+		}
 	default:
-		return Request{}, fmt.Errorf("%w: a request changes the description or one tag", ErrInvalid)
+		return Request{}, fmt.Errorf("%w: a request changes the description, a column's description or one tag", ErrInvalid)
 	}
 	base := valueOf(res, field)
 	if same(base, value) {
@@ -424,6 +446,9 @@ func actionOf(field string) string {
 	case tags.FieldClass:
 		return changerules.ActionClassRaise
 	}
+	if strings.HasPrefix(field, tags.FieldColumnPrefix) {
+		return changerules.ActionDescription
+	}
 	return changerules.ActionTag
 }
 
@@ -488,6 +513,9 @@ func (s *Service) Approve(ctx context.Context, p model.Principal, id int64) (Req
 			comment = r.Value
 		}
 	default:
+		if strings.HasPrefix(r.Field, tags.FieldColumnPrefix) {
+			break
+		}
 		key := strings.TrimPrefix(r.Field, tags.FieldTagPrefix)
 		newTags = map[string]string{}
 		for k, v := range res.Tags {
@@ -502,9 +530,16 @@ func (s *Service) Approve(ctx context.Context, p model.Principal, id int64) (Req
 	if err := s.close(ctx, &r, Approved, p, ""); err != nil {
 		return r, err
 	}
-	if r.Field == tags.FieldClass {
+	switch {
+	case r.Field == tags.FieldClass:
 		_, err = s.Authz.Objects.SetClassNoted(p, r.Requester, note, r.Object, *r.Value)
-	} else {
+	case strings.HasPrefix(r.Field, tags.FieldColumnPrefix):
+		text := ""
+		if r.Value != nil {
+			text = *r.Value
+		}
+		_, err = s.Authz.Objects.DescribeColumn(p, r.Requester, note, r.Object, strings.TrimPrefix(r.Field, tags.FieldColumnPrefix), text)
+	default:
 		_, err = s.Authz.Objects.EditNoted(p, r.Requester, note, r.Object, comment, newTags)
 	}
 	if err != nil {

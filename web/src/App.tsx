@@ -3,6 +3,7 @@
 import { type MouseEvent, useCallback, useEffect, useState } from "react";
 import { ApiError, type ServiceState, type Session, serviceState, session, signInAddress, signOut } from "./api";
 import { CatalogPageView } from "./Catalog";
+import { DescriptionsPage } from "./Descriptions";
 import { ObjectPageView } from "./ObjectPage";
 import { type Key, type Lang, initialLang, saveLang, translate } from "./i18n";
 import { Logo } from "./Logo";
@@ -140,6 +141,7 @@ function Account({ state, t }: { state: SessionState; t: T }) {
 }
 
 const CATALOG = "catalog";
+const DESCRIPTIONS = "descriptions";
 
 function safeDecode(part: string): string | null {
   try {
@@ -198,6 +200,9 @@ export function App() {
             <a href={BASE + CATALOG} aria-current={path === CATALOG ? "page" : undefined} onClick={(e) => go(e, CATALOG)}>
               {t("nav.catalog")}
             </a>
+            <a href={BASE + DESCRIPTIONS} aria-current={path === DESCRIPTIONS ? "page" : undefined} onClick={(e) => go(e, DESCRIPTIONS)}>
+              {t("nav.descriptions")}
+            </a>
             <a href={BASE} aria-current={path === "" ? "page" : undefined} onClick={(e) => go(e, "")}>
               {t("nav.state")}
             </a>
@@ -234,10 +239,12 @@ export function App() {
             onBack={(e) => go(e, CATALOG)}
             onError={(error) => <ErrorBox error={error} t={t} />}
           />
-        ) : (path === CATALOG || objectName !== null) && ses?.signIn ? (
+        ) : path === DESCRIPTIONS && signedIn && ses?.csrf ? (
+          <DescriptionsPage csrf={ses.csrf} t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
+        ) : (path === CATALOG || path === DESCRIPTIONS || objectName !== null) && ses?.signIn ? (
           <section aria-labelledby="page-title">
-            <h1 id="page-title">{t("catalog.title")}</h1>
-            <p>{t("catalog.signIn")}</p>
+            <h1 id="page-title">{t(path === DESCRIPTIONS ? "desc.title" : "catalog.title")}</h1>
+            <p>{t(path === DESCRIPTIONS ? "desc.signIn" : "catalog.signIn")}</p>
             <p>
               <a href={signInAddress(BASE + path)}>{t("session.signIn")}</a>
             </p>

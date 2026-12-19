@@ -24,6 +24,7 @@ import (
 	"github.com/sanyaden/ostrog/internal/changereq"
 	"github.com/sanyaden/ostrog/internal/changerules"
 	"github.com/sanyaden/ostrog/internal/connectors"
+	"github.com/sanyaden/ostrog/internal/descio"
 	"github.com/sanyaden/ostrog/internal/grants"
 	"github.com/sanyaden/ostrog/internal/identity"
 	"github.com/sanyaden/ostrog/internal/mcpserver"
@@ -125,6 +126,12 @@ type Config struct {
 		ChangeRules string `yaml:"change_rules"`
 		Connectors  string `yaml:"connectors"`
 	} `yaml:"files"`
+
+	// DescriptionsImport limits a CSV of descriptions that a person imports.
+	DescriptionsImport struct {
+		MaxBytes int64 `yaml:"max_bytes"` // default 1 MiB
+		MaxRows  int   `yaml:"max_rows"`  // default 5000
+	} `yaml:"descriptions_import"`
 
 	// Agents lists the MCP tools of each service principal. An agent that is not
 	// listed gets no tools.
@@ -275,6 +282,8 @@ type Runtime struct {
 	Grants    *grants.Store
 	Objects   *tags.Registry
 	Policies  *policy.Store
+	// Descriptions exports and imports descriptions as CSV.
+	Descriptions *descio.Service
 	// ChangeRules holds the change rules in force.
 	ChangeRules *changerules.Store
 	Connectors  *connectors.Registry
@@ -567,6 +576,7 @@ func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
 	}
 	rt.ChangeRules = changerules.NewStore(rt.Objects.Classes())
 	rt.Requests.Rules = rt.ChangeRules
+	rt.Descriptions = &descio.Service{Authz: rt.Authz, Requests: rt.Requests, MaxBytes: c.DescriptionsImport.MaxBytes, MaxRows: c.DescriptionsImport.MaxRows, Record: rt.Requests.Record}
 	if c.Files.ChangeRules != "" {
 		if _, err := rt.ReloadChangeRules(); err != nil {
 			return nil, err
@@ -793,10 +803,14 @@ func mergeColumns(res model.Resource, cols []catalog.Column) (model.Resource, bo
 					res.Columns[i].Type = c.Type()
 					changed = true
 				}
+				if res.Columns[i].Comment == "" && c.Comment != "" {
+					res.Columns[i].Comment = c.Comment
+					changed = true
+				}
 			}
 		}
 		if !found {
-			res.Columns = append(res.Columns, model.Column{Name: c.Name, Type: c.Type()})
+			res.Columns = append(res.Columns, model.Column{Name: c.Name, Type: c.Type(), Comment: c.Comment})
 			changed = true
 		}
 	}

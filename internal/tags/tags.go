@@ -53,6 +53,8 @@ const (
 	FieldDescription = "description"
 	FieldClass       = "data_class"
 	FieldTagPrefix   = "tag:"
+	// FieldColumnPrefix, followed by a column's name, is that column's description.
+	FieldColumnPrefix = "column:"
 )
 
 // ErrNotStored is returned when an accepted change could not be stored. Nothing changed.
@@ -138,6 +140,15 @@ func (r *Registry) overlayLocked(o *model.Resource) {
 		case field == FieldClass:
 			if v != nil && r.cfg.Classes.Check(*v) == nil {
 				o.DataClass = *v
+			}
+		case strings.HasPrefix(field, FieldColumnPrefix):
+			for i := range o.Columns {
+				if o.Columns[i].Name == strings.TrimPrefix(field, FieldColumnPrefix) {
+					o.Columns[i].Comment = ""
+					if v != nil {
+						o.Columns[i].Comment = *v
+					}
+				}
 			}
 		case strings.HasPrefix(field, FieldTagPrefix):
 			key := strings.TrimPrefix(field, FieldTagPrefix)
@@ -252,6 +263,57 @@ func (r *Registry) EditNoted(by model.Principal, requester, note, name string, c
 	}
 	r.rememberLocked(name, changes)
 	r.overlayLocked(o)
+	r.onEvent(e)
+	return true, nil
+}
+
+// ErrNoColumn is returned for a column the object does not have.
+var ErrNoColumn = errors.New("the object has no such column")
+
+// DescribeColumn changes the description of one column on behalf of by, for requester
+// (a typed reference, or empty), with a note for the audit record. It reports whether
+// anything changed. The caller is responsible for checking that by may modify the object.
+func (r *Registry) DescribeColumn(by model.Principal, requester, note, name, column, text string) (bool, error) {
+	if len(text) > MaxDescription {
+		return false, fmt.Errorf("a description is at most %d characters", MaxDescription)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	o, ok := r.objects[name]
+	if !ok {
+		return false, fmt.Errorf("unknown object %q", name)
+	}
+	var col *model.Column
+	for i := range o.Columns {
+		if o.Columns[i].Name == column {
+			col = &o.Columns[i]
+		}
+	}
+	if col == nil {
+		return false, ErrNoColumn
+	}
+	if col.Comment == text {
+		return false, nil
+	}
+	c := FieldChange{Field: FieldColumnPrefix + column}
+	if col.Comment != "" {
+		c.Old = str(col.Comment)
+	}
+	if text != "" {
+		c.New = str(text)
+	}
+	e := Event{Action: "object.edit", Actor: by.Ref(), Object: name, RequestID: requestID(), Requester: requester, Changes: []FieldChange{c}, Detail: c.Field}
+	if requester != "" {
+		e.Detail += " (requested by " + requester + ")"
+	}
+	if note != "" {
+		e.Detail += " (" + note + ")"
+	}
+	if err := r.commitLocked(e); err != nil {
+		return false, err
+	}
+	r.rememberLocked(name, e.Changes)
+	col.Comment = text
 	r.onEvent(e)
 	return true, nil
 }

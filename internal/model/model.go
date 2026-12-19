@@ -113,6 +113,8 @@ type Column struct {
 	Name string            `json:"name" yaml:"name"`
 	Type string            `json:"type,omitempty" yaml:"type,omitempty"`
 	Tags map[string]string `json:"tags,omitempty" yaml:"tags,omitempty"`
+	// Comment describes the column for people.
+	Comment string `json:"comment,omitempty" yaml:"comment,omitempty"`
 }
 
 // Resource is a governed object with the metadata policies need.

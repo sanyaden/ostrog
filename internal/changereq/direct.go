@@ -188,3 +188,68 @@ func (s *Service) SetClass(ctx context.Context, p model.Principal, object, class
 		return Saved{Changed: err == nil}, err
 	}
 }
+
+// DescribeColumn changes the description of one column on behalf of p, who must hold
+// MODIFY on the object. The change rules treat it as a change of description.
+func (s *Service) DescribeColumn(ctx context.Context, p model.Principal, object, column, text string) (Saved, error) {
+	if ok, _ := s.Authz.MayEdit(p, object); !ok {
+		return Saved{}, authz.ErrForbidden
+	}
+	res, _ := s.Authz.Objects.Get(object)
+	field := tags.FieldColumnPrefix + column
+	switch {
+	case !hasColumn(res, column):
+		return Saved{}, fmt.Errorf("%w: %w", ErrInvalid, tags.ErrNoColumn)
+	case len(text) > tags.MaxDescription:
+		return Saved{}, fmt.Errorf("%w: a description is at most %d characters", ErrInvalid, tags.MaxDescription)
+	}
+	var value *string
+	if text != "" {
+		value = &text
+	}
+	if same(valueOf(res, field), value) {
+		return Saved{}, nil
+	}
+	switch d := s.Decide(p, res, changerules.ActionDescription); d.Outcome {
+	case changerules.Refuse:
+		return Saved{}, s.refuse(p, object, "object.edit_refused", field, d.Rule)
+	case changerules.Wait:
+		r, err := s.wait(ctx, p, res, field, value, d)
+		if err != nil {
+			return Saved{}, err
+		}
+		return Saved{Waiting: []Request{r}}, nil
+	default:
+		changed, err := s.Authz.Objects.DescribeColumn(p, "", "rule "+d.Rule, object, column, text)
+		return Saved{Changed: changed}, err
+	}
+}
+
+// Preview says what Edit or DescribeColumn would do with a new description, without
+// doing it: "same", "apply", "wait" (with the approver) or "refuse", or an error for a
+// change that is not allowed or not valid. column is empty for the object's own description.
+func (s *Service) Preview(p model.Principal, object, column, text string) (outcome, approver string, err error) {
+	if ok, _ := s.Authz.MayEdit(p, object); !ok {
+		return "", "", authz.ErrForbidden
+	}
+	res, _ := s.Authz.Objects.Get(object)
+	field := tags.FieldDescription
+	if column != "" {
+		if !hasColumn(res, column) {
+			return "", "", fmt.Errorf("%w: %w", ErrInvalid, tags.ErrNoColumn)
+		}
+		field = tags.FieldColumnPrefix + column
+	}
+	if len(text) > tags.MaxDescription {
+		return "", "", fmt.Errorf("%w: a description is at most %d characters", ErrInvalid, tags.MaxDescription)
+	}
+	var value *string
+	if text != "" {
+		value = &text
+	}
+	if same(valueOf(res, field), value) {
+		return "same", "", nil
+	}
+	d := s.Decide(p, res, changerules.ActionDescription)
+	return d.Outcome, d.Approver, nil
+}

@@ -154,6 +154,7 @@ export function ObjectPageView({ name, csrf, lang, t, back, onBack, onError }: {
                     <th scope="col">{t("object.column")}</th>
                     <th scope="col">{t("catalog.type")}</th>
                     <th scope="col">{t("catalog.tags")}</th>
+                    <th scope="col">{t("catalog.description")}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -162,6 +163,7 @@ export function ObjectPageView({ name, csrf, lang, t, back, onBack, onError }: {
                       <th scope="row">{c.name}</th>
                       <td>{c.masked ? t("object.masked") : c.type}</td>
                       <td>{tagText(c.tags)}</td>
+                      <td>{c.comment}</td>
                     </tr>
                   ))}
                 </tbody>

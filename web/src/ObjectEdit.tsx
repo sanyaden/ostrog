@@ -101,6 +101,7 @@ function fieldName(field: string, t: T): string {
   if (field === "description") return t("history.field.description");
   if (field === "data_class") return t("history.field.data_class");
   if (field.startsWith("tag:")) return t("history.field.tag", { key: field.slice(4) });
+  if (field.startsWith("column:")) return t("history.field.column", { name: field.slice(7) });
   return field;
 }
 

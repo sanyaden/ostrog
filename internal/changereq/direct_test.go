@@ -308,3 +308,89 @@ func TestAnOlderTableGetsTheNewColumns(t *testing.T) {
 		t.Fatal()
 	}
 }
+
+func TestColumnDescriptions(t *testing.T) {
+	s, reg, _ := ruled(t)
+	if _, err := reg.Register(model.Resource{Name: "main.web.posts", DataClass: "public", Columns: []model.Column{{Name: "title", Comment: "Title"}, {Name: "body"}}}); err != nil {
+		t.Fatal(err)
+	}
+	const posts = "main.web.posts"
+	// What would happen, without doing it.
+	for name, c := range map[string]struct {
+		p            model.Principal
+		column, text string
+		want         string
+	}{
+		"same":          {owner, "title", "Title", "same"},
+		"apply":         {owner, "body", "The text", "apply"},
+		"object, same":  {owner, "", "", "same"},
+		"object, apply": {owner, "", "Posts", "apply"},
+		"no column":     {owner, "nope", "x", "error"},
+		"too long":      {owner, "body", strings.Repeat("x", tags.MaxDescription+1), "error"},
+		"no MODIFY":     {reader, "body", "x", "error"},
+	} {
+		got, _, err := s.Preview(c.p, posts, c.column, c.text)
+		if err != nil {
+			got = "error"
+		}
+		if got != c.want {
+			t.Errorf("%s: %s %v", name, got, err)
+		}
+	}
+	// A holder of MODIFY describes a column; the same text again is not a change.
+	if out, err := s.DescribeColumn(ctx, owner, posts, "body", "The text"); err != nil || !out.Changed {
+		t.Fatalf("%+v %v", out, err)
+	}
+	if out, err := s.DescribeColumn(ctx, owner, posts, "body", "The text"); err != nil || out.Changed {
+		t.Fatalf("%+v %v", out, err)
+	}
+	if _, err := s.DescribeColumn(ctx, reader, posts, "body", "x"); !errors.Is(err, authz.ErrForbidden) {
+		t.Fatalf("%v", err)
+	}
+	if _, err := s.DescribeColumn(ctx, owner, posts, "nope", "x"); !errors.Is(err, tags.ErrNoColumn) {
+		t.Fatalf("%v", err)
+	}
+	if _, err := s.DescribeColumn(ctx, owner, posts, "body", strings.Repeat("x", tags.MaxDescription+1)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("%v", err)
+	}
+	// A reader requests a change to a column's description; the owner approves.
+	if _, err := s.File(ctx, reader, posts, "column:nope", str("x"), "y"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("%v", err)
+	}
+	if _, err := s.File(ctx, reader, posts, "column:body", str(strings.Repeat("x", tags.MaxDescription+1)), "y"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("%v", err)
+	}
+	r, err := s.File(ctx, reader, posts, "column:body", nil, "It says nothing")
+	if err != nil || *r.Base != "The text" {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if done, err := s.Approve(ctx, owner, r.ID); err != nil || done.Status != Approved {
+		t.Fatalf("%+v %v", done, err)
+	}
+	if got, _ := reg.Get(posts); got.Columns[1].Comment != "" || got.Columns[0].Comment != "Title" {
+		t.Fatalf("%+v", got)
+	}
+	// On a sensitive class the same change waits for security; a rule can refuse it.
+	if _, err := reg.SetClass(owner, posts, "personal"); err != nil {
+		t.Fatal(err)
+	}
+	if got, who, _ := s.Preview(owner, posts, "body", "x"); got != "wait" || who != "security" {
+		t.Fatal(got, who)
+	}
+	out, err := s.DescribeColumn(ctx, owner, posts, "body", "Text")
+	if err != nil || out.Changed || len(out.Waiting) != 1 || out.Waiting[0].Field != "column:body" {
+		t.Fatalf("%+v %v", out, err)
+	}
+	if done, err := s.Approve(ctx, guard, out.Waiting[0].ID); err != nil || *done.Current != "Text" {
+		t.Fatalf("%+v %v", done, err)
+	}
+	if _, err := reg.SetClass(guard, posts, "public"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Edit(owner, posts, nil, map[string]string{"domain": "web"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DescribeColumn(ctx, owner, posts, "body", "Other"); !errors.Is(err, ErrRefused) {
+		t.Fatalf("%v", err)
+	}
+}

@@ -779,3 +779,134 @@ describe("One answer on every path", () => {
     expect((await screen.findByText(/Запит лишився відкритим/)).getAttribute("role")).toBe("alert");
   });
 });
+
+function openDescriptions(routes: Record<string, { status: number; body: unknown }>) {
+  const live: Record<string, { status: number; body: unknown }> = { ...up, "/v1/session": alice, ...routes };
+  answer(live);
+  window.history.replaceState(null, "", BASE + "descriptions");
+  render(<App />);
+  return live;
+}
+
+const csvFile = () => new File(["object,description\ntpch.tiny.orders,Orders\n"], "descriptions.csv", { type: "text/csv" });
+const trialAnswer = {
+  trial: true,
+  ignored_columns: ["data_class"],
+  counts: { would_change: 1, would_wait: 1, refused: 1 },
+  rows: [
+    { line: 2, object: "tpch.tiny.orders", outcome: "would_change" },
+    { line: 3, object: "tpch.tiny.orders", column: "clerk", outcome: "would_wait", approver: "security" },
+    { line: 4, object: "tpch.tiny.nope", outcome: "refused", reason: "not_found" },
+  ],
+};
+
+describe("Description export and import with a trial run", () => {
+  it("is in the navigation and asks to sign in first", async () => {
+    answer({ ...up, "/v1/session": { status: 200, body: { sign_in: true, groups: [] } } });
+    window.history.replaceState(null, "", BASE + "descriptions");
+    render(<App />);
+    expect(await screen.findByText(/Описи показують лише те, що ви маєте право бачити/)).toBeTruthy();
+    cleanup();
+    openDescriptions({});
+    expect((await screen.findByRole("link", { name: "Описи" })).getAttribute("aria-current")).toBe("page");
+  });
+
+  it("offers the download only for a schema name", async () => {
+    openDescriptions({});
+    const schema = await screen.findByRole("textbox", { name: "Схема" });
+    expect(screen.queryByRole("link", { name: "Завантажити CSV" })).toBeNull();
+    fireEvent.change(schema, { target: { value: "tpch.tiny" } });
+    expect(screen.getByRole("link", { name: "Завантажити CSV" }).getAttribute("href")).toBe("/v1/catalog/schemas/tpch.tiny/descriptions");
+    fireEvent.change(schema, { target: { value: "tpch" } });
+    expect(screen.queryByRole("link", { name: "Завантажити CSV" })).toBeNull();
+  });
+
+  it("Scenario: Trial run - shows the outcome of each row and only then offers to apply", async () => {
+    const routes = openDescriptions({ "/v1/descriptions/import": { status: 200, body: trialAnswer } });
+    const pick = (await screen.findByLabelText("Файл CSV")) as HTMLInputElement;
+    const apply = screen.getByRole("button", { name: "Застосувати" }) as HTMLButtonElement;
+    expect(apply.disabled).toBe(true);
+    fireEvent.change(pick, { target: { files: [csvFile()] } });
+    expect(apply.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Пробний запуск" }));
+    expect(await screen.findByText(/Пробний запуск, нічого не записано. Рядків: 3. Змінилося б: 1, чекало б на схвалення: 1, без змін: 0, відмов: 1./)).toBeTruthy();
+    const call = calls.find((c) => c.path === "/v1/descriptions/import");
+    expect(call?.headers["X-Ostrog-CSRF"]).toBe("c-1");
+    expect(call?.body).toContain("tpch.tiny.orders,Orders");
+    expect(screen.getByRole("row", { name: /^2/ }).textContent).toContain("опис зміниться");
+    expect(screen.getByRole("row", { name: /^3/ }).textContent).toContain("зміна чекатиме на схвалення: служба безпеки");
+    expect(screen.getByRole("row", { name: /^4/ }).textContent).toContain("відмова: такого об'єкта немає або ви не маєте права його бачити");
+    // Scenario: Class column in the file - the answer says the column was ignored.
+    expect(screen.getByText(/Ці колонки файлу не читаються.*data_class/)).toBeTruthy();
+    expect(apply.disabled).toBe(false);
+    routes["/v1/descriptions/import?apply=true"] = { status: 200, body: { ...trialAnswer, trial: false, counts: { changed: 1, waiting: 1, refused: 1 }, rows: [{ line: 2, object: "tpch.tiny.orders", outcome: "changed" }] } };
+    fireEvent.click(apply);
+    expect(await screen.findByText(/Імпорт виконано. Рядків: 1. Змінено: 1, надіслано на схвалення: 1/)).toBeTruthy();
+    expect(calls.some((c) => c.path === "/v1/descriptions/import?apply=true")).toBe(true);
+    // The same file is not applied twice without a new trial run.
+    expect(apply.disabled).toBe(true);
+  });
+
+  it("asks for a new trial run when another file is chosen", async () => {
+    openDescriptions({ "/v1/descriptions/import": { status: 200, body: trialAnswer } });
+    const pick = (await screen.findByLabelText("Файл CSV")) as HTMLInputElement;
+    fireEvent.change(pick, { target: { files: [csvFile()] } });
+    fireEvent.click(screen.getByRole("button", { name: "Пробний запуск" }));
+    await screen.findByRole("row", { name: /^2/ });
+    fireEvent.change(pick, { target: { files: [csvFile()] } });
+    expect((screen.getByRole("button", { name: "Застосувати" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole("row", { name: /^2/ })).toBeNull();
+  });
+
+  it("Scenario: File over the limit - says that nothing was done", async () => {
+    const routes = openDescriptions({ "/v1/descriptions/import": { status: 413, body: {} } });
+    fireEvent.change(await screen.findByLabelText("Файл CSV"), { target: { files: [csvFile()] } });
+    fireEvent.click(screen.getByRole("button", { name: "Пробний запуск" }));
+    expect((await screen.findByText(/Файл завеликий або має забагато рядків/)).getAttribute("role")).toBe("alert");
+    routes["/v1/descriptions/import"] = { status: 400, body: {} };
+    fireEvent.click(screen.getByRole("button", { name: "Пробний запуск" }));
+    expect(await screen.findByText(/Це не файл описів/)).toBeTruthy();
+    routes["/v1/descriptions/import"] = { status: 500, body: {} };
+    fireEvent.click(screen.getByRole("button", { name: "Пробний запуск" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("500");
+  });
+
+  it("Scenario: Audit storage is down - says the import stopped and shows what was done", async () => {
+    openDescriptions({
+      "/v1/descriptions/import": { status: 200, body: trialAnswer },
+      "/v1/descriptions/import?apply=true": { status: 503, body: { error: "stopped", result: { trial: false, rows: [], ignored_columns: [], counts: {} } } },
+    });
+    fireEvent.change(await screen.findByLabelText("Файл CSV"), { target: { files: [csvFile()] } });
+    fireEvent.click(screen.getByRole("button", { name: "Пробний запуск" }));
+    await screen.findByRole("row", { name: /^2/ });
+    fireEvent.click(screen.getByRole("button", { name: "Застосувати" }));
+    expect((await screen.findByText(/Імпорт зупинився/)).getAttribute("role")).toBe("alert");
+    expect(screen.getByText(/Імпорт виконано. Рядків: 0/)).toBeTruthy();
+  });
+});
+
+describe("Column descriptions", () => {
+  const described = { ...asker, columns: [{ name: "orderkey", type: "bigint", comment: "The key of the order" }, { name: "clerk", masked: true }] };
+
+  it("shows a column's description and lets a reader request a change to it", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: described }, "/v1/requests": { status: 201, body: mine } });
+    expect(await screen.findByText("The key of the order")).toBeTruthy();
+    const form = await screen.findByRole("form", { name: "Новий запит на зміну" });
+    fireEvent.change(within(form).getByRole("combobox", { name: "Що змінити" }), { target: { value: "column:orderkey" } });
+    fireEvent.change(within(form).getByRole("textbox", { name: "Нове значення" }), { target: { value: "Order number" } });
+    fireEvent.change(within(form).getByRole("textbox", { name: "Навіщо" }), { target: { value: "Shorter" } });
+    fireEvent.click(within(form).getByRole("button", { name: "Надіслати запит" }));
+    await screen.findByText(/Запит надіслано/);
+    expect(JSON.parse(calls.find((c) => c.path === "/v1/requests")?.body ?? "{}")).toEqual({ object: "tpch.tiny.orders", field: "column:orderkey", value: "Order number", reason: "Shorter" });
+  });
+
+  it("names the column in a request and in the history", async () => {
+    openOrders({
+      [ORDERS]: { status: 200, body: described },
+      [REQUESTS]: { status: 200, body: { requests: [{ ...pending, field: "column:orderkey", base: null, value: "Order number" }] } },
+      [ORDERS + "/versions"]: { status: 200, body: { versions: [{ number: "1.1", time: "2026-12-01T10:01:00Z", actor: "user:alice", changes: [{ field: "column:orderkey", new: "The key of the order" }] }] } },
+    });
+    expect((await screen.findByRole("row", { name: /^7/ })).textContent).toContain("опис колонки orderkey: порожньо → «Order number»");
+    expect((await screen.findByRole("row", { name: /^1\.1/ })).textContent).toContain("опис колонки orderkey: додано «The key of the order»");
+  });
+});
