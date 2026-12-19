@@ -31,12 +31,23 @@ flowchart LR
     B[People in a browser] -->|HTTPS| W
     A[AI agents] -->|MCP| O
     E[Spark, DuckDB,<br/>other engines] -->|catalog API| G
-    subgraph Ostrog
+    subgraph Ostrog[Ostrog: one Go binary]
         O[MCP server :8090]
         W[Web interface /ui/<br/>static files, same listener]
         P[Policy service and API :8181<br/>grants, classes, ABAC]
         G[Credential guard :8082]
-        L[(Audit log)]
+    end
+    subgraph IdP[Identity provider, for example Keycloak]
+        K[OIDC: sign-in page,<br/>access tokens, signing keys]
+        SC[SCIM: users and groups<br/>where the provider has it]
+    end
+    subgraph State[Ostrog's own state]
+        L[(Audit log, versions, requests,<br/>sessions: SQLite file or PostgreSQL)]
+        F[(Uploaded files: server disk or<br/>an S3-compatible bucket:<br/>MinIO, Ceph, AWS S3)]
+    end
+    subgraph Lake[The data itself]
+        UC[Unity Catalog OSS<br/>unmodified]
+        TS[(Table files in the<br/>lake's object storage)]
     end
     T -->|allow? row filters? masks?| P
     O --> P
@@ -44,11 +55,23 @@ flowchart LR
     O -->|query as the user| T
     G --> P
     P --> L
-    G -->|everything that is allowed| UC[Unity Catalog OSS<br/>unmodified]
+    P -->|bytes of files added<br/>through the interface| F
+    G -->|everything that is allowed| UC
     T -->|Iceberg REST| UC
-    I[Identity provider] -->|SCIM: users and groups| P
-    I -.->|signs access tokens,<br/>publishes its keys| Ostrog
+    UC -.->|credentials to| TS
+    T -->|reads| TS
+    B -.->|signs in at| K
+    A -.->|gets its token from| K
+    K -.->|Ostrog checks every token<br/>against the published keys| P
+    SC -->|sync| P
 ```
+
+Where the outside services sit:
+
+- **Keycloak, or another OpenID Connect provider,** is where people sign in and where agents and connectors get their tokens. Ostrog never sees a password: the browser is sent to the provider and comes back with a code, and every API and MCP call carries a token that Ostrog checks against the provider's published keys. See [Setting up the identity provider](#setting-up-the-identity-provider).
+- **The S3-compatible bucket (MinIO, Ceph, AWS S3)** holds only the files people add through the web interface, and only when `uploads.store: s3` is set; otherwise they are in a directory on the server. See [Uploaded files](#uploaded-files).
+- **The lake's object storage** holds the table files. It belongs to Unity Catalog and the engines, not to Ostrog: Ostrog never reads or writes it, it decides who gets credentials to it. It can be the same MinIO or S3 service as the bucket for uploads, in another bucket.
+- **PostgreSQL** is optional for one process and needed for several: it then holds the audit log and everything stored beside it.
 
 Open-source Unity Catalog hands engines credentials to the table files themselves, so a row filter or a column mask cannot be enforced inside the catalog. Ostrog therefore splits reads into two paths:
 
@@ -67,8 +90,10 @@ Every decision on both paths, and every MCP call, is written to the audit log fi
 | Audit log | One hash-chained record per decision, written before the decision takes effect | A SQLite file, or PostgreSQL when several processes share the log |
 | Versions of objects | Every accepted change to a description, tags or a data class, numbered, with who made it and when. A change is stored before it takes effect; if it cannot be stored, it is refused | A table in the same database as the audit log |
 | Identity directory | Knows which people are active, their groups and attributes, and every service principal with its owner | In memory, from `directory.yaml` or synced from SCIM |
+| Sessions of the web interface | Who is signed in in a browser, and sign-ins in progress | A table in the same database as the audit log; only hashes of cookie values |
+| Uploaded files | The bytes of files people add through the interface | A directory on the server, or a bucket of an S3-compatible store; what each file is, in a table beside the audit log |
 
-All of it is one Go binary and one process. It needs no database of its own unless you put the audit log in PostgreSQL. Unity Catalog, Trino, the identity provider and the storage are separate services that Ostrog talks to and does not replace.
+All of it is one Go binary. One process needs no database server: a SQLite file is enough. Several processes share PostgreSQL. Unity Catalog, Trino, the identity provider and the storage are separate services that Ostrog talks to and does not replace.
 
 ### Who is calling
 
@@ -391,7 +416,17 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs all of it on ev
 
 Of these, the access-control calls from Trino are about nine in ten; MCP `query`, which runs a real query through Trino, takes 0.5 to 1 second. An audit write in PostgreSQL is a network round trip and a commit under a lock, where SQLite writes a local file; on this machine the difference stayed within the spread between runs.
 
-Treat these as a baseline for spotting regressions on the same machine, not as capacity figures: the load generator shared the CPU with everything it was testing.
+A second set of runs, on 19 December 2026, on a laptop with an Apple M4 processor: the whole stack in containers that were given 10 cores and 12 GB, with the audit log in PostgreSQL, Locust 2.48.0, 50 users for 30 seconds, four runs:
+
+| | Requests/s | p50 | p95 | p99 | Errors |
+| --- | --- | --- | --- | --- | --- |
+| All calls | 920 to 1,180 | 20 to 26 ms | 77 to 110 ms | 180 to 240 ms | 0 of 125,194 |
+| Access-control calls from Trino | | 20 to 26 ms | 71 to 100 ms | 120 to 190 ms | |
+| MCP `query` | | 290 to 390 ms | 0.8 to 0.9 s | | |
+
+That stack also ran Keycloak and MinIO, but the load test signs its callers in with Ostrog's own tokens and uploads nothing, so neither took part in the load: these figures say nothing about sign-in through a provider or about the S3 store.
+
+Treat all of these as a baseline for spotting regressions on the same machine, not as capacity figures: the load generator shared the CPU with everything it was testing.
 
 ## Running it for real
 
