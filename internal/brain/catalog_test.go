@@ -225,7 +225,10 @@ func TestReaderSeesTheObjectAndNoChangeActions(t *testing.T) {
 			t.Fatalf("%s: %+v", name, a)
 		}
 	}
-	if a := actionOf(p, ActionSeeHistory); !a.Allowed || len(p.Actions) != 4 {
+	if a := actionOf(p, ActionRequestChange); !a.Allowed {
+		t.Fatalf("a reader is offered a request to the owner: %+v", a)
+	}
+	if a := actionOf(p, ActionSeeHistory); !a.Allowed || len(p.Actions) != 5 {
 		t.Fatalf("only actions that exist are listed, and history is one of them: %+v", p.Actions)
 	}
 	if strings.Join(p.TagDictionary["domain"], ",") != "sales,web" {
@@ -258,6 +261,9 @@ func TestOwnerIsOfferedTheClassChange(t *testing.T) {
 			t.Fatalf("%s: %+v", name, a)
 		}
 	}
+	if a := actionOf(p, ActionRequestChange); a.Allowed || a.Reason != ReasonEditDirectly {
+		t.Fatalf("whoever may edit is not offered a request: %+v", a)
+	}
 	text := "The manual"
 	if changed, err := svc.Authz.Edit(dora.Principal, "shop.docs.manual", &text, nil); err != nil || !changed {
 		t.Fatalf("what the page allows, the edit accepts: %v", err)
@@ -274,7 +280,7 @@ func TestOwnerIsOfferedTheClassChange(t *testing.T) {
 	}
 	// An agent acting for the owner is not a person.
 	agent := Caller{Principal: model.Principal{ID: "bot", Kind: model.KindServicePrincipal, Groups: []string{"staff"}, OnBehalfOf: &dora.Principal}}
-	if p, err := svc.Object(ctx, agent, "shop.docs.manual"); err != nil || actionOf(p, ActionChangeClass).Reason != authz.ReasonNotAPerson {
+	if p, err := svc.Object(ctx, agent, "shop.docs.manual"); err != nil || actionOf(p, ActionChangeClass).Reason != authz.ReasonNotAPerson || actionOf(p, ActionRequestChange).Allowed {
 		t.Fatalf("%+v %v", p.Actions, err)
 	}
 }

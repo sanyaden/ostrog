@@ -18,7 +18,7 @@ Open-source Unity Catalog gives you the catalog core: catalogs, schemas, Delta a
 - an append-only, hash-chained audit log of every decision, in a file or in PostgreSQL;
 - Prometheus metrics for operating it;
 - an MCP server, so AI agents search and query only what the user they act for may see;
-- a web interface served by the same binary; today it signs people in, lets them search the catalog, open an object, edit its description, tags and data class and see its version history, and shows the service state; the other screens are on the [roadmap](#web-interface);
+- a web interface served by the same binary; today it signs people in, lets them search the catalog, open an object, edit its description, tags and data class, request such a change from its owner, and see its version history, and shows the service state; the other screens are on the [roadmap](#web-interface);
 - a connector registry with an owner, a data class and a retention period for every source.
 
 **Status: early.** The MVP below is implemented and tested, including against real Unity Catalog and Trino, and it has not run in production yet. [Roadmap to production](#roadmap-to-production) says what is in place and what is still ahead.
@@ -275,7 +275,7 @@ ostrog mcp-stdio -config ostrog.yaml -agent A -user U
 ostrog healthcheck                                  for container health checks
 ```
 
-API on port 8181: `POST /v1/decisions`, `GET /v1/credentials/check`, `POST /v1/policies/validate`, `POST /v1/policies/reload`, `POST /v1/identity/sync`, `POST /v1/catalog/discover`, `POST /v1/tokens` (admin token); `GET /v1/audit`, `GET /v1/audit/verify`, `GET /v1/reviews`, `POST /v1/reviews/{id}/approve` (a user in the security group); `POST /v1/objects/class` and `POST /v1/objects/edit` (a user with MODIFY on the object: the data class, and the description and tags); `GET /v1/catalog/search` (any signed-in user: the objects they hold BROWSE on, with filter counts); `GET /v1/catalog/objects/{name}` (the same: one object's page with the actions this person is allowed), with `/versions` and `/versions/compare?from=1.0&to=2.1` for its history; `GET /v1/session` (anyone: whether sign-in is offered and who is signed in); `GET /healthz`, `GET /readyz`, `GET /metrics`. Sign-in to the web interface, when configured: `GET /ui/auth/login`, `GET /ui/auth/callback`, `POST /ui/auth/logout`.
+API on port 8181: `POST /v1/decisions`, `GET /v1/credentials/check`, `POST /v1/policies/validate`, `POST /v1/policies/reload`, `POST /v1/identity/sync`, `POST /v1/catalog/discover`, `POST /v1/tokens` (admin token); `GET /v1/audit`, `GET /v1/audit/verify`, `GET /v1/reviews`, `POST /v1/reviews/{id}/approve` (a user in the security group); `POST /v1/objects/class` and `POST /v1/objects/edit` (a user with MODIFY on the object: the data class, and the description and tags); `GET /v1/catalog/search` (any signed-in user: the objects they hold BROWSE on, with filter counts); `GET /v1/catalog/objects/{name}` (the same: one object's page with the actions this person is allowed), with `/versions` and `/versions/compare?from=1.0&to=2.1` for its history and `/requests` for the change requests on it; `POST /v1/requests` (a person who may see the object: propose a new description or tag value, with a reason) and `POST /v1/requests/{id}/approve`, `/reject` and `/withdraw` (approve and reject: a person with MODIFY on the object other than the requester; withdraw: the requester); `GET /v1/session` (anyone: whether sign-in is offered and who is signed in); `GET /healthz`, `GET /readyz`, `GET /metrics`. Sign-in to the web interface, when configured: `GET /ui/auth/login`, `GET /ui/auth/callback`, `POST /ui/auth/logout`.
 
 ## Tests and checks
 
@@ -363,7 +363,7 @@ scrape_configs:
 | Append-only | Triggers refuse `UPDATE` and `DELETE` | Triggers refuse `UPDATE`, `DELETE` and `TRUNCATE`, and the service can run as a role that cannot remove them |
 | Verify | `ostrog audit-verify -db FILE` | `ostrog audit-verify -postgres-dsn-env ENV_NAME` |
 
-For PostgreSQL, keep owning the table and writing to it apart. Let an owner role create the table once (start ostrog as that role, or run `audit-verify`), then run the service as a role that holds only `USAGE` on the schema and `SELECT, INSERT` on `audit` and on `object_versions`, the table beside it that keeps accepted changes to objects. When the table and its triggers exist, ostrog changes nothing in the schema, so that role is enough, and it cannot update, delete or truncate records or drop the triggers. The local stack keeps the audit log in PostgreSQL; see [`deploy/postgres/init`](deploy/postgres/init).
+For PostgreSQL, keep owning the table and writing to it apart. Let an owner role create the table once (start ostrog as that role, or run `audit-verify`), then run the service as a role that holds only `USAGE` on the schema `SELECT, INSERT` on `audit` and on `object_versions`, the table beside it that keeps accepted changes to objects, and `SELECT, INSERT, UPDATE` on `change_requests`, which keeps change requests and their decisions. When the tables and the triggers exist, ostrog changes nothing in the schema, so that role is enough, and it cannot update, delete or truncate audit records or versions, or drop the triggers. After an upgrade that adds a table or a column, start ostrog once as the owner role again, then grant the service's role its rights on the new table. The local stack keeps the audit log in PostgreSQL; see [`deploy/postgres/init`](deploy/postgres/init).
 
 Whichever storage you use, a database administrator can still rewrite history, and nobody can see from the chain alone that its newest records were cut off. The hash chain makes a rewrite detectable only against a head you kept elsewhere: export the head that `audit-verify` prints, on a schedule, to a system the database's administrators do not control.
 
@@ -377,6 +377,7 @@ With the audit log in PostgreSQL, several ostrog processes can run from the same
 | Access tokens of the identity provider: every process validates them by itself | Sessions of the web interface, and people created at first sign-in: each process has its own |
 | Grants, classes, policies and connectors, as long as every process reads the same files | A pending review of a class lowering: only the process that took the call knows it, and it is gone when that process restarts |
 | Descriptions, tags and classes changed through the API or the interface: stored as versions beside the audit log; every process picks them up within five seconds | |
+| Change requests and their decisions: one table beside the audit log; a request is decided once, whichever process takes the call | |
 | The identity provider and Unity Catalog | Identity sync and table discovery: each process runs its own, so for up to one interval two processes can answer differently |
 | | The guard's map of table and volume ids: a client has to look an object up and ask for its credentials through the same process |
 
@@ -425,6 +426,7 @@ What it does today:
 - gives a signed-in person the catalog: search by name, description, column or tag, with filters by type, data class, tag and owner. Every filter value shows how many objects it would leave. Results and counts cover only objects the person holds BROWSE on, and show metadata, never data; each search is in the audit log;
 - opens an object's page: type, data class, owner, tags, description, whether this person may read the data, and the columns (a masked column, or any column of an object the person cannot read, by name only). The page offers the class change only to a person the service allows it to, and says why otherwise; raising a class applies at once, lowering waits for security. The save is checked again by the same rule, and a refused one is recorded;
 - lets a person who holds MODIFY change the description and the tags, with tags only from the governed dictionary; a save that changes nothing is not a change;
+- lets a person who may see an object but not edit it request a change to its description or to one tag, with a reason. The request goes to the object's nearest owner; any person who holds MODIFY on the object, except the requester, approves or rejects it, and a rejection needs a reason. An approved request is applied as that person's change, and the version it makes names the requester too. If the object changed after the request was filed, nothing is applied and the page shows the value the object has now. The requester can withdraw an open request. Every step is in the audit log. A change to a column's description or to the data class cannot be requested yet;
 - shows the object's version history to anyone who may see the object: every accepted change with its number, who made it and when, and which fields changed from what to what. A change of data class advances the major number, any other the minor one. Two versions can be compared. Versions are only ever added: an attempt to change or remove one is refused and recorded;
 - shows the service state: whether the service is ready, the policy version in force, the number of registered objects and where the audit log is kept;
 - works in Ukrainian and English;
@@ -435,7 +437,7 @@ That is all of it. The interface offers only what works end to end: a screen is 
 Screens ahead, in this order:
 
 1. Adding data and deleting it, with a soft delete that can be undone before the data is removed for good; the catalog then lets an owner list their deleted objects.
-2. Change requests for descriptions and tags, and export and import of descriptions with a trial run.
+2. Rules that decide which changes apply at once and which wait for the owner, and export and import of descriptions with a trial run.
 3. For security: the review queue, the access explainer and the audit log.
 4. For operators: policies in force and operator actions.
 

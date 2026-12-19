@@ -427,3 +427,40 @@ func TestAcceptedChangesAreStoredBesideTheAuditLog(t *testing.T) {
 		t.Fatal("a refresh that cannot read must say so")
 	}
 }
+
+// Scenario: Restart - a request that was open is still open.
+func TestChangeRequestsOutliveARestart(t *testing.T) {
+	path := testenv.Examples(t, "../..")
+	start := func() *Runtime {
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt, err := cfg.Build(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rt
+	}
+	first := start()
+	bob, _ := first.Directory.User("bob")
+	text := "Proposed"
+	r, err := first.Requests.File(ctx, bob, "tpch.tiny.orders", "description", &text, "Clearer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = first.Close()
+	again := start()
+	defer again.Close()
+	list, err := again.Requests.List(ctx, bob, "tpch.tiny.orders")
+	if err != nil || len(list) != 1 || list[0].ID != r.ID || list[0].Status != "open" || *list[0].Value != "Proposed" || list[0].Created.IsZero() {
+		t.Fatalf("%+v %v", list, err)
+	}
+	alice, _ := again.Directory.User("alice")
+	if done, err := again.Requests.Approve(ctx, alice, r.ID); err != nil || done.Status != "approved" || done.Decided == nil {
+		t.Fatalf("%+v %v", done, err)
+	}
+	if recs, _ := again.Audit.Query(ctx, audit.Filter{Action: "request.approve"}); len(recs) != 1 || recs[0].Actor != "user:alice" {
+		t.Fatalf("%+v", recs)
+	}
+}

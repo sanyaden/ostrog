@@ -896,7 +896,7 @@ func TestEditAndVersionHistoryRoutes(t *testing.T) {
 	}
 	// The object page offers the new actions to the owner.
 	_, page := e.do("GET", "/v1/catalog/objects/"+obj, alice, "")
-	if len(page["actions"].([]any)) != 4 || page["tag_dictionary"] == nil || page["comment"] != "Orders of customers" {
+	if len(page["actions"].([]any)) != 5 || page["tag_dictionary"] == nil || page["comment"] != "Orders of customers" {
 		t.Fatalf("%v", page)
 	}
 	// The store cannot be written: saves are refused and the history is unavailable.
@@ -911,5 +911,138 @@ func TestEditAndVersionHistoryRoutes(t *testing.T) {
 		if code, _ := e.do("GET", "/v1/catalog/objects/"+obj+path, bob, ""); code != http.StatusServiceUnavailable {
 			t.Errorf("%s: %d", path, code)
 		}
+	}
+}
+
+// Requirement: Change requests, over HTTP and through a restart.
+func TestChangeRequestRoutes(t *testing.T) {
+	p := testenv.NewOIDCProvider(t)
+	e, _ := signInEnv(t, p, "")
+	tok := func(user string) string {
+		return p.Token(t, map[string]any{"sub": "u-" + user, "preferred_username": user})
+	}
+	alice, bob, carol, mallory := tok("alice"), tok("bob"), tok("carol"), tok("mallory")
+	const obj = "tpch.tiny.orders"
+	file := func(who, body string) (int, map[string]any) { return e.do("POST", "/v1/requests", who, body) }
+
+	// Scenario: Reader proposes a description.
+	code, r1 := file(bob, `{"object":"`+obj+`","field":"description","value":"Orders placed by customers","reason":"The old text is vague"}`)
+	if code != http.StatusCreated || r1["status"] != "open" || r1["requester"] != "user:bob" || r1["assignee"] != "user:alice" || r1["base"] != "Customer orders" {
+		t.Fatalf("%d %v", code, r1)
+	}
+	id1 := fmt.Sprint(int(r1["id"].(float64)))
+	// Scenario: Tag outside the dictionary - refused when it is filed. Other malformed requests too.
+	for name, body := range map[string]string{
+		"tag value":  `{"object":"` + obj + `","field":"tag:domain","value":"marketing","reason":"x"}`,
+		"tag key":    `{"object":"` + obj + `","field":"tag:colour","value":"red","reason":"x"}`,
+		"no reason":  `{"object":"` + obj + `","field":"description","value":"y","reason":" "}`,
+		"field":      `{"object":"` + obj + `","field":"data_class","value":"public","reason":"x"}`,
+		"same value": `{"object":"` + obj + `","field":"description","value":"Customer orders","reason":"x"}`,
+		"junk":       `[`,
+	} {
+		if code, _ := file(bob, body); code != http.StatusBadRequest {
+			t.Errorf("%s: %d", name, code)
+		}
+	}
+	// Without BROWSE the object does not exist for the requester.
+	if code, _ := file(mallory, `{"object":"`+obj+`","field":"description","value":"y","reason":"x"}`); code != http.StatusNotFound {
+		t.Fatalf("%d", code)
+	}
+	// Scenario: Someone else's request - neither the owner nor a holder of MODIFY; and never the requester.
+	for who, tokn := range map[string]string{"carol": carol, "bob": bob} {
+		if code, _ := e.do("POST", "/v1/requests/"+id1+"/approve", tokn, ""); code != http.StatusForbidden {
+			t.Errorf("%s approves: %d", who, code)
+		}
+	}
+	if code, _ := e.do("POST", "/v1/requests/"+id1+"/reject", carol, `{"reason":"no"}`); code != http.StatusForbidden {
+		t.Fatalf("%d", code)
+	}
+	if recs := e.audit(audit.Filter{Action: "request.approve_refused"}); len(recs) != 2 {
+		t.Fatalf("refusals are recorded: %+v", recs)
+	}
+	// The owner approves: the description changes, the version names both people.
+	code, done := e.do("POST", "/v1/requests/"+id1+"/approve", alice, "")
+	if code != 200 || done["status"] != "approved" || done["decided_by"] != "user:alice" {
+		t.Fatalf("%d %v", code, done)
+	}
+	if res, _ := e.rt.Objects.Get(obj); res.Comment != "Orders placed by customers" {
+		t.Fatalf("%+v", res)
+	}
+	_, hist := e.do("GET", "/v1/catalog/objects/"+obj+"/versions", bob, "")
+	v := hist["versions"].([]any)[0].(map[string]any)
+	if v["actor"] != "user:alice" || v["requester"] != "user:bob" || v["number"] != "1.1" {
+		t.Fatalf("the version names the owner as author and the reader as requester: %v", v)
+	}
+	if code, _ := e.do("POST", "/v1/requests/"+id1+"/approve", alice, ""); code != http.StatusConflict {
+		t.Fatalf("a closed request is not decided twice: %d", code)
+	}
+	// Scenario: Rejected - the object is unchanged and the requester sees the reason.
+	_, r2 := file(bob, `{"object":"`+obj+`","field":"tag:domain","value":"sales","reason":"It belongs to sales"}`)
+	id2 := fmt.Sprint(int(r2["id"].(float64)))
+	if code, _ := e.do("POST", "/v1/requests/"+id2+"/reject", alice, `{"reason":""}`); code != http.StatusBadRequest {
+		t.Fatalf("a rejection needs a reason: %d", code)
+	}
+	if code, out := e.do("POST", "/v1/requests/"+id2+"/reject", alice, `{"reason":"Not a sales table"}`); code != 200 || out["status"] != "rejected" {
+		t.Fatalf("%d %v", code, out)
+	}
+	_, list := e.do("GET", "/v1/catalog/objects/"+obj+"/requests", bob, "")
+	rs := list["requests"].([]any)
+	if len(rs) != 2 || rs[0].(map[string]any)["decision_reason"] != "Not a sales table" || rs[0].(map[string]any)["current"] != nil {
+		t.Fatalf("%v", rs)
+	}
+	if res, _ := e.rt.Objects.Get(obj); len(res.Tags) != 0 {
+		t.Fatalf("%+v", res)
+	}
+	// Scenario: Object changed meanwhile.
+	_, r3 := file(bob, `{"object":"`+obj+`","field":"description","value":"Third text","reason":"Better"}`)
+	id3 := fmt.Sprint(int(r3["id"].(float64)))
+	if code, _ := e.do("POST", "/v1/objects/edit", alice, `{"object":"`+obj+`","description":"Changed by the owner"}`); code != 200 {
+		t.Fatal(code)
+	}
+	code, stale := e.do("POST", "/v1/requests/"+id3+"/approve", alice, "")
+	sr, _ := stale["request"].(map[string]any)
+	if code != http.StatusConflict || sr["current"] != "Changed by the owner" || sr["value"] != "Third text" || sr["status"] != "open" {
+		t.Fatalf("the refusal shows the current and the proposed value: %d %v", code, stale)
+	}
+	// The requester withdraws; nobody else can.
+	if code, _ := e.do("POST", "/v1/requests/"+id3+"/withdraw", alice, ""); code != http.StatusForbidden {
+		t.Fatalf("%d", code)
+	}
+	if code, out := e.do("POST", "/v1/requests/"+id3+"/withdraw", bob, ""); code != 200 || out["status"] != "withdrawn" {
+		t.Fatalf("%d %v", code, out)
+	}
+	// Unknown requests, unknown decisions, and people who may not see the object.
+	for _, path := range []string{"/v1/requests/999/approve", "/v1/requests/x/approve", "/v1/requests/" + id1 + "/escalate"} {
+		if code, _ := e.do("POST", path, alice, ""); code != http.StatusNotFound {
+			t.Errorf("%s: %d", path, code)
+		}
+	}
+	if code, _ := e.do("POST", "/v1/requests/"+id1+"/approve", mallory, ""); code != http.StatusNotFound {
+		t.Fatalf("%d", code)
+	}
+	if code, _ := e.do("GET", "/v1/catalog/objects/"+obj+"/requests", mallory, ""); code != http.StatusNotFound {
+		t.Fatalf("%d", code)
+	}
+	// Removing a tag can be requested too, and an approved removal removes it.
+	if code, _ := e.do("POST", "/v1/objects/edit", alice, `{"object":"`+obj+`","tags":{"domain":"sales"}}`); code != 200 {
+		t.Fatal(code)
+	}
+	_, r4 := file(bob, `{"object":"`+obj+`","field":"tag:domain","reason":"Not sales after all"}`)
+	if code, _ := e.do("POST", "/v1/requests/"+fmt.Sprint(int(r4["id"].(float64)))+"/approve", alice, ""); code != 200 {
+		t.Fatalf("%d", code)
+	}
+	if res, _ := e.rt.Objects.Get(obj); len(res.Tags) != 0 {
+		t.Fatalf("%+v", res)
+	}
+	// Without the database nothing is filed or listed.
+	_ = e.rt.Audit.Close()
+	if code, _ := file(bob, `{"object":"`+obj+`","field":"description","value":"z","reason":"x"}`); code != http.StatusServiceUnavailable {
+		t.Fatalf("%d", code)
+	}
+	if code, _ := e.do("GET", "/v1/catalog/objects/"+obj+"/requests", bob, ""); code != http.StatusServiceUnavailable {
+		t.Fatalf("%d", code)
+	}
+	if code, _ := e.do("POST", "/v1/requests/"+id1+"/approve", alice, ""); code != http.StatusServiceUnavailable {
+		t.Fatalf("%d", code)
 	}
 }

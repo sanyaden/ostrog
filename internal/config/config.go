@@ -21,6 +21,7 @@ import (
 	"github.com/sanyaden/ostrog/internal/audit"
 	"github.com/sanyaden/ostrog/internal/authz"
 	"github.com/sanyaden/ostrog/internal/catalog"
+	"github.com/sanyaden/ostrog/internal/changereq"
 	"github.com/sanyaden/ostrog/internal/connectors"
 	"github.com/sanyaden/ostrog/internal/grants"
 	"github.com/sanyaden/ostrog/internal/identity"
@@ -281,6 +282,8 @@ type Runtime struct {
 	provider identity.Provider   // nil for the file provider
 	verifier *oidctoken.Verifier // nil when no OpenID Connect provider is configured
 	// Versions keeps every accepted change to an object's metadata, beside the audit log.
+	// Requests keeps the changes people asked for, beside the audit log.
+	Requests    *changereq.Service
 	Versions    *versions.Store
 	lastVersion int64
 	versionMu   sync.Mutex
@@ -467,7 +470,7 @@ func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
 	rt.Objects.PersistWith(func(e tags.Event) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, err := rt.Versions.Append(ctx, e.Object, e.Actor, e.RequestID, storedChanges(e.Changes))
+		_, err := rt.Versions.AppendFor(ctx, e.Object, e.Actor, e.Requester, e.RequestID, storedChanges(e.Changes))
 		return err
 	})
 	// Objects registered below, and later by discovery, come up in the state of the
@@ -548,6 +551,14 @@ func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
 	}
 
 	rt.Authz = &authz.Authorizer{Grants: rt.Grants, Objects: rt.Objects, Policies: rt.Policies, GatewayOnlyClass: c.GatewayOnlyClass}
+	if rt.Requests, err = changereq.New(ctx, rt.Audit.DB(), rt.Audit.Backend() == "postgres", rt.Authz, func(action, actor, object, decision, detail string) {
+		d, _ := json.Marshal(map[string]string{"detail": detail})
+		if err := rt.Audit.Write(context.Background(), audit.Record{Actor: actor, Action: action, Object: object, Decision: decision, Details: d}); err != nil {
+			slog.Error("audit write failed", "action", action, "object", object, "err", err)
+		}
+	}); err != nil {
+		return nil, err
+	}
 
 	if c.UnityCatalog.URL != "" {
 		tok, err := Secret("unity_catalog.token_env", c.UnityCatalog.TokenEnv, 1)

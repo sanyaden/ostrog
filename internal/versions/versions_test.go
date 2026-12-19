@@ -125,6 +125,38 @@ func TestTwoWritersNeverShareANumber(t *testing.T) {
 	}
 }
 
+// A table created before versions recorded the requester is brought up to date, and a
+// version keeps who asked for its change.
+func TestRequesterIsRecordedAndOldTablesAreUpdated(t *testing.T) {
+	log, err := audit.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = log.Close() })
+	if _, err := log.DB().ExecContext(ctx, `CREATE TABLE object_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, object TEXT NOT NULL, major INTEGER NOT NULL,
+		minor INTEGER NOT NULL, at TEXT NOT NULL, actor TEXT NOT NULL, request_id TEXT NOT NULL, changes TEXT NOT NULL, UNIQUE (object, major, minor))`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.DB().ExecContext(ctx, `INSERT INTO object_versions (object, major, minor, at, actor, request_id, changes) VALUES ('a.b.c', 1, 1, '2026-12-01T10:00:00.000000000Z', 'user:old', 'r0', '[{"field":"description","new":"x"}]')`); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(ctx, log.DB(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(ctx, log.DB(), false); err != nil {
+		t.Fatalf("opening again changes nothing: %v", err)
+	}
+	v, err := s.AppendFor(ctx, "a.b.c", "user:owner", "user:reader", "r1", []Change{{Field: FieldDescription, Old: p("x"), New: p("y")}})
+	if err != nil || v.Requester != "user:reader" || v.Number() != "1.2" {
+		t.Fatalf("%+v %v", v, err)
+	}
+	list, _ := s.List(ctx, "a.b.c")
+	if len(list) != 2 || list[0].Requester != "" || list[1].Requester != "user:reader" || list[1].Actor != "user:owner" {
+		t.Fatalf("%+v", list)
+	}
+}
+
 func TestStoreFailures(t *testing.T) {
 	s := sqliteStore(t)
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO object_versions (object, major, minor, at, actor, request_id, changes) VALUES ('a.b.c', 1, 1, 'not a time', 'x', 'x', '[]')`); err != nil {
@@ -148,8 +180,8 @@ func TestStoreFailures(t *testing.T) {
 	}
 	closed, _ := sql.Open("sqlite", ":memory:")
 	_ = closed.Close()
-	if _, err := Open(ctx, closed, false); err == nil || !strings.Contains(err.Error(), "could not be created") {
-		t.Fatalf("%v", err)
+	if _, err := Open(ctx, closed, false); err == nil {
+		t.Fatal("open on a closed database")
 	}
 	if _, err := Open(ctx, closed, true); err == nil {
 		t.Fatal("open on a closed database")

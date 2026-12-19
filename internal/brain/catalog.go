@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sanyaden/ostrog/internal/audit"
+	"github.com/sanyaden/ostrog/internal/authz"
 	"github.com/sanyaden/ostrog/internal/model"
 )
 
@@ -213,7 +214,11 @@ const (
 	ActionEditDescription = "edit_description"
 	ActionChangeTags      = "change_tags"
 	ActionSeeHistory      = "see_history"
+	ActionRequestChange   = "request_change"
 )
+
+// ReasonEditDirectly is why a person who may change an object is not offered a request.
+const ReasonEditDirectly = "edit_directly"
 
 // ObjectPage is everything the interface shows about one object.
 type ObjectPage struct {
@@ -296,6 +301,14 @@ func (s *Service) Object(ctx context.Context, c Caller, name string) (ObjectPage
 		{Name: ActionChangeClass, Allowed: allowed, Reason: reason},
 		{Name: ActionSeeHistory, Allowed: true}, // whoever may browse the object may see its history
 	}
+	// A person who may see the object but not change it asks its owner instead.
+	request := Action{Name: ActionRequestChange, Allowed: !edit && why == authz.ReasonNeedsModify}
+	if edit {
+		request.Reason = ReasonEditDirectly
+	} else if !request.Allowed {
+		request.Reason = why
+	}
+	page.Actions = append(page.Actions, request)
 	page.TagDictionary = s.Authz.Objects.TagDictionary()
 	if err := record(res.Name, "allow"); err != nil {
 		return ObjectPage{}, err
