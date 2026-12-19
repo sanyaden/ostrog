@@ -7,6 +7,7 @@ mcp_listen: ":8090"      # MCP for AI agents, over streamable HTTP
 audit_db: ostrog-audit.db   # the audit log as a SQLite file: one ostrog process
 # audit_postgres_dsn_env: OSTROG_AUDIT_DSN   # or in PostgreSQL 14+: several processes share one log
 # metrics_token_env: OSTROG_METRICS_TOKEN    # make GET /metrics on the API port require this bearer token
+# operators_group: ostrog-operators          # its members reload policies and rules, sync identities and run discovery under their own sign-in
 
 # tls:                   # serve every listener over HTTPS
 #   cert_file: tls/server.crt

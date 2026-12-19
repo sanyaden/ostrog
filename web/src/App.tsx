@@ -9,6 +9,7 @@ import { DeletedPage } from "./Deleted";
 import { ReviewsPage } from "./Reviews";
 import { ExplainPage } from "./Explain";
 import { AuditPage } from "./Audit";
+import { OperationsPage } from "./Operations";
 import { ObjectPageView } from "./ObjectPage";
 import { type Key, type Lang, initialLang, saveLang, translate } from "./i18n";
 import { Logo } from "./Logo";
@@ -152,6 +153,7 @@ const DELETED = "deleted";
 const REVIEWS = "reviews";
 const EXPLAIN = "access";
 const AUDIT = "audit";
+const OPS = "operations";
 
 function safeDecode(part: string): string | null {
   try {
@@ -244,6 +246,11 @@ export function App() {
                 {t("nav.audit")}
               </a>
             )}
+            {(ses?.operator || ses?.security) && (
+              <a href={BASE + OPS} aria-current={path === OPS ? "page" : undefined} onClick={(e) => go(e, OPS)}>
+                {t("nav.ops")}
+              </a>
+            )}
             <a href={BASE} aria-current={path === "" ? "page" : undefined} onClick={(e) => go(e, "")}>
               {t("nav.state")}
             </a>
@@ -312,10 +319,12 @@ export function App() {
           <ExplainPage csrf={ses.csrf} me={ses.user} t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
         ) : path === AUDIT && signedIn ? (
           <AuditPage lang={lang} t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
-        ) : (path === CATALOG || path === DESCRIPTIONS || path === UPLOAD || path === DELETED || path === REVIEWS || path === EXPLAIN || path === AUDIT || objectName !== null) && ses?.signIn ? (
+        ) : path === OPS && signedIn && ses?.csrf ? (
+          <OperationsPage csrf={ses.csrf} operator={ses.operator} t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
+        ) : (path === CATALOG || path === DESCRIPTIONS || path === UPLOAD || path === DELETED || path === REVIEWS || path === EXPLAIN || path === AUDIT || path === OPS || objectName !== null) && ses?.signIn ? (
           <section aria-labelledby="page-title">
-            <h1 id="page-title">{t(path === DESCRIPTIONS ? "desc.title" : path === UPLOAD ? "upload.title" : path === DELETED ? "deleted.title" : path === REVIEWS ? "reviews.title" : path === EXPLAIN ? "explain.title" : path === AUDIT ? "audit.title" : "catalog.title")}</h1>
-            <p>{t(path === DESCRIPTIONS ? "desc.signIn" : path === UPLOAD ? "upload.signIn" : path === DELETED ? "deleted.signIn" : path === REVIEWS ? "reviews.signIn" : path === EXPLAIN ? "explain.signIn" : path === AUDIT ? "audit.signIn" : "catalog.signIn")}</p>
+            <h1 id="page-title">{t(path === DESCRIPTIONS ? "desc.title" : path === UPLOAD ? "upload.title" : path === DELETED ? "deleted.title" : path === REVIEWS ? "reviews.title" : path === EXPLAIN ? "explain.title" : path === AUDIT ? "audit.title" : path === OPS ? "ops.title" : "catalog.title")}</h1>
+            <p>{t(path === DESCRIPTIONS ? "desc.signIn" : path === UPLOAD ? "upload.signIn" : path === DELETED ? "deleted.signIn" : path === REVIEWS ? "reviews.signIn" : path === EXPLAIN ? "explain.signIn" : path === AUDIT ? "audit.signIn" : path === OPS ? "ops.signIn" : "catalog.signIn")}</p>
             <p>
               <a href={signInAddress(BASE + path)}>{t("session.signIn")}</a>
             </p>

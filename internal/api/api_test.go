@@ -109,7 +109,11 @@ func TestAdminEndpointsNeedTheAdminToken(t *testing.T) {
 	}
 	for path, method := range paths {
 		for name, tok := range map[string]string{"no token": "", "wrong token": "not-the-admin-token-0123456789", "user token": bob, "prefix": adminToken[:10]} {
-			if code, _ := e.do(method, path, tok, "{}"); code != http.StatusUnauthorized {
+			want := http.StatusUnauthorized
+			if name == "user token" && path != "/v1/decisions" && path != "/v1/tokens" && !strings.HasPrefix(path, "/v1/credentials") {
+				want = http.StatusForbidden // an operator action: a signed-in person outside the operators group
+			}
+			if code, _ := e.do(method, path, tok, "{}"); code != want {
 				t.Errorf("%s %s with %s: status %d", method, path, name, code)
 			}
 		}
@@ -647,7 +651,7 @@ func TestSignInToTheWebInterface(t *testing.T) {
 	}
 	code, ses, _ := getJSON(t, browser, "GET", base+"/v1/session", nil)
 	csrf, _ := ses["csrf"].(string)
-	if code != 200 || ses["user"] != "alice" || len(csrf) != 43 || len(ses) != 5 || ses["security"] != true || len(ses["groups"].([]any)) != 2 {
+	if code != 200 || ses["user"] != "alice" || len(csrf) != 43 || len(ses) != 6 || ses["security"] != true || ses["operator"] != false || len(ses["groups"].([]any)) != 2 {
 		t.Fatalf("session: %d %v", code, ses)
 	}
 	if code, _, _ := getJSON(t, browser, "GET", base+"/v1/audit", nil); code != 200 {
@@ -1657,5 +1661,98 @@ func TestAccessExplainer(t *testing.T) {
 	_ = e.rt.Audit.Close()
 	if code, out := ask(bob, `{"object":"tpch.tiny.customer"}`); code != http.StatusServiceUnavailable || out["decision"] != nil {
 		t.Fatalf("an explanation without an audit record: %d %v", code, out)
+	}
+}
+
+// Requirement: No admin token in the browser. Members of the operators group run the
+// operator actions under their own sign-in; everyone else is refused and the refusal audited.
+func TestOperatorsRole(t *testing.T) {
+	e := newEnv(t)
+	alice, bob, carol := e.token("user:alice"), e.token("user:bob"), e.token("user:carol")
+	actions := []string{"/v1/policies/reload", "/v1/change-rules/reload", "/v1/identity/sync", "/v1/catalog/discover", "/v1/policies/validate"}
+
+	// With no operators group configured nobody is an operator, not even security.
+	for _, path := range actions {
+		if code, _ := e.do("POST", path, alice, ""); code != http.StatusForbidden {
+			t.Errorf("%s without an operators group: %d", path, code)
+		}
+	}
+	if code, _ := e.do("GET", "/v1/policies", bob, ""); code != http.StatusForbidden {
+		t.Fatalf("a reader lists the policies: %d", code)
+	}
+	if code, out := e.do("GET", "/v1/policies", alice, ""); code != 200 || out["version"] == "" || len(out["policies"].([]any)) == 0 || out["change_rules"] == nil {
+		t.Fatalf("security reads the policies in force: %d %v", code, out)
+	}
+
+	e.rt.Config.OperatorsGroup = "sales-leads" // carol
+	// Scenario: Operator reloads policies - it runs, and the audit record names that user.
+	version := e.rt.Policies.Current().Version()
+	if code, out := e.do("POST", "/v1/policies/reload", carol, ""); code != 200 || out["applied"] != true || out["version"] != version {
+		t.Fatalf("%d %v", code, out)
+	}
+	if code, out := e.do("POST", "/v1/change-rules/reload", carol, ""); code != 200 || out["applied"] != true {
+		t.Fatalf("%d %v", code, out)
+	}
+	if code, out := e.do("POST", "/v1/identity/sync", carol, ""); code != 200 || out["failed"] != false {
+		t.Fatalf("%d %v", code, out)
+	}
+	if code, out := e.do("POST", "/v1/catalog/discover", carol, ""); code != http.StatusBadGateway || out["error"] == nil {
+		t.Fatalf("discovery without Unity Catalog says so: %d %v", code, out)
+	}
+	for _, action := range []string{"policy.reload_requested", "change_rules.reload_requested", "identity.sync_requested", "catalog.discovery_requested"} {
+		if recs := e.audit(audit.Filter{Action: action}); len(recs) != 1 || recs[0].Actor != "user:carol" {
+			t.Errorf("%s: %+v", action, recs)
+		}
+	}
+	if code, out := e.do("GET", "/v1/policies", carol, ""); code != 200 || out["version"] != version {
+		t.Fatalf("an operator reads the policies in force: %d %v", code, out)
+	}
+	// Scenario: Policy draft validated - the result is shown and the active set is unchanged.
+	if code, out := e.do("POST", "/v1/policies/validate", carol, "policies: [{id: x"); code != 200 || out["valid"] != false || out["error"] == "" {
+		t.Fatalf("%d %v", code, out)
+	}
+	src, _ := os.ReadFile(e.rt.Config.Path(e.rt.Config.Files.Policies))
+	if code, out := e.do("POST", "/v1/policies/validate", carol, string(src)); code != 200 || out["valid"] != true || out["version"] != version {
+		t.Fatalf("%d %v", code, out)
+	}
+	// Scenario: Reload fails its tests - the error comes with the version that stays in force.
+	path := e.rt.Config.Path(e.rt.Config.Files.Policies)
+	if err := os.WriteFile(path, []byte("policies: [{id: broken}]"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := e.do("POST", "/v1/policies/reload", carol, ""); code != http.StatusUnprocessableEntity || out["applied"] != false || out["active"] != version || out["error"] == "" {
+		t.Fatalf("%d %v", code, out)
+	}
+	if e.rt.Policies.Current().Version() != version {
+		t.Fatal("a failed reload changed the policies")
+	}
+	// Scenario: Non-operator calls an operator action - refused and audited.
+	before := len(e.audit(audit.Filter{Action: "operator.refused", Actor: "user:bob"}))
+	for _, path := range actions {
+		if code, _ := e.do("POST", path, bob, ""); code != http.StatusForbidden {
+			t.Errorf("bob calls %s: %d", path, code)
+		}
+	}
+	recs := e.audit(audit.Filter{Action: "operator.refused", Actor: "user:bob"})
+	if len(recs)-before != len(actions) || recs[len(recs)-1].Decision != "deny" || !strings.Contains(string(recs[len(recs)-1].Details), "/v1/policies/validate") {
+		t.Fatalf("%+v", recs)
+	}
+	// An agent is not a person, whatever its groups; the admin token still works.
+	e.rt.Config.OperatorsGroup = "agents"
+	if code, _ := e.do("POST", "/v1/identity/sync", e.token("sp:research-agent"), ""); code != http.StatusUnauthorized {
+		t.Fatalf("an agent as operator: %d", code)
+	}
+	if code, _ := e.do("POST", "/v1/identity/sync", adminToken, ""); code != 200 {
+		t.Fatalf("the admin token: %d", code)
+	}
+	if recs := e.audit(audit.Filter{Action: "identity.sync_requested", Actor: "admin"}); len(recs) != 1 {
+		t.Fatalf("%+v", recs)
+	}
+	// Requirement: No audit, no action.
+	_ = e.rt.Audit.Close()
+	for _, path := range actions[:4] {
+		if code, _ := e.do("POST", path, adminToken, ""); code != http.StatusServiceUnavailable {
+			t.Errorf("%s without the audit log: %d", path, code)
+		}
 	}
 }

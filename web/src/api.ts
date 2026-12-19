@@ -53,6 +53,8 @@ export interface Session {
   csrf?: string;
   /** Whether the service counts this person in the security role. It checks again on every call. */
   security: boolean;
+  /** Whether this person is in the operators group. The service checks again on every call. */
+  operator: boolean;
 }
 
 export async function session(): Promise<Session> {
@@ -64,6 +66,7 @@ export async function session(): Promise<Session> {
     groups: Array.isArray(b.groups) ? b.groups.filter((g): g is string => typeof g === "string") : [],
     csrf: typeof b.csrf === "string" ? b.csrf : undefined,
     security: b.security === true,
+    operator: b.operator === true,
   };
 }
 
@@ -678,5 +681,80 @@ export async function verifyAudit(): Promise<{ intact: boolean; firstBroken: num
   const b = body as Record<string, unknown>;
   if (typeof b.intact !== "boolean") throw new ApiError(200);
   return { intact: b.intact, firstBroken: typeof b.first_broken_seq === "number" ? b.first_broken_seq : 0 };
+}
+
+/** One policy of the set in force, for reading only. */
+export interface PolicyLine {
+  id: string;
+  description: string;
+  effect: string;
+  rowFilter: string;
+  mask: string;
+}
+
+export interface PoliciesInForce {
+  version: string;
+  /** The version of the change rules in force; empty when the service does not say. */
+  changeRules: string;
+  policies: PolicyLine[];
+}
+
+/** The policy set in force. Operators and security read it; nobody changes it here. */
+export async function policiesInForce(): Promise<PoliciesInForce> {
+  const { body } = await getJSON("/v1/policies", [200]);
+  const b = body as Record<string, unknown>;
+  if (typeof b.version !== "string" || !Array.isArray(b.policies)) throw new ApiError(200);
+  return {
+    version: b.version,
+    changeRules: str(b.change_rules),
+    policies: b.policies.map((v) => {
+      const p = (v ?? {}) as Record<string, unknown>;
+      return { id: str(p.id), description: str(p.description), effect: typeof p.effect === "string" ? p.effect : JSON.stringify(p.effect ?? ""), rowFilter: str(p.row_filter), mask: str(p.mask) };
+    }),
+  };
+}
+
+export type OperatorAction = "policies" | "rules" | "sync" | "discover";
+
+const ACTION_PATH: Record<OperatorAction, string> = { policies: "/v1/policies/reload", rules: "/v1/change-rules/reload", sync: "/v1/identity/sync", discover: "/v1/catalog/discover" };
+
+/** What an operator action answered: done with its figures, or not done with the reason. */
+export interface ActionResult {
+  done: boolean;
+  /** Why it was not done, in the service's words. */
+  error: string;
+  /** The version that stays in force after a reload that was refused. */
+  active: string;
+  /** What the service reported: a version, or counts. */
+  facts: Record<string, string>;
+}
+
+/** Runs one operator action. A reload that fails its tests is an answer, not an error. */
+export async function operatorAction(csrf: string, action: OperatorAction): Promise<ActionResult> {
+  const res = await post(ACTION_PATH[action], csrf, {});
+  if (res.status !== 200 && res.status !== 422 && res.status !== 502) throw new ApiError(res.status);
+  const b = await answerBody(res);
+  const facts: Record<string, string> = {};
+  const from = res.status === 502 && b.run && typeof b.run === "object" ? (b.run as Record<string, unknown>) : b;
+  for (const [k, v] of Object.entries(from)) {
+    if (k === "error" || k === "active" || k === "applied" || k === "failed") continue;
+    if (typeof v === "string" || typeof v === "number") facts[k] = String(v);
+    else if (Array.isArray(v)) facts[k] = v.filter((x) => typeof x === "string").join(", ");
+  }
+  return { done: res.status === 200, error: str(b.error), active: str(b.active), facts };
+}
+
+/** Checks a policy file without applying it: its schema and its own tests. */
+export async function validatePolicies(csrf: string, source: string): Promise<{ valid: boolean; error: string; version: string; policies: number }> {
+  let res: Response;
+  try {
+    res = await fetch("/v1/policies/validate", { method: "POST", headers: { "Content-Type": "text/plain", "X-Ostrog-CSRF": csrf }, credentials: "same-origin", body: source });
+  } catch {
+    throw new ApiError(null);
+  }
+  if (res.status !== 200) throw new ApiError(res.status);
+  const b = await answerBody(res);
+  if (typeof b.valid !== "boolean") throw new ApiError(200);
+  return { valid: b.valid, error: str(b.error), version: str(b.version), policies: typeof b.policies === "number" ? b.policies : 0 };
 }
 

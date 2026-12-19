@@ -199,6 +199,7 @@ func TestLoadValidation(t *testing.T) {
 		"bad agent id":       {"research-agent:\n", "'research agent':\n"},
 		"service user alone": {"# service_user: ostrog-mcp", "service_user: ostrog-mcp"},
 		"bad service user":   {"# service_user: ostrog-mcp", "service_user: 'bad id'\n  password_env: X"},
+		"operators group":    {"# operators_group: ostrog-operators", "operators_group: 'not a group'"},
 		"unknown key":        {"allow_path_credentials: false", "allow_everything: true"},
 		"guard without uc":   {"  url: http://unitycatalog:8080\n", ""},
 	}
