@@ -23,11 +23,23 @@ type Table struct {
 	Owner       string            `json:"owner"`
 	Comment     string            `json:"comment"`
 	Properties  map[string]string `json:"properties"`
-	Columns     []struct {
-		Name     string `json:"name"`
-		TypeName string `json:"type_name"`
-		Comment  string `json:"comment"`
-	} `json:"columns"`
+	Columns     []Column          `json:"columns"`
+}
+
+// Column is one column of a table.
+type Column struct {
+	Name     string `json:"name"`
+	TypeName string `json:"type_name"`
+	TypeText string `json:"type_text"`
+	Comment  string `json:"comment"`
+}
+
+// Type returns the most readable type the catalog gave for the column.
+func (c Column) Type() string {
+	if c.TypeText != "" {
+		return c.TypeText
+	}
+	return strings.ToLower(c.TypeName)
 }
 
 // FullName returns catalog.schema.table.
@@ -45,7 +57,11 @@ const APIPrefix = "/api/2.1/unity-catalog"
 
 // New returns a client for the server at baseURL (for example http://unitycatalog:8080).
 func New(baseURL, token string) *Client {
-	return &Client{base: strings.TrimRight(baseURL, "/") + APIPrefix, token: token, http: &http.Client{Timeout: 30 * time.Second}}
+	return &Client{base: strings.TrimRight(baseURL, "/") + APIPrefix, token: token, http: &http.Client{
+		Timeout: 30 * time.Second,
+		// The catalog token must never follow a redirect to another host.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
 }
 
 // ErrNotFound is returned for a missing object.
@@ -67,7 +83,7 @@ func (c *Client) get(ctx context.Context, path string, q url.Values, out any) er
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNotFound {
 		return ErrNotFound
 	}
@@ -75,7 +91,7 @@ func (c *Client) get(ctx context.Context, path string, q url.Values, out any) er
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		return fmt.Errorf("unity catalog %s: %s: %s", path, resp.Status, strings.TrimSpace(string(b)))
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	return json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(out)
 }
 
 // ListCatalogs returns catalog names.

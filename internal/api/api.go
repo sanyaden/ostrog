@@ -3,40 +3,55 @@
 package api
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/sanyaden/ostrog/internal/audit"
+	"github.com/sanyaden/ostrog/internal/authz"
 	"github.com/sanyaden/ostrog/internal/config"
 	"github.com/sanyaden/ostrog/internal/gateway"
+	"github.com/sanyaden/ostrog/internal/model"
 	"github.com/sanyaden/ostrog/internal/policy"
 )
 
 // Server serves the API.
+//
+// Three kinds of caller exist. The admin token operates the service: reloads, syncs,
+// issuing tokens. It cannot read the audit log. Members of the security group, with
+// their own user token, read the audit log and approve reviews. Any user, with their
+// own token, may ask to change the class of an object they hold MODIFY on.
 type Server struct {
 	RT         *config.Runtime
 	AdminToken string // empty disables admin endpoints
+	OPAPathKey string // see gateway.Trino.PathKey
 }
+
+type ctxKey struct{}
 
 // Handler returns the HTTP handler.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "policies": s.RT.Policies.Current().Version()})
-	})
-	(&gateway.Trino{Authz: s.RT.Authz, Resolve: s.RT.Directory.Principal, Audit: s.RT.Audit, Catalogs: s.RT.Config.Trino.Catalogs}).Register(mux)
+	mux.HandleFunc("GET /healthz", s.health)
+	mux.HandleFunc("GET /readyz", s.ready)
+	(&gateway.Trino{
+		Authz: s.RT.Authz, Users: s.RT.Directory.User, Agents: s.RT.Directory.Agent, Audit: s.RT.Audit,
+		Catalogs: s.RT.Config.Trino.Catalogs, PathKey: s.OPAPathKey, ServiceUsers: serviceUsers(s.RT.Config),
+	}).Register(mux)
 
 	mux.HandleFunc("POST /v1/decisions", s.admin(s.decision))
 	mux.HandleFunc("GET /v1/credentials/check", s.admin(s.credentials))
 	mux.HandleFunc("POST /v1/policies/validate", s.admin(s.validatePolicies))
 	mux.HandleFunc("POST /v1/policies/reload", s.admin(s.reloadPolicies))
 	mux.HandleFunc("POST /v1/identity/sync", s.admin(s.sync))
+	mux.HandleFunc("POST /v1/catalog/discover", s.admin(s.discover))
 	mux.HandleFunc("POST /v1/tokens", s.admin(s.issueToken))
 
 	mux.HandleFunc("GET /v1/audit", s.security(s.queryAudit))
@@ -47,7 +62,20 @@ func (s *Server) Handler() http.Handler {
 	}
 	mux.HandleFunc("GET /v1/reviews", s.security(s.listReviews))
 	mux.HandleFunc("POST /v1/reviews/{id}/approve", s.security(s.approveReview))
-	return mux
+	mux.HandleFunc("POST /v1/objects/class", s.user(s.setClass))
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func serviceUsers(c *config.Config) []string {
+	if c.Trino.ServiceUser == "" {
+		return nil
+	}
+	return []string{c.Trino.ServiceUser}
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -56,10 +84,25 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func fail(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+func readJSON(w http.ResponseWriter, r *http.Request, limit int64, out any) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(out); err != nil {
+		fail(w, http.StatusBadRequest, "request body must be a JSON object with the documented fields")
+		return false
+	}
+	return true
+}
+
 func bearer(r *http.Request) string {
+	const prefix = "Bearer "
 	h := r.Header.Get("Authorization")
-	if strings.HasPrefix(h, "Bearer ") {
-		return strings.TrimPrefix(h, "Bearer ")
+	if strings.HasPrefix(h, prefix) {
+		return strings.TrimPrefix(h, prefix)
 	}
 	return ""
 }
@@ -72,31 +115,98 @@ func (s *Server) isAdmin(r *http.Request) bool {
 func (s *Server) admin(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.isAdmin(r) {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin token required"})
+			w.Header().Set("WWW-Authenticate", `Bearer realm="ostrog"`)
+			fail(w, http.StatusUnauthorized, "admin token required")
 			return
 		}
 		h(w, r)
 	}
 }
 
-type ctxKey struct{}
-
-// security allows the admin token or a token of a member of the security group.
-func (s *Server) security(h http.HandlerFunc) http.HandlerFunc {
+// user requires the token of an active user.
+func (s *Server) user(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.isAdmin(r) {
-			h(w, r)
-			return
-		}
 		p, err := s.RT.Directory.Authenticate(bearer(r))
-		if err != nil || !p.InGroup(s.RT.Objects.SecurityGroup()) {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "security role required"})
+		if err != nil || p.Kind != model.KindUser {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="ostrog"`)
+			fail(w, http.StatusUnauthorized, "user token required")
 			return
 		}
-		h(w, r.WithContext(withPrincipal(r, p)))
+		h(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, p)))
 	}
 }
 
+// security requires the token of a user in the security group. The admin token is
+// not enough: only the security role reads the audit log.
+func (s *Server) security(h http.HandlerFunc) http.HandlerFunc {
+	return s.user(func(w http.ResponseWriter, r *http.Request) {
+		if !principalFrom(r).InGroup(s.RT.Objects.SecurityGroup()) {
+			fail(w, http.StatusForbidden, "security role required")
+			return
+		}
+		h(w, r)
+	})
+}
+
+func principalFrom(r *http.Request) model.Principal {
+	p, _ := r.Context().Value(ctxKey{}).(model.Principal)
+	return p
+}
+
+// audited writes an audit record and reports whether it was written.
+// Callers refuse the request when it was not.
+func (s *Server) audited(w http.ResponseWriter, r *http.Request, rec audit.Record) bool {
+	if err := s.RT.Audit.Write(r.Context(), rec); err != nil {
+		slog.Error("audit write failed; refusing", "action", rec.Action, "err", err)
+		fail(w, http.StatusServiceUnavailable, "the audit log is unavailable; the request was refused")
+		return false
+	}
+	return true
+}
+
+func details(v any) json.RawMessage {
+	b, _ := json.Marshal(v)
+	return b
+}
+
+func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// ready reports whether the service can do its job: the audit log answers and a
+// policy set is loaded.
+func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if _, err := s.RT.Audit.Query(ctx, audit.Filter{Limit: 1}); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "audit log unavailable"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "policies": s.RT.Policies.Current().Version(), "objects": s.RT.Objects.Len()})
+}
+
+func (s *Server) resolvePair(principal, onBehalfOf string) (model.Principal, error) {
+	p, err := s.RT.Directory.Resolve(principal)
+	if err != nil {
+		return model.Principal{}, err
+	}
+	if onBehalfOf != "" {
+		if p.Kind != model.KindServicePrincipal {
+			return model.Principal{}, errors.New("only a service principal acts on behalf of a user")
+		}
+		u, err := s.RT.Directory.Resolve(onBehalfOf)
+		if err != nil {
+			return model.Principal{}, err
+		}
+		if u.Kind != model.KindUser {
+			return model.Principal{}, errors.New("on_behalf_of must be a user")
+		}
+		p.OnBehalfOf = &u
+	}
+	return p, nil
+}
+
+// decision explains what a principal would get, without reading anything.
 func (s *Server) decision(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Principal  string   `json:"principal"`
@@ -104,22 +214,13 @@ func (s *Server) decision(w http.ResponseWriter, r *http.Request) {
 		Object     string   `json:"object"`
 		Columns    []string `json:"columns"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if !readJSON(w, r, 1<<20, &req) {
 		return
 	}
-	p, err := s.RT.Directory.Principal(req.Principal)
+	p, err := s.resolvePair(req.Principal, req.OnBehalfOf)
 	if err != nil {
 		writeJSON(w, http.StatusOK, policy.Decision{Reason: err.Error()})
 		return
-	}
-	if req.OnBehalfOf != "" {
-		u, err := s.RT.Directory.Principal(req.OnBehalfOf)
-		if err != nil {
-			writeJSON(w, http.StatusOK, policy.Decision{Reason: err.Error()})
-			return
-		}
-		p.OnBehalfOf = &u
 	}
 	_, d := s.RT.Authz.Read(p, req.Object, req.Columns)
 	writeJSON(w, http.StatusOK, d)
@@ -131,9 +232,9 @@ func (s *Server) credentials(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) validatePolicies(w http.ResponseWriter, r *http.Request) {
-	src, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	src, err := io.ReadAll(http.MaxBytesReader(w, r.Body, policy.MaxSourceBytes))
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		fail(w, http.StatusRequestEntityTooLarge, "policy document is too large")
 		return
 	}
 	set, err := policy.Parse(src, s.RT.Objects.Classes())
@@ -141,11 +242,11 @@ func (s *Server) validatePolicies(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"valid": false, "error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"valid": true, "version": set.Version()})
+	writeJSON(w, http.StatusOK, map[string]any{"valid": true, "version": set.Version(), "policies": len(set.Policies())})
 }
 
-func (s *Server) reloadPolicies(w http.ResponseWriter, r *http.Request) {
-	set, err := s.RT.ReloadPolicies()
+func (s *Server) reloadPolicies(w http.ResponseWriter, _ *http.Request) {
+	set, err := s.RT.ReloadPolicies() // writes its own audit record, for both outcomes
 	if err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"applied": false, "error": err.Error(), "active": s.RT.Policies.Current().Version()})
 		return
@@ -154,29 +255,48 @@ func (s *Server) reloadPolicies(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) sync(w http.ResponseWriter, r *http.Request) {
-	if err := s.RT.SyncDirectory(r.Context()); err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+	force := r.URL.Query().Get("force") == "true"
+	if !s.audited(w, r, audit.Record{Actor: "admin", Action: "identity.sync_requested", Details: details(map[string]bool{"force": force})}) {
 		return
 	}
-	runs := s.RT.Directory.Runs()
-	writeJSON(w, http.StatusOK, runs[len(runs)-1])
+	res, err := s.RT.SyncDirectory(r.Context(), force)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "run": res})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) discover(w http.ResponseWriter, r *http.Request) {
+	res, err := s.RT.Discover(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "run": res})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) issueToken(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Principal string `json:"principal"`
+		Principal string `json:"principal"` // typed: user:ID or sp:ID
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if !readJSON(w, r, 1<<16, &req) {
 		return
 	}
-	tok, err := s.RT.Directory.IssueToken(req.Principal)
+	if _, err := s.RT.Directory.Resolve(req.Principal); err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// The record comes first: a token that is not on record is never handed out.
+	if !s.audited(w, r, audit.Record{Actor: "admin", Action: "token.issue", Object: req.Principal, Decision: "allow"}) {
+		return
+	}
+	tok, exp, err := s.RT.Directory.IssueToken(req.Principal)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	_ = s.RT.Audit.Must(audit.Record{Actor: "admin", Action: "token.issue", Object: req.Principal})
-	writeJSON(w, http.StatusCreated, map[string]string{"token": tok})
+	writeJSON(w, http.StatusCreated, map[string]any{"token": tok, "expires": exp.UTC().Format(time.RFC3339)})
 }
 
 func parseTime(v string) (time.Time, error) {
@@ -190,62 +310,103 @@ func (s *Server) queryAudit(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	from, err1 := parseTime(q.Get("from"))
 	to, err2 := parseTime(q.Get("to"))
-	if err := errors.Join(err1, err2); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "from and to must be RFC 3339 times"})
+	if errors.Join(err1, err2) != nil {
+		fail(w, http.StatusBadRequest, "from and to must be RFC 3339 times")
 		return
 	}
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	if limit <= 0 || limit > 10000 {
-		limit = 1000
+	limit := 0
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			fail(w, http.StatusBadRequest, "limit must be a positive number")
+			return
+		}
+		limit = n
 	}
-	recs, err := s.RT.Audit.Query(r.Context(), audit.Filter{Actor: q.Get("actor"), OnBehalfOf: q.Get("on_behalf_of"), Object: q.Get("object"),
-		Action: q.Get("action"), Decision: q.Get("decision"), From: from, To: to, Limit: limit})
+	f := audit.Filter{Actor: q.Get("actor"), OnBehalfOf: q.Get("on_behalf_of"), Object: q.Get("object"), Action: q.Get("action"),
+		Decision: q.Get("decision"), RequestID: q.Get("request_id"), From: from, To: to, Limit: limit}
+	// Reading the audit log is itself on record.
+	if !s.audited(w, r, audit.Record{Actor: principalFrom(r).Ref(), Action: "audit.query", Decision: "allow", Details: details(map[string]string{"query": clip(r.URL.RawQuery, 1000)})}) {
+		return
+	}
+	recs, err := s.RT.Audit.Query(r.Context(), f)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		fail(w, http.StatusInternalServerError, "audit query failed")
 		return
+	}
+	if recs == nil {
+		recs = []audit.Record{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"records": recs})
 }
 
-func (s *Server) verifyAudit(w http.ResponseWriter, r *http.Request) {
-	seq, err := s.RT.Audit.Verify(r.Context())
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
+func clip(v string, n int) string {
+	if len(v) > n {
+		return v[:n]
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"intact": seq == 0, "first_broken_seq": seq})
+	return v
 }
 
+func (s *Server) verifyAudit(w http.ResponseWriter, r *http.Request) {
+	res, err := s.RT.Audit.Verify(r.Context())
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "audit verification failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"intact": res.FirstBroken == 0, "first_broken_seq": res.FirstBroken, "head": res.Head})
+}
+
+// auditChangeAttempt refuses every attempt to change the log and records the attempt.
 func (s *Server) auditChangeAttempt(w http.ResponseWriter, r *http.Request) {
 	actor := "anonymous"
 	if p, err := s.RT.Directory.Authenticate(bearer(r)); err == nil {
-		actor = p.ID
+		actor = p.Ref()
 	} else if s.isAdmin(r) {
 		actor = "admin"
 	}
-	d, _ := json.Marshal(map[string]string{"method": r.Method, "path": r.URL.Path, "remote": r.RemoteAddr})
-	_ = s.RT.Audit.Must(audit.Record{Actor: actor, Action: "audit.modify_attempt", Decision: "deny", Details: d})
-	writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "the audit log is append-only"})
+	rec := audit.Record{Actor: actor, Action: "audit.modify_attempt", Decision: "deny",
+		Details: details(map[string]string{"method": r.Method, "path": clip(r.URL.Path, 200), "remote": r.RemoteAddr})}
+	if err := s.RT.Audit.Write(r.Context(), rec); err != nil {
+		slog.Error("audit write failed", "action", rec.Action, "err", err)
+	}
+	fail(w, http.StatusMethodNotAllowed, "the audit log is append-only")
 }
 
-func (s *Server) listReviews(w http.ResponseWriter, r *http.Request) {
+func (s *Server) listReviews(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"reviews": s.RT.Objects.Reviews()})
 }
 
 func (s *Server) approveReview(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad review id"})
+		fail(w, http.StatusBadRequest, "bad review id")
 		return
 	}
-	p, ok := principalFrom(r)
-	if !ok {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "approve with a security user's token, not the admin token"})
-		return
-	}
-	if err := s.RT.Objects.Approve(p, id); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if err := s.RT.Objects.Approve(principalFrom(r), id); err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"approved": id})
+}
+
+func (s *Server) setClass(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Object string `json:"object"`
+		Class  string `json:"class"`
+	}
+	if !readJSON(w, r, 1<<16, &req) {
+		return
+	}
+	rv, err := s.RT.Authz.SetClass(principalFrom(r), req.Object, req.Class)
+	switch {
+	case errors.Is(err, authz.ErrForbidden):
+		// The same answer for a missing object and for a missing privilege.
+		fail(w, http.StatusForbidden, "you need MODIFY on this object")
+	case err != nil:
+		fail(w, http.StatusBadRequest, err.Error())
+	case rv != nil:
+		writeJSON(w, http.StatusAccepted, map[string]any{"applied": false, "review": rv})
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"applied": true})
+	}
 }

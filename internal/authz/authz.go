@@ -2,6 +2,8 @@
 package authz
 
 import (
+	"errors"
+
 	"github.com/sanyaden/ostrog/internal/grants"
 	"github.com/sanyaden/ostrog/internal/model"
 	"github.com/sanyaden/ostrog/internal/policy"
@@ -14,7 +16,7 @@ type Authorizer struct {
 	Objects  *tags.Registry
 	Policies *policy.Store
 	// GatewayOnlyClass: objects at or above this class are readable only through the gateway.
-	// Empty means only filtered or masked objects are gateway-only.
+	// Empty means only objects that a policy applies to are gateway-only.
 	GatewayOnlyClass string
 }
 
@@ -25,7 +27,9 @@ func actors(p model.Principal) []model.Principal {
 	agent.OnBehalfOf = nil
 	out := []model.Principal{agent}
 	if p.OnBehalfOf != nil {
-		out = append(out, *p.OnBehalfOf)
+		user := *p.OnBehalfOf
+		user.OnBehalfOf = nil
+		out = append(out, user)
 	}
 	return out
 }
@@ -39,7 +43,7 @@ func (a *Authorizer) Read(p model.Principal, name string, columns []string) (mod
 	}
 	for _, x := range actors(p) {
 		if !a.Grants.CanRead(x, name) {
-			return res, policy.Decision{Reason: x.ID + " has no SELECT on " + name}
+			return res, policy.Decision{Reason: x.Ref() + " has no SELECT on " + name}
 		}
 	}
 	return res, a.Policies.Current().Decide(p, res, columns)
@@ -53,27 +57,73 @@ func (a *Authorizer) Browse(p model.Principal, name string) (model.Resource, boo
 	}
 	for _, x := range actors(p) {
 		if !a.Grants.CanBrowse(x, name) {
-			return res, false
+			return model.Resource{}, false
 		}
 	}
 	return res, true
 }
 
-// MayVendCredentials reports whether storage credentials may be handed out for the object.
-// Unregistered objects are refused, so a forgotten registration fails closed.
-func (a *Authorizer) MayVendCredentials(name string) (bool, string) {
+// BrowseSchema reports whether p may see at least one object in catalog.schema,
+// or holds a privilege on the schema itself.
+func (a *Authorizer) BrowseSchema(p model.Principal, schema string) bool {
+	all := true
+	for _, x := range actors(p) {
+		if !a.Grants.CanBrowse(x, schema) {
+			all = false
+		}
+	}
+	if all {
+		return true
+	}
+	for _, res := range a.Objects.List() {
+		c, s, _ := model.SplitName(res.Name)
+		if c+"."+s != schema {
+			continue
+		}
+		if _, ok := a.Browse(p, res.Name); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// GatewayOnly reports whether the object must be read through the gateway, and why.
+// Unregistered objects are gateway-only, so a forgotten registration fails closed.
+func (a *Authorizer) GatewayOnly(name string) (bool, string) {
 	res, ok := a.Objects.Get(name)
 	if !ok {
-		return false, "object is not registered with ostrog"
+		return true, "object is not registered with ostrog"
 	}
 	if a.GatewayOnlyClass != "" {
 		l := a.Objects.Classes()
 		if l.Rank(res.DataClass) >= l.Rank(a.GatewayOnlyClass) {
-			return false, "data class " + res.DataClass + " is readable only through the gateway"
+			return true, "data class " + res.DataClass + " is readable only through the gateway"
 		}
 	}
 	if prot, why := a.Policies.Current().Protected(res); prot {
-		return false, why + " applies; read through the gateway"
+		return true, why + " applies; read through the gateway"
 	}
-	return true, ""
+	return false, ""
+}
+
+// MayVendCredentials reports whether storage credentials may be handed out for the object.
+func (a *Authorizer) MayVendCredentials(name string) (bool, string) {
+	only, why := a.GatewayOnly(name)
+	return !only, why
+}
+
+// ErrForbidden is returned when the caller lacks the privilege for a change.
+var ErrForbidden = errors.New("forbidden")
+
+// SetClass changes an object's data class on behalf of p, who must hold MODIFY on it
+// (or own it). Raising applies at once; lowering opens a review unless p is in the
+// security group. An agent may not change classes.
+func (a *Authorizer) SetClass(p model.Principal, name, class string) (*tags.Review, error) {
+	if p.Kind != model.KindUser || p.OnBehalfOf != nil {
+		return nil, ErrForbidden
+	}
+	if _, ok := a.Objects.Get(name); !ok || !a.Grants.Has(p, grants.Modify, name) {
+		return nil, ErrForbidden
+	}
+	return a.Objects.SetClass(p, name, class)
 }

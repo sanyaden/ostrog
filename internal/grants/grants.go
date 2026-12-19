@@ -14,6 +14,8 @@ import (
 // Privilege is a grantable right.
 type Privilege string
 
+// Privileges. USE_CATALOG, USE_SCHEMA, SELECT, MODIFY and the CREATE privileges exist
+// upstream; BROWSE and MANAGE are added by Ostrog.
 const (
 	UseCatalog     Privilege = "USE_CATALOG"
 	UseSchema      Privilege = "USE_SCHEMA"
@@ -41,8 +43,9 @@ func Valid(p Privilege) bool {
 	return false
 }
 
-// GranteeCheck validates that a principal id may receive grants (see identity.Directory.CanReceiveGrant).
-type GranteeCheck func(id string) error
+// GranteeCheck validates that a typed principal reference may receive grants
+// (see identity.Directory.CanReceiveGrant).
+type GranteeCheck func(ref string) error
 
 // Event is a change the audit log should record.
 type Event struct {
@@ -52,19 +55,24 @@ type Event struct {
 // ErrForbidden is returned when the caller lacks the right to change grants or ownership.
 var ErrForbidden = errors.New("forbidden")
 
-// Store holds grants and owners. Securables are three-part names or their prefixes.
+// Store holds grants and owners. Securables are three-part names or their prefixes;
+// grantees and owners are typed references such as "user:alice" or "group:staff".
 type Store struct {
 	mu      sync.RWMutex
 	grants  map[string]map[string]map[Privilege]bool // securable -> grantee -> privileges
-	owners  map[string]string                        // securable -> owner id
+	owners  map[string]string                        // securable -> owner reference
 	check   GranteeCheck
 	onEvent func(Event)
 }
 
-// NewStore returns an empty store. check and onEvent may be nil.
+// NewStore returns an empty store. check and onEvent may be nil; a nil check
+// still requires well-formed typed references.
 func NewStore(check GranteeCheck, onEvent func(Event)) *Store {
 	if check == nil {
-		check = func(string) error { return nil }
+		check = func(ref string) error {
+			_, err := model.ParseRef(ref)
+			return err
+		}
 	}
 	if onEvent == nil {
 		onEvent = func(Event) {}
@@ -72,14 +80,14 @@ func NewStore(check GranteeCheck, onEvent func(Event)) *Store {
 	return &Store{grants: map[string]map[string]map[Privilege]bool{}, owners: map[string]string{}, check: check, onEvent: onEvent}
 }
 
-// SetOwner records the owner of a securable at creation time.
-func (s *Store) SetOwner(securable, owner string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.owners[securable] = owner
+func checkSecurable(name string) error {
+	if !model.ValidName(name, 1, 3) {
+		return fmt.Errorf("invalid securable name %q", name)
+	}
+	return nil
 }
 
-// Owner returns the owner of a securable.
+// Owner returns the owner reference of a securable.
 func (s *Store) Owner(securable string) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -95,7 +103,7 @@ func (s *Store) IsOwner(p model.Principal, securable string) bool {
 
 func (s *Store) isOwnerLocked(p model.Principal, securable string) bool {
 	for _, a := range model.Ancestors(securable) {
-		if p.Matches(s.owners[a]) {
+		if o := s.owners[a]; o != "" && p.Matches(o) {
 			return true
 		}
 	}
@@ -116,7 +124,7 @@ func (s *Store) hasLocked(p model.Principal, priv Privilege, securable string) b
 	}
 	for _, a := range model.Ancestors(securable) {
 		for grantee, privs := range s.grants[a] {
-			if p.Matches(grantee) && privs[priv] {
+			if privs[priv] && p.Matches(grantee) {
 				return true
 			}
 		}
@@ -126,7 +134,9 @@ func (s *Store) hasLocked(p model.Principal, priv Privilege, securable string) b
 
 // CanBrowse reports whether p may see the securable's metadata.
 func (s *Store) CanBrowse(p model.Principal, securable string) bool {
-	return s.Has(p, Browse, securable) || s.Has(p, Select, securable)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.hasLocked(p, Browse, securable) || s.hasLocked(p, Select, securable)
 }
 
 // CanRead reports whether p may read the securable's data. Policies apply on top.
@@ -134,18 +144,9 @@ func (s *Store) CanRead(p model.Principal, securable string) bool {
 	return s.Has(p, Select, securable)
 }
 
-func (s *Store) mayManageLocked(by model.Principal, securable string) bool {
-	if s.isOwnerLocked(by, securable) {
-		return true
-	}
-	for _, a := range model.Ancestors(securable) {
-		for grantee, privs := range s.grants[a] {
-			if by.Matches(grantee) && privs[Manage] {
-				return true
-			}
-		}
-	}
-	return false
+// MayManage reports whether p owns the securable (or an ancestor) or holds MANAGE on it.
+func (s *Store) MayManage(p model.Principal, securable string) bool {
+	return s.Has(p, Manage, securable)
 }
 
 // Grant gives priv on securable to grantee. The caller must own the securable
@@ -154,14 +155,23 @@ func (s *Store) Grant(by model.Principal, securable, grantee string, priv Privil
 	if !Valid(priv) {
 		return fmt.Errorf("unknown privilege %q", priv)
 	}
+	if err := checkSecurable(securable); err != nil {
+		return err
+	}
 	if err := s.check(grantee); err != nil {
 		return fmt.Errorf("grantee %q: %w", grantee, err)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.mayManageLocked(by, securable) {
+	if !s.hasLocked(by, Manage, securable) {
 		return ErrForbidden
 	}
+	s.setLocked(securable, grantee, priv)
+	s.onEvent(Event{Action: "grant.create", Actor: by.Ref(), Object: securable, Detail: grantee + " " + string(priv)})
+	return nil
+}
+
+func (s *Store) setLocked(securable, grantee string, priv Privilege) {
 	if s.grants[securable] == nil {
 		s.grants[securable] = map[string]map[Privilege]bool{}
 	}
@@ -169,43 +179,51 @@ func (s *Store) Grant(by model.Principal, securable, grantee string, priv Privil
 		s.grants[securable][grantee] = map[Privilege]bool{}
 	}
 	s.grants[securable][grantee][priv] = true
-	s.onEvent(Event{Action: "grant.create", Actor: by.ID, Object: securable, Detail: grantee + " " + string(priv)})
-	return nil
 }
 
 // Revoke removes priv on securable from grantee.
 func (s *Store) Revoke(by model.Principal, securable, grantee string, priv Privilege) error {
+	if !Valid(priv) {
+		return fmt.Errorf("unknown privilege %q", priv)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.mayManageLocked(by, securable) {
+	if !s.hasLocked(by, Manage, securable) {
 		return ErrForbidden
 	}
-	delete(s.grants[securable][grantee], priv)
-	s.onEvent(Event{Action: "grant.revoke", Actor: by.ID, Object: securable, Detail: grantee + " " + string(priv)})
+	if privs := s.grants[securable][grantee]; privs != nil {
+		delete(privs, priv)
+		if len(privs) == 0 {
+			delete(s.grants[securable], grantee)
+		}
+	}
+	s.onEvent(Event{Action: "grant.revoke", Actor: by.Ref(), Object: securable, Detail: grantee + " " + string(priv)})
 	return nil
 }
 
 // TransferOwnership moves ownership of securable to newOwner. The caller must
 // own it, or hold MANAGE on its parent.
 func (s *Store) TransferOwnership(by model.Principal, securable, newOwner string) error {
+	if err := checkSecurable(securable); err != nil {
+		return err
+	}
 	if err := s.check(newOwner); err != nil {
 		return fmt.Errorf("new owner %q: %w", newOwner, err)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	allowed := by.Matches(s.owners[securable])
+	old := s.owners[securable]
+	allowed := old != "" && by.Matches(old)
 	if !allowed {
-		anc := model.Ancestors(securable)
-		if len(anc) > 1 && s.mayManageLocked(by, anc[1]) {
+		if anc := model.Ancestors(securable); len(anc) > 1 && s.hasLocked(by, Manage, anc[1]) {
 			allowed = true
 		}
 	}
 	if !allowed {
 		return ErrForbidden
 	}
-	old := s.owners[securable]
 	s.owners[securable] = newOwner
-	s.onEvent(Event{Action: "ownership.transfer", Actor: by.ID, Object: securable, Detail: old + " -> " + newOwner})
+	s.onEvent(Event{Action: "ownership.transfer", Actor: by.Ref(), Object: securable, Detail: old + " -> " + newOwner})
 	return nil
 }
 
@@ -225,22 +243,40 @@ func (s *Store) Grants(securable string) map[string][]Privilege {
 	return out
 }
 
+// SeedGrant is one grant in a seed file.
+type SeedGrant struct {
+	Securable  string      `json:"securable" yaml:"securable"`
+	Grantee    string      `json:"grantee" yaml:"grantee"`
+	Privileges []Privilege `json:"privileges" yaml:"privileges"`
+}
+
 // Seed is grants-as-code: owners and grants loaded from configuration at startup.
 type Seed struct {
 	Owners map[string]string `json:"owners" yaml:"owners"`
-	Grants []struct {
-		Securable  string      `json:"securable" yaml:"securable"`
-		Grantee    string      `json:"grantee" yaml:"grantee"`
-		Privileges []Privilege `json:"privileges" yaml:"privileges"`
-	} `json:"grants" yaml:"grants"`
+	Grants []SeedGrant       `json:"grants" yaml:"grants"`
 }
 
-// Load applies a seed. Grantees are still checked; manage rights are not, because the
-// seed is reviewed as code before it is deployed.
+// Load applies a seed, all of it or none of it. Names, grantees, owners and privileges
+// are checked; manage rights are not, because the seed is reviewed as code before it
+// is deployed.
 func (s *Store) Load(seed Seed) error {
+	for sec, o := range seed.Owners {
+		if err := checkSecurable(sec); err != nil {
+			return err
+		}
+		if err := s.check(o); err != nil {
+			return fmt.Errorf("owner %q of %s: %w", o, sec, err)
+		}
+	}
 	for _, g := range seed.Grants {
+		if err := checkSecurable(g.Securable); err != nil {
+			return err
+		}
 		if err := s.check(g.Grantee); err != nil {
 			return fmt.Errorf("grantee %q: %w", g.Grantee, err)
+		}
+		if len(g.Privileges) == 0 {
+			return fmt.Errorf("grant on %s to %s lists no privileges", g.Securable, g.Grantee)
 		}
 		for _, p := range g.Privileges {
 			if !Valid(p) {
@@ -254,14 +290,8 @@ func (s *Store) Load(seed Seed) error {
 		s.owners[sec] = o
 	}
 	for _, g := range seed.Grants {
-		if s.grants[g.Securable] == nil {
-			s.grants[g.Securable] = map[string]map[Privilege]bool{}
-		}
-		if s.grants[g.Securable][g.Grantee] == nil {
-			s.grants[g.Securable][g.Grantee] = map[Privilege]bool{}
-		}
 		for _, p := range g.Privileges {
-			s.grants[g.Securable][g.Grantee][p] = true
+			s.setLocked(g.Securable, g.Grantee, p)
 		}
 	}
 	return nil

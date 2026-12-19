@@ -5,37 +5,92 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/sanyaden/ostrog/internal/audit"
 	"github.com/sanyaden/ostrog/internal/authz"
+	"github.com/sanyaden/ostrog/internal/catalog"
 	"github.com/sanyaden/ostrog/internal/connectors"
 	"github.com/sanyaden/ostrog/internal/grants"
 	"github.com/sanyaden/ostrog/internal/identity"
+	"github.com/sanyaden/ostrog/internal/mcpserver"
 	"github.com/sanyaden/ostrog/internal/model"
 	"github.com/sanyaden/ostrog/internal/policy"
 	"github.com/sanyaden/ostrog/internal/tags"
 )
 
+// Duration is a time.Duration written as text ("15m", "1h").
+type Duration time.Duration
+
+// UnmarshalYAML implements yaml.Unmarshaler.
+func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
+	v, err := time.ParseDuration(n.Value)
+	if err != nil || v < 0 {
+		return fmt.Errorf("line %d: %q is not a duration such as 15m or 1h", n.Line, n.Value)
+	}
+	*d = Duration(v)
+	return nil
+}
+
+// Agent is the MCP configuration of one service principal.
+type Agent struct {
+	Tools []string `yaml:"tools"`
+}
+
 // Config is the main configuration file. Paths are relative to the file.
+// Secrets are never written here: each *_env field names an environment variable.
 type Config struct {
 	Listen      string `yaml:"listen"`       // API and Trino OPA endpoints
 	GuardListen string `yaml:"guard_listen"` // credential guard in front of Unity Catalog
 	MCPListen   string `yaml:"mcp_listen"`   // MCP over streamable HTTP
 	AuditDB     string `yaml:"audit_db"`
 
+	// TLS, when set, serves every listener over HTTPS.
+	TLS struct {
+		CertFile string `yaml:"cert_file"`
+		KeyFile  string `yaml:"key_file"`
+	} `yaml:"tls"`
+
 	UnityCatalog struct {
 		URL      string `yaml:"url"`
 		TokenEnv string `yaml:"token_env"`
+		// DiscoverCatalogs lists the catalogs whose tables are registered automatically.
+		DiscoverCatalogs []string `yaml:"discover_catalogs"`
+		DiscoverInterval Duration `yaml:"discover_interval"`
 	} `yaml:"unity_catalog"`
+
 	Trino struct {
 		URL      string            `yaml:"url"`
 		Catalogs map[string]string `yaml:"catalogs"`
+		// ServiceUser is the identity ostrog uses towards Trino; Trino must authenticate it
+		// and ostrog lets only this identity run queries as a user.
+		ServiceUser string `yaml:"service_user"`
+		PasswordEnv string `yaml:"password_env"`
+		// OPAPathKeyEnv names a variable holding a key that must be part of the OPA endpoint path.
+		OPAPathKeyEnv string `yaml:"opa_path_key_env"`
 	} `yaml:"trino"`
+
+	Identity struct {
+		Provider string `yaml:"provider"` // "file" (default) or "scim"
+		SCIM     struct {
+			URL             string `yaml:"url"`
+			TokenEnv        string `yaml:"token_env"`
+			UserIDAttribute string `yaml:"user_id_attribute"`
+		} `yaml:"scim"`
+		SyncInterval Duration `yaml:"sync_interval"`
+		TokenTTL     Duration `yaml:"token_ttl"`
+	} `yaml:"identity"`
 
 	AdminTokenEnv        string `yaml:"admin_token_env"`
 	GatewayOnlyClass     string `yaml:"gateway_only_class"`
@@ -50,9 +105,9 @@ type Config struct {
 		Connectors string `yaml:"connectors"`
 	} `yaml:"files"`
 
-	Agents map[string]struct {
-		Tools []string `yaml:"tools"`
-	} `yaml:"agents"`
+	// Agents lists the MCP tools of each service principal. An agent that is not
+	// listed gets no tools.
+	Agents map[string]Agent `yaml:"agents"`
 
 	dir string
 }
@@ -63,7 +118,10 @@ type DirectoryFile struct {
 	ServicePrincipals []identity.ServicePrincipal `yaml:"service_principals"`
 }
 
-// Load reads the configuration file.
+// MinSecretLength is the shortest admin token or OPA path key that is accepted.
+const MinSecretLength = 24
+
+// Load reads and validates the configuration file.
 func Load(path string) (*Config, error) {
 	var c Config
 	if err := readYAML(path, &c); err != nil {
@@ -76,19 +134,104 @@ func Load(path string) (*Config, error) {
 	if c.AuditDB == "" {
 		c.AuditDB = "ostrog-audit.db"
 	}
-	return &c, nil
+	return &c, c.validate()
+}
+
+func (c *Config) validate() error {
+	var errs []error
+	fail := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+	if (c.TLS.CertFile == "") != (c.TLS.KeyFile == "") {
+		fail("tls: cert_file and key_file must be set together")
+	}
+	for name, raw := range map[string]string{"unity_catalog.url": c.UnityCatalog.URL, "trino.url": c.Trino.URL, "identity.scim.url": c.Identity.SCIM.URL} {
+		if raw == "" {
+			continue
+		}
+		if u, err := url.Parse(raw); err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			fail("%s: %q is not an http or https URL", name, raw)
+		}
+	}
+	if c.GuardListen != "" && c.UnityCatalog.URL == "" {
+		fail("guard_listen needs unity_catalog.url")
+	}
+	if len(c.UnityCatalog.DiscoverCatalogs) > 0 && c.UnityCatalog.URL == "" {
+		fail("unity_catalog.discover_catalogs needs unity_catalog.url")
+	}
+	for _, cat := range c.UnityCatalog.DiscoverCatalogs {
+		if !model.ValidName(cat, 1, 1) {
+			fail("unity_catalog.discover_catalogs: invalid catalog %q", cat)
+		}
+	}
+	for tc, uc := range c.Trino.Catalogs {
+		if !model.ValidName(tc, 1, 1) || !model.ValidName(uc, 1, 1) {
+			fail("trino.catalogs: invalid mapping %q: %q", tc, uc)
+		}
+	}
+	if c.Trino.ServiceUser != "" && !model.ValidID(c.Trino.ServiceUser) {
+		fail("trino.service_user: invalid id %q", c.Trino.ServiceUser)
+	}
+	if (c.Trino.ServiceUser == "") != (c.Trino.PasswordEnv == "") {
+		fail("trino: service_user and password_env must be set together")
+	}
+	switch c.Identity.Provider {
+	case "", "file":
+		if c.Identity.SCIM.URL != "" {
+			fail("identity.scim is set but identity.provider is not \"scim\"")
+		}
+	case "scim":
+		if c.Identity.SCIM.URL == "" {
+			fail("identity.provider scim needs identity.scim.url")
+		}
+		switch c.Identity.SCIM.UserIDAttribute {
+		case "", "userName", "id", "externalId":
+		default:
+			fail("identity.scim.user_id_attribute must be userName, id or externalId")
+		}
+	default:
+		fail("identity.provider must be \"file\" or \"scim\", got %q", c.Identity.Provider)
+	}
+	if ttl := time.Duration(c.Identity.TokenTTL); ttl > identity.MaxTokenTTL {
+		fail("identity.token_ttl must be at most %s", identity.MaxTokenTTL)
+	}
+	for id, a := range c.Agents {
+		if !model.ValidID(id) {
+			fail("agents: invalid id %q", id)
+		}
+		for _, t := range a.Tools {
+			if !mcpserver.KnownTool(t) {
+				fail("agents.%s: unknown tool %q", id, t)
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Path resolves a path relative to the config file.
 func (c *Config) Path(p string) string {
-	if p == "" || filepath.IsAbs(p) {
+	if p == "" || filepath.IsAbs(p) || p == ":memory:" {
 		return p
 	}
 	return filepath.Join(c.dir, p)
 }
 
+// Secret reads the secret named by an *_env field. An unset variable is an error
+// when the field is set, so a missing secret never silently disables protection.
+func Secret(field, env string, minLen int) (string, error) {
+	if env == "" {
+		return "", nil
+	}
+	v := os.Getenv(env)
+	if v == "" {
+		return "", fmt.Errorf("%s: environment variable %s is empty", field, env)
+	}
+	if len(v) < minLen {
+		return "", fmt.Errorf("%s: the value of %s must be at least %d characters", field, env, minLen)
+	}
+	return v, nil
+}
+
 func readYAML(path string, out any) error {
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(path) // #nosec G304 -- configuration paths come from the operator
 	if err != nil {
 		return err
 	}
@@ -110,25 +253,42 @@ type Runtime struct {
 	Policies   *policy.Store
 	Connectors *connectors.Registry
 	Authz      *authz.Authorizer
+	Catalog    *catalog.Client // nil when no Unity Catalog is configured
+
+	provider identity.Provider // nil for the file provider
+	syncMu   sync.Mutex
+}
+
+// sys writes a system event to the audit log. A failure is logged loudly: governance
+// changes made while the audit log is down are visible in the service log at least.
+func (rt *Runtime) sys(action, actor, object, detail string) {
+	if actor == "" {
+		actor = "ostrog"
+	}
+	var d []byte
+	if detail != "" {
+		d, _ = json.Marshal(map[string]string{"detail": detail})
+	}
+	if len(object) > 512 {
+		object = object[:512]
+	}
+	if err := rt.Audit.Write(context.Background(), audit.Record{Actor: actor, Action: action, Object: object, Details: d}); err != nil {
+		slog.Error("audit write failed", "action", action, "object", object, "err", err)
+	}
 }
 
 // Build loads every governance file and wires the services. Any invalid file stops startup.
-func (c *Config) Build(ctx context.Context) (*Runtime, error) {
+func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
 	log, err := audit.Open(c.Path(c.AuditDB))
 	if err != nil {
 		return nil, err
 	}
-	sys := func(action, actor, object, detail string) {
-		if actor == "" {
-			actor = "ostrog"
+	defer func() {
+		if err != nil {
+			_ = log.Close()
 		}
-		var d []byte
-		if detail != "" {
-			d, _ = json.Marshal(map[string]string{"detail": detail})
-		}
-		_ = log.Must(audit.Record{Actor: actor, Action: action, Object: object, Details: d})
-	}
-	rt := &Runtime{Config: c, Audit: log}
+	}()
+	rt = &Runtime{Config: c, Audit: log}
 
 	var tcfg tags.Config
 	if c.Files.Tags != "" {
@@ -136,18 +296,31 @@ func (c *Config) Build(ctx context.Context) (*Runtime, error) {
 			return nil, err
 		}
 	}
-	if rt.Objects, err = tags.NewRegistry(tcfg, func(e tags.Event) { sys(e.Action, e.Actor, e.Object, e.Detail) }); err != nil {
-		return nil, err
+	if rt.Objects, err = tags.NewRegistry(tcfg, func(e tags.Event) { rt.sys(e.Action, e.Actor, e.Object, e.Detail) }); err != nil {
+		return nil, fmt.Errorf("tags: %w", err)
+	}
+	if c.GatewayOnlyClass != "" {
+		if err := rt.Objects.Classes().Check(c.GatewayOnlyClass); err != nil {
+			return nil, fmt.Errorf("gateway_only_class: %w", err)
+		}
 	}
 
-	rt.Directory = identity.NewDirectory(func(e identity.Event) { sys(e.Action, "", e.Object, e.Detail) })
-	if c.Files.Directory != "" {
-		if err := rt.SyncDirectory(ctx); err != nil {
+	rt.Directory = identity.NewDirectory(func(e identity.Event) { rt.sys(e.Action, "", e.Object, e.Detail) })
+	rt.Directory.TokenTTL = time.Duration(c.Identity.TokenTTL)
+	if c.Identity.Provider == "scim" {
+		tok, err := Secret("identity.scim.token_env", c.Identity.SCIM.TokenEnv, 1)
+		if err != nil {
+			return nil, err
+		}
+		rt.provider = identity.SCIMProvider{BaseURL: c.Identity.SCIM.URL, Token: tok, UserIDAttribute: c.Identity.SCIM.UserIDAttribute}
+	}
+	if c.Files.Directory != "" || rt.provider != nil {
+		if _, err := rt.SyncDirectory(ctx, false); err != nil {
 			return nil, err
 		}
 	}
 
-	rt.Grants = grants.NewStore(rt.Directory.CanReceiveGrant, func(e grants.Event) { sys(e.Action, e.Actor, e.Object, e.Detail) })
+	rt.Grants = grants.NewStore(rt.Directory.CanReceiveGrant, func(e grants.Event) { rt.sys(e.Action, e.Actor, e.Object, e.Detail) })
 	if c.Files.Grants != "" {
 		var seed grants.Seed
 		if err := readYAML(c.Path(c.Files.Grants), &seed); err != nil {
@@ -179,7 +352,7 @@ func (c *Config) Build(ctx context.Context) (*Runtime, error) {
 		}
 	}
 
-	rt.Connectors = connectors.NewRegistry(rt.Directory, rt.Objects, func(e connectors.Event) { sys(e.Action, e.Actor, e.Object, e.Detail) })
+	rt.Connectors = connectors.NewRegistry(rt.Directory, rt.Objects, func(e connectors.Event) { rt.sys(e.Action, e.Actor, e.Object, e.Detail) })
 	if c.Files.Connectors != "" {
 		var cs struct {
 			Connectors []connectors.Spec `yaml:"connectors"`
@@ -194,48 +367,184 @@ func (c *Config) Build(ctx context.Context) (*Runtime, error) {
 		}
 	}
 
-	if c.GatewayOnlyClass != "" {
-		if err := rt.Objects.Classes().Check(c.GatewayOnlyClass); err != nil {
-			return nil, fmt.Errorf("gateway_only_class: %w", err)
-		}
-	}
 	rt.Authz = &authz.Authorizer{Grants: rt.Grants, Objects: rt.Objects, Policies: rt.Policies, GatewayOnlyClass: c.GatewayOnlyClass}
+
+	if c.UnityCatalog.URL != "" {
+		tok, err := Secret("unity_catalog.token_env", c.UnityCatalog.TokenEnv, 1)
+		if err != nil {
+			return nil, err
+		}
+		rt.Catalog = catalog.New(c.UnityCatalog.URL, tok)
+	}
 	return rt, nil
 }
 
-// SyncDirectory re-reads the directory file and syncs it. Service principals are registered after users.
-func (rt *Runtime) SyncDirectory(ctx context.Context) error {
+// Close releases the runtime's resources.
+func (rt *Runtime) Close() error { return rt.Audit.Close() }
+
+// SyncDirectory syncs users and groups from the identity provider (or the directory file)
+// and then registers the service principals from the directory file.
+func (rt *Runtime) SyncDirectory(ctx context.Context, force bool) (identity.SyncResult, error) {
+	rt.syncMu.Lock()
+	defer rt.syncMu.Unlock()
 	var df DirectoryFile
-	if err := readYAML(rt.Config.Path(rt.Config.Files.Directory), &df); err != nil {
-		return err
+	if rt.Config.Files.Directory != "" {
+		if err := readYAML(rt.Config.Path(rt.Config.Files.Directory), &df); err != nil {
+			return identity.SyncResult{}, err
+		}
 	}
-	res := rt.Directory.Sync(ctx, identity.StaticProvider{Snap: df.Snapshot})
+	var p identity.Provider = identity.StaticProvider{Snap: df.Snapshot}
+	if rt.provider != nil {
+		if len(df.Users) > 0 {
+			return identity.SyncResult{}, errors.New("directory file lists users, but users come from the identity provider; keep only service_principals in the file")
+		}
+		p = rt.provider
+	}
+	sync := rt.Directory.Sync
+	if force {
+		sync = rt.Directory.ForceSync
+	}
+	res := sync(ctx, p)
 	if res.Failed {
-		return fmt.Errorf("directory sync: %s", res.Error)
+		return res, fmt.Errorf("directory sync: %s", res.Error)
 	}
 	for _, sp := range df.ServicePrincipals {
 		if err := rt.Directory.RegisterServicePrincipal(sp); err != nil {
-			return fmt.Errorf("service principal %s: %w", sp.ID, err)
+			return res, fmt.Errorf("service principal %s: %w", sp.ID, err)
 		}
 	}
-	return nil
+	return res, nil
 }
 
 // ReloadPolicies re-reads the policy file. An invalid file leaves the active set in force.
+// Both outcomes are written to the audit log.
 func (rt *Runtime) ReloadPolicies() (*policy.Set, error) {
 	src, err := os.ReadFile(rt.Config.Path(rt.Config.Files.Policies))
 	if err != nil {
 		return nil, err
 	}
-	set, err := rt.Policies.Apply(src)
+	recorded := false
+	set, err := rt.Policies.ApplyIf(src, func(set *policy.Set) error {
+		// The new version goes on record before it takes effect: no audit, no change.
+		recorded = true
+		if werr := rt.Audit.Write(context.Background(), audit.Record{Actor: "ostrog", Action: "policy.apply", Decision: "allow", Object: set.Version()}); werr != nil {
+			return fmt.Errorf("the audit log is unavailable, so the change was not applied: %w", werr)
+		}
+		return nil
+	})
 	if err != nil {
-		d, _ := json.Marshal(map[string]string{"error": err.Error()})
-		_ = rt.Audit.Must(audit.Record{Actor: "ostrog", Action: "policy.apply", Decision: "deny", Details: d})
+		if !recorded {
+			d, _ := json.Marshal(map[string]string{"error": clip(err.Error(), 4000), "active": rt.Policies.Current().Version()})
+			if werr := rt.Audit.Write(context.Background(), audit.Record{Actor: "ostrog", Action: "policy.apply", Decision: "deny", Details: d}); werr != nil {
+				slog.Error("audit write failed", "action", "policy.apply", "err", werr)
+			}
+		}
 		return nil, fmt.Errorf("policies: %w", err)
 	}
-	_ = rt.Audit.Must(audit.Record{Actor: "ostrog", Action: "policy.apply", Decision: "allow", Object: set.Version()})
 	return set, nil
 }
 
-// ToolsFor returns the MCP tools enabled for an agent.
-func (c *Config) ToolsFor(agent string) []string { return c.Agents[agent].Tools }
+func clip(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "…"
+	}
+	return s
+}
+
+// DiscoveryResult reports one discovery run.
+type DiscoveryResult struct {
+	Registered   int      `json:"registered"`
+	Updated      int      `json:"updated"`
+	Unclassified []string `json:"unclassified,omitempty"` // found, but the schema has no default class: still denied
+	Invalid      int      `json:"invalid"`                // names ostrog cannot govern
+}
+
+// Discover registers the tables of the configured catalogs that Unity Catalog knows.
+// A new table takes the default class of its schema; with no default it stays
+// unregistered, which means denied and gateway-only, and is reported. For a table that
+// is registered already, discovery only adds columns that were not known and fills in
+// types; classes, tags and owners are never changed by discovery.
+func (rt *Runtime) Discover(ctx context.Context) (DiscoveryResult, error) {
+	var res DiscoveryResult
+	if rt.Catalog == nil {
+		return res, errors.New("unity catalog is not configured")
+	}
+	for _, cat := range rt.Config.UnityCatalog.DiscoverCatalogs {
+		schemas, err := rt.Catalog.ListSchemas(ctx, cat)
+		if err != nil {
+			return res, err
+		}
+		for _, schema := range schemas {
+			tables, err := rt.Catalog.ListTables(ctx, cat, schema)
+			if err != nil {
+				return res, err
+			}
+			for _, t := range tables {
+				name := cat + "." + schema + "." + t.Name
+				if !model.ValidName(name, 3, 3) {
+					res.Invalid++
+					continue
+				}
+				// The listing may omit columns; ask for the table itself.
+				if full, err := rt.Catalog.GetTable(ctx, name); err == nil {
+					t = full
+				}
+				cur, known := rt.Objects.Get(name)
+				if !known {
+					if rt.Objects.SchemaDefault(cat+"."+schema) == "" {
+						res.Unclassified = append(res.Unclassified, name)
+						continue
+					}
+					cur = model.Resource{Name: name, Type: "table", Comment: t.Comment}
+				}
+				merged, changed := mergeColumns(cur, t.Columns)
+				if known && !changed {
+					continue
+				}
+				if _, err := rt.Objects.Register(merged); err != nil {
+					res.Invalid++
+					continue
+				}
+				if known {
+					res.Updated++
+				} else {
+					res.Registered++
+				}
+			}
+		}
+	}
+	sort.Strings(res.Unclassified)
+	rt.sys("catalog.discover", "", "", fmt.Sprintf("registered %d, updated %d, unclassified %d, invalid %d", res.Registered, res.Updated, len(res.Unclassified), res.Invalid))
+	return res, nil
+}
+
+// mergeColumns adds catalog columns that the object does not have yet and fills in
+// missing types. Existing columns keep their tags.
+func mergeColumns(res model.Resource, cols []catalog.Column) (model.Resource, bool) {
+	changed := false
+	for _, c := range cols {
+		if c.Name == "" {
+			continue
+		}
+		found := false
+		for i := range res.Columns {
+			if strings.EqualFold(res.Columns[i].Name, c.Name) {
+				found = true
+				if res.Columns[i].Type == "" && c.Type() != "" {
+					res.Columns[i].Type = c.Type()
+					changed = true
+				}
+			}
+		}
+		if !found {
+			res.Columns = append(res.Columns, model.Column{Name: c.Name, Type: c.Type()})
+			changed = true
+		}
+	}
+	return res, changed
+}
+
+// ToolsFor returns the MCP tools enabled for an agent. An agent that is not configured gets none.
+func (c *Config) ToolsFor(agent string) []string {
+	return append([]string(nil), c.Agents[agent].Tools...)
+}

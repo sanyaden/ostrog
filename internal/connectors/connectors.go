@@ -85,6 +85,12 @@ func (r *Registry) Register(s Spec) error {
 	if s.RetentionDays <= 0 {
 		return errors.New("retention_days must be positive")
 	}
+	if !model.ValidID(s.ID) {
+		return fmt.Errorf("connector id %q is invalid", s.ID)
+	}
+	if !model.ValidName(s.Target(), 2, 2) {
+		return fmt.Errorf("target %q must be catalog.schema", s.Target())
+	}
 	l := r.objs.Classes()
 	if err := l.Check(s.DataClass); err != nil {
 		return err
@@ -95,17 +101,33 @@ func (r *Registry) Register(s Spec) error {
 	if !r.dir.IsActiveUser(s.Owner) {
 		return fmt.Errorf("owner %q is not an active user", s.Owner)
 	}
-	if err := r.dir.CanReceiveGrant(s.ServicePrincipal); err != nil {
+	if err := r.dir.CanReceiveGrant(model.PrefixSP + s.ServicePrincipal); err != nil {
 		return fmt.Errorf("service principal %q: %w", s.ServicePrincipal, err)
-	}
-	if _, ok := r.dir.ServicePrincipal(s.ServicePrincipal); !ok {
-		return fmt.Errorf("service principal %q is not registered", s.ServicePrincipal)
 	}
 	r.mu.Lock()
 	r.specs[s.ID] = s
 	r.mu.Unlock()
-	r.onEvent(Event{Action: "connector.register", Actor: s.Owner, Object: s.ID, Detail: s.Source + " -> " + s.Target() + " (" + s.DataClass + ")"})
+	r.onEvent(Event{Action: "connector.register", Actor: model.PrefixUser + s.Owner, Object: s.ID, Detail: s.Source + " -> " + s.Target() + " (" + s.DataClass + ")"})
 	return nil
+}
+
+// Specs returns every registered spec, sorted by id.
+func (r *Registry) Specs() []Spec {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]Spec, 0, len(r.specs))
+	for _, s := range r.specs {
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// Objects returns the objects a connector has registered.
+func (r *Registry) Objects(id string) []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return append([]string(nil), r.objects[id]...)
 }
 
 // Spec returns a registered spec.
@@ -119,13 +141,17 @@ func (r *Registry) Spec(id string) (Spec, bool) {
 // AuthorizeWrite checks that caller may write as connector id. Writes from
 // unregistered connectors, or from another principal, are rejected.
 func (r *Registry) AuthorizeWrite(caller model.Principal, id string) (Spec, error) {
+	object := id
+	if !model.ValidID(id) {
+		object = "(invalid id)"
+	}
 	s, ok := r.Spec(id)
 	if !ok {
-		r.onEvent(Event{Action: "connector.write_rejected", Actor: caller.ID, Object: id, Detail: "no spec"})
+		r.onEvent(Event{Action: "connector.write_rejected", Actor: caller.Ref(), Object: object, Detail: "no spec"})
 		return Spec{}, ErrUnregistered
 	}
-	if caller.ID != s.ServicePrincipal {
-		r.onEvent(Event{Action: "connector.write_rejected", Actor: caller.ID, Object: id, Detail: "wrong principal"})
+	if caller.Kind != model.KindServicePrincipal || caller.ID != s.ServicePrincipal || caller.OnBehalfOf != nil {
+		r.onEvent(Event{Action: "connector.write_rejected", Actor: caller.Ref(), Object: object, Detail: "wrong principal"})
 		return Spec{}, fmt.Errorf("connector %s writes only as %s", id, s.ServicePrincipal)
 	}
 	return s, nil
@@ -139,10 +165,10 @@ func (r *Registry) RegisterObject(caller model.Principal, id, name string, colum
 		return model.Resource{}, err
 	}
 	c, sc, obj := model.SplitName(name)
-	if c+"."+sc != s.Target() || obj == "" {
+	if !model.ValidName(name, 3, 3) || c+"."+sc != s.Target() || obj == "" {
 		return model.Resource{}, fmt.Errorf("%s is outside the connector's target %s", name, s.Target())
 	}
-	res, err := r.objs.Register(model.Resource{Name: name, DataClass: s.DataClass, Owner: s.Owner, Columns: columns,
+	res, err := r.objs.Register(model.Resource{Name: name, DataClass: s.DataClass, Owner: model.PrefixUser + s.Owner, Columns: columns,
 		Comment: "written by connector " + s.ID + " from " + s.Source})
 	if err != nil {
 		return model.Resource{}, err
@@ -169,6 +195,7 @@ type SweepResult struct {
 }
 
 // Sweep deletes connector data older than each connector's retention period.
+// Every deletion is reported for audit; a failure is collected and the sweep goes on.
 func (r *Registry) Sweep(ctx context.Context, store Store, now time.Time) SweepResult {
 	var res SweepResult
 	r.mu.RLock()
@@ -181,6 +208,7 @@ func (r *Registry) Sweep(ctx context.Context, store Store, now time.Time) SweepR
 		jobs = append(jobs, job{s, append([]string(nil), r.objects[id]...)})
 	}
 	r.mu.RUnlock()
+	sort.Slice(jobs, func(i, j int) bool { return jobs[i].spec.ID < jobs[j].spec.ID })
 	for _, j := range jobs {
 		cutoff := now.Add(-time.Duration(j.spec.RetentionDays) * 24 * time.Hour)
 		for _, obj := range j.objs {

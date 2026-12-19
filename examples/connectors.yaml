@@ -1,3 +1,4 @@
+# Every source of data is registered with an owner, a class, a retention period and a legal basis.
 connectors:
   - id: shared-files
     owner: alice

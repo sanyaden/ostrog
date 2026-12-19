@@ -1,20 +1,64 @@
+# Objects registered by hand, with their class and tags. Tables of the catalogs listed in
+# unity_catalog.discover_catalogs are registered automatically with their schema's default class;
+# list one here only to give it tags.
 objects:
-  - name: main.sales.orders
+  - name: tpch.tiny.nation
+    type: table
+    data_class: public
+    tags: {domain: reference}
+    comment: Nations
+    columns:
+      - {name: nationkey, type: bigint}
+      - {name: name, type: varchar}
+      - {name: regionkey, type: bigint}
+      - {name: comment, type: varchar}
+  - name: tpch.tiny.region
+    type: table
+    data_class: public
+    tags: {domain: reference}
+    comment: Regions
+    columns:
+      - {name: regionkey, type: bigint}
+      - {name: name, type: varchar}
+      - {name: comment, type: varchar}
+  - name: tpch.tiny.customer
     type: table
     data_class: internal
     tags: {domain: sales}
+    comment: Customers with contact details
+    columns:
+      - {name: custkey, type: bigint}
+      - {name: name, type: varchar, tags: {pii: name}}
+      - {name: address, type: varchar, tags: {pii: address}}
+      - {name: nationkey, type: bigint}
+      - {name: phone, type: varchar, tags: {pii: phone}}
+      - {name: acctbal, type: double}
+      - {name: mktsegment, type: varchar}
+      - {name: comment, type: varchar}
+  - name: tpch.tiny.orders
+    type: table
+    data_class: internal
     comment: Customer orders
     columns:
-      - {name: id, type: bigint}
-      - {name: region, type: string}
-      - {name: customer_email, type: string, tags: {pii: email}}
-  - name: main.hr.candidates
+      - {name: orderkey, type: bigint}
+      - {name: custkey, type: bigint}
+      - {name: orderstatus, type: varchar}
+      - {name: totalprice, type: double}
+      - {name: orderdate, type: date}
+      - {name: orderpriority, type: varchar}
+      - {name: clerk, type: varchar}
+      - {name: shippriority, type: integer}
+      - {name: comment, type: varchar}
+  - name: tpch.tiny.supplier
     type: table
-    comment: Job candidates
+    data_class: confidential
+    tags: {domain: finance}
+    comment: Suppliers and their balances
     columns:
-      - {name: name, type: string, tags: {pii: name}}
-      - {name: email, type: string, tags: {pii: email}}
-  - name: main.web.pages
-    type: table
-    data_class: public
-    comment: Published web pages
+      - {name: suppkey, type: bigint}
+      - {name: name, type: varchar}
+      - {name: address, type: varchar, tags: {pii: address}}
+      - {name: nationkey, type: bigint}
+      - {name: phone, type: varchar, tags: {pii: phone}}
+      - {name: acctbal, type: double}
+      - {name: comment, type: varchar}

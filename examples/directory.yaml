@@ -1,8 +1,14 @@
-# Static identity snapshot for development. In production, sync from SCIM or a directory API.
+# Static identity snapshot for development. In production, sync from SCIM (identity.provider: scim)
+# and keep only service_principals in this file.
 users:
   - {id: alice, active: true, groups: [staff, security]}
-  - {id: bob, active: true, groups: [staff, sales], attributes: {region: EU}}
+  - {id: bob, active: true, groups: [staff, sales], attributes: {segment: BUILDING}}
+  - {id: carol, active: true, groups: [staff, sales, sales-leads]}
   - {id: rita, active: true, groups: [staff, recruiting]}
+  - {id: dave, active: true, groups: [staff]}
+# Groups that exist but have no members yet.
+groups: [hr]
+# Every agent and connector has one human owner. When the owner leaves, it is suspended.
 service_principals:
-  - {id: research-agent, owner: alice, groups: [staff]}
+  - {id: research-agent, owner: alice, groups: [agents]}
   - {id: conn-files, owner: alice}

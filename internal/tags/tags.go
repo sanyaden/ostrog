@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/sanyaden/ostrog/internal/model"
@@ -54,13 +55,22 @@ type Registry struct {
 // ErrNoClass is returned when an object is registered without a data class.
 var ErrNoClass = errors.New("data class is required")
 
+// ErrAboveSchemaLimit is returned when a class is higher than the object's schema allows.
+var ErrAboveSchemaLimit = errors.New("data class is above the schema's limit")
+
 // NewRegistry validates cfg and returns an empty registry.
 func NewRegistry(cfg Config, onEvent func(Event)) (*Registry, error) {
 	if len(cfg.Classes) == 0 {
 		cfg.Classes = model.DefaultLadder
 	}
+	if err := cfg.Classes.Validate(); err != nil {
+		return nil, err
+	}
 	if cfg.SecurityGroup == "" {
 		cfg.SecurityGroup = "security"
+	}
+	if !model.ValidID(cfg.SecurityGroup) {
+		return nil, fmt.Errorf("invalid security group %q", cfg.SecurityGroup)
 	}
 	if onEvent == nil {
 		onEvent = func(Event) {}
@@ -78,27 +88,35 @@ func NewRegistry(cfg Config, onEvent func(Event)) (*Registry, error) {
 			dict[t.Key][v] = true
 		}
 	}
-	for s, c := range cfg.SchemaDefaults {
-		if err := cfg.Classes.Check(c); err != nil {
-			return nil, fmt.Errorf("schema default for %s: %w", s, err)
+	for _, m := range []map[string]string{cfg.SchemaDefaults, cfg.SchemaMax} {
+		for s, c := range m {
+			if !model.ValidName(s, 2, 2) {
+				return nil, fmt.Errorf("schema %q must be written as catalog.schema", s)
+			}
+			if err := cfg.Classes.Check(c); err != nil {
+				return nil, fmt.Errorf("schema %s: %w", s, err)
+			}
 		}
 	}
-	for s, c := range cfg.SchemaMax {
-		if err := cfg.Classes.Check(c); err != nil {
-			return nil, fmt.Errorf("schema max for %s: %w", s, err)
+	for s, def := range cfg.SchemaDefaults {
+		if max, ok := cfg.SchemaMax[s]; ok && cfg.Classes.Rank(def) > cfg.Classes.Rank(max) {
+			return nil, fmt.Errorf("schema %s: default class %s is above its limit %s", s, def, max)
 		}
 	}
 	return &Registry{cfg: cfg, dict: dict, objects: map[string]*model.Resource{}, reviews: map[int]Review{}, nextID: 1, onEvent: onEvent}, nil
 }
 
 // Classes returns the class ladder.
-func (r *Registry) Classes() model.Ladder { return r.cfg.Classes }
+func (r *Registry) Classes() model.Ladder { return append(model.Ladder(nil), r.cfg.Classes...) }
 
 // SecurityGroup returns the name of the security group.
 func (r *Registry) SecurityGroup() string { return r.cfg.SecurityGroup }
 
 // SchemaMax returns the highest class allowed in a schema, or "" if unlimited.
 func (r *Registry) SchemaMax(schema string) string { return r.cfg.SchemaMax[schema] }
+
+// SchemaDefault returns the default class of a schema, or "" if it has none.
+func (r *Registry) SchemaDefault(schema string) string { return r.cfg.SchemaDefaults[schema] }
 
 // ValidateTags checks tags against the dictionary. Keys outside the dictionary are rejected.
 func (r *Registry) ValidateTags(t map[string]string) error {
@@ -114,15 +132,20 @@ func (r *Registry) ValidateTags(t map[string]string) error {
 	return nil
 }
 
+func schemaOf(name string) string {
+	c, s, _ := model.SplitName(name)
+	return c + "." + s
+}
+
 // Register adds or replaces an object. If the class is empty, the schema default applies;
-// with no default, registration is rejected.
+// with no default, registration is rejected. Replacing an object never lowers its class:
+// the higher of the stored and the new class is kept, because lowering needs a review.
 func (r *Registry) Register(res model.Resource) (model.Resource, error) {
-	if res.Name == "" {
-		return model.Resource{}, errors.New("object name is required")
+	if !model.ValidName(res.Name, 3, 3) {
+		return model.Resource{}, fmt.Errorf("object name %q must be catalog.schema.object", res.Name)
 	}
 	if res.DataClass == "" {
-		c, s, _ := model.SplitName(res.Name)
-		res.DataClass = r.cfg.SchemaDefaults[c+"."+s]
+		res.DataClass = r.cfg.SchemaDefaults[schemaOf(res.Name)]
 	}
 	if res.DataClass == "" {
 		return model.Resource{}, ErrNoClass
@@ -130,23 +153,50 @@ func (r *Registry) Register(res model.Resource) (model.Resource, error) {
 	if err := r.cfg.Classes.Check(res.DataClass); err != nil {
 		return model.Resource{}, err
 	}
+	if max := r.cfg.SchemaMax[schemaOf(res.Name)]; max != "" && r.cfg.Classes.Rank(res.DataClass) > r.cfg.Classes.Rank(max) {
+		return model.Resource{}, fmt.Errorf("%w: %s is above %s for %s", ErrAboveSchemaLimit, res.DataClass, max, schemaOf(res.Name))
+	}
+	if res.Owner != "" {
+		if _, err := model.ParseRef(res.Owner); err != nil {
+			return model.Resource{}, fmt.Errorf("owner: %w", err)
+		}
+	}
 	if err := r.ValidateTags(res.Tags); err != nil {
 		return model.Resource{}, err
 	}
+	seen := map[string]bool{}
 	for _, col := range res.Columns {
+		if col.Name == "" {
+			return model.Resource{}, errors.New("column name is required")
+		}
+		// Column names compare without case, as they do in the query engines.
+		if seen[strings.ToLower(col.Name)] {
+			return model.Resource{}, fmt.Errorf("column %s is listed twice", col.Name)
+		}
+		seen[strings.ToLower(col.Name)] = true
 		if err := r.ValidateTags(col.Tags); err != nil {
 			return model.Resource{}, fmt.Errorf("column %s: %w", col.Name, err)
 		}
 	}
-	cp := res
+	cp := res.Clone()
 	r.mu.Lock()
+	kept := ""
+	if old, ok := r.objects[res.Name]; ok && r.cfg.Classes.Rank(old.DataClass) > r.cfg.Classes.Rank(cp.DataClass) {
+		kept = cp.DataClass
+		cp.DataClass = old.DataClass
+	}
 	r.objects[res.Name] = &cp
+	out := cp.Clone()
 	r.mu.Unlock()
-	r.onEvent(Event{Action: "object.register", Object: res.Name, Detail: "class " + res.DataClass})
-	return cp, nil
+	detail := "class " + out.DataClass
+	if kept != "" {
+		detail += " (kept; registration asked for " + kept + ", lowering needs a review)"
+	}
+	r.onEvent(Event{Action: "object.register", Object: res.Name, Detail: detail})
+	return out, nil
 }
 
-// Get returns an object's metadata.
+// Get returns a copy of an object's metadata.
 func (r *Registry) Get(name string) (model.Resource, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -154,26 +204,37 @@ func (r *Registry) Get(name string) (model.Resource, bool) {
 	if !ok {
 		return model.Resource{}, false
 	}
-	return *o, true
+	return o.Clone(), true
 }
 
-// List returns every registered object, sorted by name.
+// List returns a copy of every registered object, sorted by name.
 func (r *Registry) List() []model.Resource {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := make([]model.Resource, 0, len(r.objects))
 	for _, o := range r.objects {
-		out = append(out, *o)
+		out = append(out, o.Clone())
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
 
+// Len returns the number of registered objects.
+func (r *Registry) Len() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.objects)
+}
+
 // SetClass changes an object's class. Raising applies at once. Lowering applies at once
 // only for a member of the security group; otherwise it opens a review and returns it.
+// The caller is responsible for checking that by may modify the object (authz.SetClass does).
 func (r *Registry) SetClass(by model.Principal, name, class string) (*Review, error) {
 	if err := r.cfg.Classes.Check(class); err != nil {
 		return nil, err
+	}
+	if max := r.cfg.SchemaMax[schemaOf(name)]; max != "" && r.cfg.Classes.Rank(class) > r.cfg.Classes.Rank(max) {
+		return nil, fmt.Errorf("%w: %s is above %s for %s", ErrAboveSchemaLimit, class, max, schemaOf(name))
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -182,15 +243,18 @@ func (r *Registry) SetClass(by model.Principal, name, class string) (*Review, er
 		return nil, fmt.Errorf("unknown object %q", name)
 	}
 	from := o.DataClass
-	if r.cfg.Classes.Rank(class) >= r.cfg.Classes.Rank(from) || by.InGroup(r.cfg.SecurityGroup) {
-		o.DataClass = class
-		r.onEvent(Event{Action: "object.class_change", Actor: by.ID, Object: name, Detail: from + " -> " + class})
+	if from == class {
 		return nil, nil
 	}
-	rv := Review{ID: r.nextID, Object: name, From: from, To: class, Requester: by.ID}
+	if r.cfg.Classes.Rank(class) > r.cfg.Classes.Rank(from) || by.InGroup(r.cfg.SecurityGroup) {
+		o.DataClass = class
+		r.onEvent(Event{Action: "object.class_change", Actor: by.Ref(), Object: name, Detail: from + " -> " + class})
+		return nil, nil
+	}
+	rv := Review{ID: r.nextID, Object: name, From: from, To: class, Requester: by.Ref()}
 	r.reviews[rv.ID] = rv
 	r.nextID++
-	r.onEvent(Event{Action: "object.class_review_opened", Actor: by.ID, Object: name, Detail: from + " -> " + class})
+	r.onEvent(Event{Action: "object.class_review_opened", Actor: by.Ref(), Object: name, Detail: from + " -> " + class})
 	return &rv, nil
 }
 
@@ -205,11 +269,18 @@ func (r *Registry) Approve(by model.Principal, id int) error {
 	if !ok {
 		return fmt.Errorf("unknown review %d", id)
 	}
-	if o, ok := r.objects[rv.Object]; ok {
-		o.DataClass = rv.To
-	}
 	delete(r.reviews, id)
-	r.onEvent(Event{Action: "object.class_change", Actor: by.ID, Object: rv.Object, Detail: rv.From + " -> " + rv.To + " (review " + fmt.Sprint(id) + ")"})
+	o, ok := r.objects[rv.Object]
+	if !ok {
+		return fmt.Errorf("object %q of review %d no longer exists", rv.Object, id)
+	}
+	// The class may have been raised since the review was opened. Never apply a
+	// review that would now lower it further than the reviewer was shown.
+	if o.DataClass != rv.From {
+		return fmt.Errorf("review %d is stale: class of %s is now %s, not %s", id, rv.Object, o.DataClass, rv.From)
+	}
+	o.DataClass = rv.To
+	r.onEvent(Event{Action: "object.class_change", Actor: by.Ref(), Object: rv.Object, Detail: rv.From + " -> " + rv.To + " (review " + fmt.Sprint(id) + ")"})
 	return nil
 }
 

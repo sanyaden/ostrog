@@ -1,17 +1,43 @@
 # Example configuration. Paths are relative to this file.
-listen: ":8181"          # API and Trino OPA endpoints (keep on an internal network)
+# Secrets are never written here: every *_env field names an environment variable.
+
+listen: ":8181"          # admin API and Trino's access-control endpoints (keep on an internal network)
 guard_listen: ":8082"    # credential guard: point engines here instead of at Unity Catalog
-mcp_listen: ":8090"      # MCP over streamable HTTP
+mcp_listen: ":8090"      # MCP for AI agents, over streamable HTTP
 audit_db: ostrog-audit.db
+
+# tls:                   # serve every listener over HTTPS
+#   cert_file: tls/server.crt
+#   key_file: tls/server.key
 
 unity_catalog:
   url: http://unitycatalog:8080
+  # token_env: OSTROG_UC_TOKEN       # needed when the catalog has authorization enabled
+  discover_catalogs: [main]          # register the tables of these catalogs automatically
+  discover_interval: 5m
+
 trino:
   url: http://trino:8080
-  catalogs: {unity: main}   # Trino catalog -> Unity Catalog catalog
+  # Trino catalog -> governed catalog name. Catalogs outside this map are hidden.
+  catalogs:
+    tpch: tpch       # Trino's built-in sample data, so the example runs without storage
+    lake: main       # Iceberg tables of the Unity Catalog catalog "main"
+  # The address Trino calls ostrog at carries this key (see deploy/trino/etc/access-control.properties).
+  opa_path_key_env: OSTROG_OPA_PATH_KEY
+  # In production, let Trino authenticate ostrog and nothing else may run queries as a user:
+  # service_user: ostrog-mcp
+  # password_env: OSTROG_TRINO_PASSWORD
+
+identity:
+  provider: file           # "scim" reads users and groups from a SCIM 2.0 service instead
+  # scim:
+  #   url: https://idp.example.com/scim/v2
+  #   token_env: OSTROG_SCIM_TOKEN
+  # sync_interval: 15m
+  token_ttl: 1h
 
 admin_token_env: OSTROG_ADMIN_TOKEN
-gateway_only_class: personal   # personal and restricted data: gateway only
+gateway_only_class: confidential   # confidential and above: never readable through file credentials
 allow_path_credentials: false
 
 files:
@@ -22,6 +48,7 @@ files:
   policies: policies.yaml
   connectors: connectors.yaml
 
+# MCP tools per agent. An agent that is not listed gets no tools.
 agents:
   research-agent:
     tools: [search_assets, get_asset, query]
