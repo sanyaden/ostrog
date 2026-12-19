@@ -1,4 +1,4 @@
-// Package audit is the append-only, hash-chained audit log (spec: audit-log).
+// Package audit is the append-only, hash-chained audit log.
 package audit
 
 import (

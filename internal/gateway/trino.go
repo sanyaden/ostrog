@@ -1,6 +1,5 @@
 // Package gateway enforces policies at the read path: it answers Trino's OPA
-// access-control plugin and guards Unity Catalog credential vending
-// (spec: row-column-enforcement).
+// access-control plugin and guards Unity Catalog credential vending.
 package gateway
 
 import (

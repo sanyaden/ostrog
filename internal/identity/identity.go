@@ -1,5 +1,5 @@
 // Package identity keeps users, groups and service principals in sync with
-// the organisation's identity provider (spec: identity-sync).
+// the organisation's identity provider.
 package identity
 
 import (

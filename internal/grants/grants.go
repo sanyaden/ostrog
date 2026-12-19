@@ -1,5 +1,5 @@
 // Package grants implements the full privilege set and ownership transfer
-// on top of the basic grants of Unity Catalog OSS (spec: privileges-parity).
+// on top of the basic grants of Unity Catalog OSS.
 package grants
 
 import (

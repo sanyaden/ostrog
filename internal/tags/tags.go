@@ -1,5 +1,4 @@
-// Package tags keeps governed tags and mandatory data classes for every object
-// (spec: governed-tags).
+// Package tags keeps governed tags and mandatory data classes for every object.
 package tags
 
 import (
