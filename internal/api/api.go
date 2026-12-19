@@ -63,11 +63,12 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("POST /v1/decisions", s.admin(s.decision))
 	mux.HandleFunc("GET /v1/credentials/check", s.admin(s.credentials))
-	mux.HandleFunc("POST /v1/policies/validate", s.admin(s.validatePolicies))
-	mux.HandleFunc("POST /v1/policies/reload", s.admin(s.reloadPolicies))
-	mux.HandleFunc("POST /v1/change-rules/reload", s.admin(s.reloadChangeRules))
-	mux.HandleFunc("POST /v1/identity/sync", s.admin(s.sync))
-	mux.HandleFunc("POST /v1/catalog/discover", s.admin(s.discover))
+	mux.HandleFunc("POST /v1/policies/validate", s.operator(s.validatePolicies))
+	mux.HandleFunc("POST /v1/policies/reload", s.operator(s.reloadPolicies))
+	mux.HandleFunc("POST /v1/change-rules/reload", s.operator(s.reloadChangeRules))
+	mux.HandleFunc("POST /v1/identity/sync", s.operator(s.sync))
+	mux.HandleFunc("POST /v1/catalog/discover", s.operator(s.discover))
+	mux.HandleFunc("GET /v1/policies", s.user(s.policiesInForce))
 	mux.HandleFunc("POST /v1/tokens", s.admin(s.issueToken))
 
 	mux.HandleFunc("GET /v1/audit", s.security(s.queryAudit))
@@ -174,6 +175,61 @@ func (s *Server) admin(h http.HandlerFunc) http.HandlerFunc {
 		}
 		h(w, r)
 	}
+}
+
+// isOperator reports whether p is a person in the configured operators group.
+func (s *Server) isOperator(p model.Principal) bool {
+	g := s.RT.Config.OperatorsGroup
+	return g != "" && p.Kind == model.KindUser && p.OnBehalfOf == nil && p.InGroup(g)
+}
+
+// operator requires the admin token, or a person in the operators group under their own
+// token or session. Anyone else who is signed in is refused, and the refusal is on record.
+func (s *Server) operator(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.isAdmin(r) {
+			h(w, r)
+			return
+		}
+		p, err := s.caller(r)
+		if err != nil || p.Kind != model.KindUser {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="ostrog"`)
+			fail(w, http.StatusUnauthorized, "the admin token or an operator's sign-in is required")
+			return
+		}
+		if !s.isOperator(p) {
+			rec := audit.Record{Actor: p.Ref(), Action: "operator.refused", Decision: "deny", Details: details(map[string]string{"method": r.Method, "path": clip(r.URL.Path, 200)})}
+			if err := s.RT.Audit.Write(r.Context(), rec); err != nil {
+				slog.Error("audit write failed", "action", rec.Action, "err", err)
+			}
+			fail(w, http.StatusForbidden, "operators role required")
+			return
+		}
+		h(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, p)))
+	}
+}
+
+// operatorName names who runs an operator action: the person, or the admin token.
+func operatorName(r *http.Request) string {
+	if p := principalFrom(r); p.ID != "" {
+		return p.Ref()
+	}
+	return "admin"
+}
+
+// policiesInForce lists the policy set in force, read-only, for operators and security.
+func (s *Server) policiesInForce(w http.ResponseWriter, r *http.Request) {
+	p := principalFrom(r)
+	if !s.isOperator(p) && !p.InGroup(s.RT.Objects.SecurityGroup()) {
+		fail(w, http.StatusForbidden, "operators or security role required")
+		return
+	}
+	set := s.RT.Policies.Current()
+	out := map[string]any{"version": set.Version(), "policies": set.Policies()}
+	if s.RT.ChangeRules != nil {
+		out["change_rules"] = s.RT.ChangeRules.Current().Version()
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // searchCatalog lists the objects the caller holds BROWSE on, with the counts of every
@@ -645,7 +701,7 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 		groups = []string{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sign_in": true, "user": ses.Principal.ID, "groups": groups, "csrf": ses.CSRF,
-		"security": ses.Principal.InGroup(s.RT.Objects.SecurityGroup())})
+		"security": ses.Principal.InGroup(s.RT.Objects.SecurityGroup()), "operator": s.isOperator(ses.Principal)})
 }
 
 // caller resolves who makes the request: a bearer token, or else the session of the web
@@ -857,7 +913,10 @@ func (s *Server) validatePolicies(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"valid": true, "version": set.Version(), "policies": len(set.Policies())})
 }
 
-func (s *Server) reloadPolicies(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) reloadPolicies(w http.ResponseWriter, r *http.Request) {
+	if !s.audited(w, r, audit.Record{Actor: operatorName(r), Action: "policy.reload_requested"}) {
+		return
+	}
 	set, err := s.RT.ReloadPolicies() // writes its own audit record, for both outcomes
 	if err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"applied": false, "error": err.Error(), "active": s.RT.Policies.Current().Version()})
@@ -868,7 +927,10 @@ func (s *Server) reloadPolicies(w http.ResponseWriter, _ *http.Request) {
 
 // reloadChangeRules re-reads the change rules. A set that is invalid, or whose tests
 // fail, is refused and the set in force stays.
-func (s *Server) reloadChangeRules(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) reloadChangeRules(w http.ResponseWriter, r *http.Request) {
+	if !s.audited(w, r, audit.Record{Actor: operatorName(r), Action: "change_rules.reload_requested"}) {
+		return
+	}
 	set, err := s.RT.ReloadChangeRules() // writes its own audit record, for both outcomes
 	if err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"applied": false, "error": err.Error(), "active": s.RT.ChangeRules.Current().Version()})
@@ -879,7 +941,7 @@ func (s *Server) reloadChangeRules(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) sync(w http.ResponseWriter, r *http.Request) {
 	force := r.URL.Query().Get("force") == "true"
-	if !s.audited(w, r, audit.Record{Actor: "admin", Action: "identity.sync_requested", Details: details(map[string]bool{"force": force})}) {
+	if !s.audited(w, r, audit.Record{Actor: operatorName(r), Action: "identity.sync_requested", Details: details(map[string]bool{"force": force})}) {
 		return
 	}
 	res, err := s.RT.SyncDirectory(r.Context(), force)
@@ -891,6 +953,9 @@ func (s *Server) sync(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) discover(w http.ResponseWriter, r *http.Request) {
+	if !s.audited(w, r, audit.Record{Actor: operatorName(r), Action: "catalog.discovery_requested"}) {
+		return
+	}
 	res, err := s.RT.Discover(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "run": res})

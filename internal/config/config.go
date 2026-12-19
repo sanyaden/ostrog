@@ -69,6 +69,10 @@ type Config struct {
 	AuditPostgresDSNEnv string `yaml:"audit_postgres_dsn_env"`
 	// MetricsTokenEnv, when set, makes GET /metrics require this bearer token.
 	MetricsTokenEnv string `yaml:"metrics_token_env"`
+	// OperatorsGroup names the group whose members run the operator actions (reloading
+	// policies and change rules, identity sync, catalog discovery) under their own
+	// sign-in. Empty means nobody does: those actions then need the admin token.
+	OperatorsGroup string `yaml:"operators_group"`
 
 	// TLS, when set, serves every listener over HTTPS.
 	TLS struct {
@@ -218,6 +222,9 @@ func (c *Config) validate() error {
 		if !model.ValidName(tc, 1, 1) || !model.ValidName(uc, 1, 1) {
 			fail("trino.catalogs: invalid mapping %q: %q", tc, uc)
 		}
+	}
+	if c.OperatorsGroup != "" && !model.ValidID(c.OperatorsGroup) {
+		return fmt.Errorf("operators_group %q is not a valid group id", c.OperatorsGroup)
 	}
 	if c.Trino.ServiceUser != "" && !model.ValidID(c.Trino.ServiceUser) {
 		fail("trino.service_user: invalid id %q", c.Trino.ServiceUser)

@@ -1324,3 +1324,99 @@ describe("audit screen", () => {
   });
 });
 
+describe("policies and operations", () => {
+  const ops = { status: 200, body: { sign_in: true, user: "carol", groups: ["ostrog-operators"], csrf: "c-3", security: false, operator: true } };
+  const inForce = { version: "v7", change_rules: "r2", policies: [{ id: "sales-segment", description: "Sales sees its own segment", effect: "row_filter", row_filter: "mktsegment = ${principal.attr.segment}" }, { id: "mask-pii", effect: "mask", mask: "'(hidden)'" }] };
+
+  function openOps(routes: Record<string, { status: number; body: unknown }>, ses = ops) {
+    const live: Record<string, { status: number; body: unknown }> = { ...up, "/v1/session": ses, "/v1/uploads/config": { status: 200, body: { enabled: false } }, "/v1/policies": { status: 200, body: inForce }, ...routes };
+    answer(live);
+    window.history.replaceState(null, "", BASE + "operations");
+    render(<App />);
+    return live;
+  }
+
+  it("Scenario: Operator reloads policies - shows the set in force and runs the reload in the person's name", async () => {
+    const routes = openOps({ "/v1/policies/reload": { status: 200, body: { applied: true, version: "v8" } } });
+    expect((await screen.findByRole("link", { name: "Операції" })).getAttribute("aria-current")).toBe("page");
+    const row = await screen.findByRole("row", { name: /^sales-segment/ });
+    expect(row.textContent).toContain("row_filter");
+    expect(row.textContent).toContain("Sales sees its own segment");
+    expect(screen.getByRole("row", { name: /^mask-pii/ }).textContent).toContain("'(hidden)'");
+    expect(screen.getByText("v7")).toBeTruthy();
+    expect(screen.getByText("r2")).toBeTruthy();
+    routes["/v1/policies"] = { status: 200, body: { ...inForce, version: "v8" } };
+    fireEvent.click(screen.getByRole("button", { name: "Перечитати політики" }));
+    const done = await screen.findByText("Виконано: Перечитати політики.");
+    expect(done.parentElement?.getAttribute("role")).toBe("status");
+    const call = calls.find((c) => c.path === "/v1/policies/reload");
+    expect(call?.method).toBe("POST");
+    expect(call?.headers["X-Ostrog-CSRF"]).toBe("c-3");
+    expect(call?.headers.Authorization).toBeUndefined();
+    await waitFor(() => expect(screen.getAllByText("v8").length).toBeGreaterThan(0));
+  });
+
+  it("Scenario: Reload fails its tests - shows the error with the version that stays in force", async () => {
+    openOps({ "/v1/policies/reload": { status: 422, body: { applied: false, error: "policies: test \"sales\" failed", active: "v7" } } });
+    fireEvent.click(await screen.findByRole("button", { name: "Перечитати політики" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Не виконано: Перечитати політики.");
+    expect(alert.textContent).toContain('test "sales" failed');
+    expect(alert.textContent).toContain("Діє попередня версія: v7.");
+  });
+
+  it("runs sync and discovery and shows what the service reported, also when it failed", async () => {
+    const routes = openOps({ "/v1/identity/sync": { status: 200, body: { created: 2, updated: 1, removed: 0, skipped: 0, failed: false } }, "/v1/catalog/discover": { status: 502, body: { error: "unity catalog is not configured", run: { registered: 0, updated: 0, invalid: 0 } } }, "/v1/change-rules/reload": { status: 200, body: { applied: true, version: "r3" } } });
+    fireEvent.click(await screen.findByRole("button", { name: "Синхронізувати людей і групи" }));
+    const done = await screen.findByText("Виконано: Синхронізувати людей і групи.");
+    expect(done.parentElement?.textContent).toContain("created2");
+    fireEvent.click(screen.getByRole("button", { name: "Знайти нові таблиці в каталозі" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("unity catalog is not configured");
+    fireEvent.click(screen.getByRole("button", { name: "Перечитати правила змін" }));
+    expect((await screen.findByText("Виконано: Перечитати правила змін.")).parentElement?.textContent).toContain("r3");
+    routes["/v1/identity/sync"] = { status: 503, body: {} };
+    fireEvent.click(screen.getByRole("button", { name: "Синхронізувати людей і групи" }));
+    expect(await screen.findByText(/503/)).toBeTruthy();
+  });
+
+  it("Scenario: Policy draft validated - shows the result and says the active set is unchanged", async () => {
+    const routes = openOps({ "/v1/policies/validate": { status: 200, body: { valid: false, error: "policy x: unknown effect" } } });
+    fireEvent.change(await screen.findByRole("textbox", { name: "Текст файла політик" }), { target: { value: "policies: []" } });
+    fireEvent.click(screen.getByRole("button", { name: "Перевірити, не застосовуючи" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("unknown effect");
+    expect(alert.textContent).toContain("діє той самий набір");
+    const call = calls.find((c) => c.path === "/v1/policies/validate");
+    expect(call?.body).toBe("policies: []");
+    expect(call?.headers["X-Ostrog-CSRF"]).toBe("c-3");
+    routes["/v1/policies/validate"] = { status: 200, body: { valid: true, version: "v9", policies: 3 } };
+    fireEvent.click(screen.getByRole("button", { name: "Перевірити, не застосовуючи" }));
+    expect(await screen.findByText(/версія v9, політик 3/)).toBeTruthy();
+    expect(screen.getByText("v7")).toBeTruthy();
+  });
+
+  it("Scenario: Non-operator calls an operator action - security reads the policies but gets no actions; others get neither", async () => {
+    openOps({}, { status: 200, body: { sign_in: true, user: "alice", groups: ["security"], csrf: "c-1", security: true, operator: false } });
+    await screen.findByRole("row", { name: /^sales-segment/ });
+    expect(screen.queryByRole("button", { name: "Перечитати політики" })).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Текст файла політик" })).toBeNull();
+    cleanup();
+    openOps({ "/v1/policies": { status: 403, body: {} } }, { status: 200, body: { sign_in: true, user: "bob", groups: ["staff"], csrf: "c-2", security: false, operator: false } });
+    expect((await screen.findByText(/доступний операторам і службі безпеки/)).getAttribute("role")).toBe("alert");
+    expect(screen.queryByRole("link", { name: "Операції" })).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+  });
+
+  it("says when the service refuses an action the page offered, and shows a failed read as an error", async () => {
+    const routes = openOps({ "/v1/policies/reload": { status: 403, body: {} } });
+    fireEvent.click(await screen.findByRole("button", { name: "Перечитати політики" }));
+    expect(await screen.findByText(/доступний операторам і службі безпеки/)).toBeTruthy();
+    cleanup();
+    routes["/v1/policies"] = { status: 503, body: {} };
+    render(<App />);
+    expect((await screen.findByRole("alert")).textContent).toContain("503");
+    expect(screen.queryByRole("table")).toBeNull();
+  });
+});
+
