@@ -77,6 +77,7 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc(m+" /v1/audit/{seq}", s.auditChangeAttempt)
 	}
 	mux.HandleFunc("GET /v1/reviews", s.security(s.listReviews))
+	mux.HandleFunc("POST /v1/explain", s.user(s.explain))
 	mux.HandleFunc("POST /v1/objects/class", s.user(s.setClass))
 	mux.HandleFunc("GET /v1/catalog/search", s.user(s.searchCatalog))
 	mux.HandleFunc("GET /v1/catalog/objects/{name}", s.user(s.object))
@@ -775,6 +776,66 @@ func (s *Server) decision(w http.ResponseWriter, r *http.Request) {
 	}
 	_, d := s.RT.Authz.Read(p, req.Object, req.Columns)
 	writeJSON(w, http.StatusOK, d)
+}
+
+// MaxExplainColumns caps the columns one explanation may name.
+const MaxExplainColumns = 500
+
+// explain answers what the policy service would decide for a principal and an object:
+// allow or deny, row filters, column masks, the policies behind it and the reason. It
+// reads no data. Security asks about anyone; the owner of an object about anyone on that
+// object; everyone else about themselves, on objects they may see. Each answer is on record.
+func (s *Server) explain(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Principal  string   `json:"principal"`
+		OnBehalfOf string   `json:"on_behalf_of"`
+		Object     string   `json:"object"`
+		Columns    []string `json:"columns"`
+	}
+	if !readJSON(w, r, 1<<16, &req) {
+		return
+	}
+	me := principalFrom(r)
+	if req.Principal == "" {
+		req.Principal = me.Ref()
+	}
+	if !model.ValidName(req.Object, 3, 3) || len(req.Columns) > MaxExplainColumns || len(req.Principal) > 300 || len(req.OnBehalfOf) > 300 {
+		fail(w, http.StatusBadRequest, "name an object as catalog.schema.object, and at most "+strconv.Itoa(MaxExplainColumns)+" columns")
+		return
+	}
+	about := map[string]string{"principal": req.Principal}
+	if req.OnBehalfOf != "" {
+		about["on_behalf_of"] = req.OnBehalfOf
+	}
+	security := me.InGroup(s.RT.Objects.SecurityGroup())
+	self := req.Principal == me.Ref() && req.OnBehalfOf == ""
+	if _, sees := s.RT.Authz.Browse(me, req.Object); !security && !sees {
+		// The same answer for an object that is not there and one the caller may not see.
+		s.refused(r, "access.explain_refused", req.Object, about)
+		fail(w, http.StatusNotFound, "there is no such object, or you may not see it")
+		return
+	}
+	if !security && !self && !s.RT.Grants.IsOwner(me, req.Object) {
+		s.refused(r, "access.explain_refused", req.Object, about)
+		fail(w, http.StatusForbidden, "you may ask about yourself, about anyone on an object you own, or about anyone as security")
+		return
+	}
+	var d policy.Decision
+	if self {
+		_, d = s.RT.Authz.Read(me, req.Object, req.Columns)
+	} else if p, err := s.resolvePair(req.Principal, req.OnBehalfOf); err != nil {
+		d = policy.Decision{Reason: err.Error()}
+	} else {
+		_, d = s.RT.Authz.Read(p, req.Object, req.Columns)
+	}
+	about["answer"] = "deny"
+	if d.Allow {
+		about["answer"] = "allow"
+	}
+	if !s.audited(w, r, audit.Record{Actor: me.Ref(), Action: "access.explain", Object: req.Object, Decision: "allow", Policies: d.Policies, Details: details(about)}) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"principal": req.Principal, "on_behalf_of": req.OnBehalfOf, "object": req.Object, "decision": d})
 }
 
 func (s *Server) credentials(w http.ResponseWriter, r *http.Request) {
