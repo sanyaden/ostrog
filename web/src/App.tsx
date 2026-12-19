@@ -228,6 +228,7 @@ export function App() {
           <ObjectPageView
             name={objectName}
             csrf={ses.csrf}
+            lang={lang}
             t={t}
             back={BASE + CATALOG}
             onBack={(e) => go(e, CATALOG)}

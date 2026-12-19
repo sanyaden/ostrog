@@ -352,3 +352,78 @@ func TestOIDCValidation(t *testing.T) {
 		t.Fatal("clip")
 	}
 }
+
+// Requirement: Accepted changes outlive a restart. Scenarios: Restart; Two processes.
+func TestAcceptedChangesAreStoredBesideTheAuditLog(t *testing.T) {
+	path := testenv.Examples(t, "../..")
+	start := func() *Runtime {
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt, err := cfg.Build(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rt
+	}
+	first := start()
+	alice, _ := first.Directory.User("alice")
+	text := "Orders, as changed in the interface"
+	if changed, err := first.Authz.Edit(alice, "tpch.tiny.orders", &text, map[string]string{"domain": "reference"}); err != nil || !changed {
+		t.Fatal(changed, err)
+	}
+	if _, err := first.Authz.SetClass(alice, "tpch.tiny.orders", "personal"); err != nil {
+		t.Fatal(err)
+	}
+	// Each change has a version with the request id of its audit record.
+	vs, err := first.Versions.List(ctx, "tpch.tiny.orders")
+	if err != nil || len(vs) != 2 || vs[0].Number() != "1.1" || vs[1].Number() != "2.0" || vs[1].Actor != "user:alice" {
+		t.Fatalf("%+v %v", vs, err)
+	}
+	recs, _ := first.Audit.Query(ctx, audit.Filter{Action: "object.class_change"})
+	if len(recs) != 1 || recs[0].RequestID == "" || recs[0].RequestID != vs[1].RequestID {
+		t.Fatalf("%+v", recs)
+	}
+	// A second process on the same database converges at its next refresh.
+	second := start()
+	if got, _ := second.Objects.Get("tpch.tiny.orders"); got.Comment != text || got.DataClass != "personal" || got.Tags["domain"] != "reference" {
+		t.Fatalf("a process that starts later comes up in the stored state: %+v", got)
+	}
+	bob := "Changed by the first process"
+	if _, err := first.Authz.Edit(alice, "tpch.tiny.nation", &bob, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := second.Objects.Get("tpch.tiny.nation"); got.Comment == bob {
+		t.Fatal("not before the refresh")
+	}
+	if err := second.RefreshStored(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := second.Objects.Get("tpch.tiny.nation"); got.Comment != bob {
+		t.Fatalf("%+v", got)
+	}
+	_ = first.Close()
+	_ = second.Close()
+	// Restart: the changed description, tags and class are still there, with the history.
+	again := start()
+	defer again.Close()
+	if got, _ := again.Objects.Get("tpch.tiny.orders"); got.Comment != text || got.DataClass != "personal" {
+		t.Fatalf("after a restart: %+v", got)
+	}
+	if vs, _ := again.Versions.List(ctx, "tpch.tiny.orders"); len(vs) != 2 {
+		t.Fatalf("%d", len(vs))
+	}
+	// The store cannot be written: the change is refused and nothing changes.
+	_ = again.Audit.Close()
+	other := "x"
+	if _, err := again.Authz.Edit(alice, "tpch.tiny.orders", &other, nil); err == nil {
+		t.Fatal("a change that cannot be stored was accepted")
+	}
+	if got, _ := again.Objects.Get("tpch.tiny.orders"); got.Comment != text {
+		t.Fatalf("%+v", got)
+	}
+	if err := again.RefreshStored(ctx); err == nil {
+		t.Fatal("a refresh that cannot read must say so")
+	}
+}

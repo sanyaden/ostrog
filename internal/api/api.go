@@ -21,6 +21,8 @@ import (
 	"github.com/sanyaden/ostrog/internal/gateway"
 	"github.com/sanyaden/ostrog/internal/model"
 	"github.com/sanyaden/ostrog/internal/policy"
+	"github.com/sanyaden/ostrog/internal/tags"
+	"github.com/sanyaden/ostrog/internal/versions"
 	"github.com/sanyaden/ostrog/internal/websession"
 	"github.com/sanyaden/ostrog/internal/webui"
 )
@@ -72,6 +74,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/objects/class", s.user(s.setClass))
 	mux.HandleFunc("GET /v1/catalog/search", s.user(s.searchCatalog))
 	mux.HandleFunc("GET /v1/catalog/objects/{name}", s.user(s.object))
+	mux.HandleFunc("GET /v1/catalog/objects/{name}/versions", s.user(s.objectVersions))
+	mux.HandleFunc("GET /v1/catalog/objects/{name}/versions/compare", s.user(s.compareVersions))
+	// Versions are only ever added by an accepted change. Nothing changes or removes one.
+	for _, m := range []string{"PUT", "PATCH", "DELETE", "POST"} {
+		mux.HandleFunc(m+" /v1/catalog/objects/{name}/versions", s.versionChangeAttempt)
+		mux.HandleFunc(m+" /v1/catalog/objects/{name}/versions/{rest...}", s.versionChangeAttempt)
+	}
+	mux.HandleFunc("POST /v1/objects/edit", s.user(s.editObject))
 
 	// Sign-in to the web interface, when it is configured. Without it the routes do not
 	// exist, and the interface offers no sign-in.
@@ -195,6 +205,119 @@ func (s *Server) object(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusOK, page)
 	}
+}
+
+// refused records a change that was not allowed. The answer to the caller is the same
+// for a missing object and for a missing privilege.
+func (s *Server) refused(r *http.Request, action, object string, extra map[string]string) {
+	if !model.ValidName(object, 3, 3) {
+		object = "(invalid name)"
+	}
+	rec := audit.Record{Actor: principalFrom(r).Ref(), Action: action, Object: object, Decision: "deny", Details: details(extra)}
+	if err := s.RT.Audit.Write(r.Context(), rec); err != nil {
+		slog.Error("audit write failed", "action", rec.Action, "err", err)
+	}
+}
+
+// editObject changes an object's description and tags. A field left out stays as it is.
+func (s *Server) editObject(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Object      string            `json:"object"`
+		Description *string           `json:"description"`
+		Tags        map[string]string `json:"tags"`
+	}
+	if !readJSON(w, r, 1<<16, &req) {
+		return
+	}
+	if req.Description == nil && req.Tags == nil {
+		fail(w, http.StatusBadRequest, "give a description, tags, or both")
+		return
+	}
+	changed, err := s.RT.Authz.Edit(principalFrom(r), req.Object, req.Description, req.Tags)
+	switch {
+	case errors.Is(err, authz.ErrForbidden):
+		s.refused(r, "object.edit_refused", req.Object, nil)
+		fail(w, http.StatusForbidden, "you need MODIFY on this object")
+	case errors.Is(err, tags.ErrNotStored):
+		fail(w, http.StatusServiceUnavailable, err.Error())
+	case err != nil:
+		fail(w, http.StatusBadRequest, err.Error())
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"changed": changed})
+	}
+}
+
+// browsable answers whether the caller may see the object; when not, it has already
+// answered exactly as for an object that does not exist.
+func (s *Server) browsable(w http.ResponseWriter, r *http.Request) (string, bool) {
+	name := r.PathValue("name")
+	if _, ok := s.RT.Authz.Browse(principalFrom(r), name); !ok {
+		fail(w, http.StatusNotFound, "there is no such object, or you may not see it")
+		return "", false
+	}
+	return name, true
+}
+
+// objectVersions lists an object's versions, oldest first, for whoever may browse it.
+func (s *Server) objectVersions(w http.ResponseWriter, r *http.Request) {
+	name, ok := s.browsable(w, r)
+	if !ok {
+		return
+	}
+	vs, err := s.RT.Versions.List(r.Context(), name)
+	if err != nil {
+		slog.Error("reading versions failed", "object", name, "err", err)
+		fail(w, http.StatusServiceUnavailable, "the version history is unavailable")
+		return
+	}
+	type version struct {
+		versions.Version
+		Number string `json:"number"`
+	}
+	out := make([]version, len(vs))
+	for i, v := range vs {
+		out[i] = version{Version: v, Number: v.Number()}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"object": name, "versions": out})
+}
+
+// compareVersions lists every field that differs between two versions of an object.
+func (s *Server) compareVersions(w http.ResponseWriter, r *http.Request) {
+	name, ok := s.browsable(w, r)
+	if !ok {
+		return
+	}
+	vs, err := s.RT.Versions.List(r.Context(), name)
+	if err != nil {
+		slog.Error("reading versions failed", "object", name, "err", err)
+		fail(w, http.StatusServiceUnavailable, "the version history is unavailable")
+		return
+	}
+	from, to := r.URL.Query().Get("from"), r.URL.Query().Get("to")
+	diff, err := versions.Compare(vs, from, to)
+	if err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"object": name, "from": from, "to": to, "changes": diff})
+}
+
+// versionChangeAttempt refuses and records any attempt to change or remove a version.
+func (s *Server) versionChangeAttempt(w http.ResponseWriter, r *http.Request) {
+	actor := "anonymous"
+	if p, err := s.caller(r); err == nil {
+		actor = p.Ref()
+	}
+	object := r.PathValue("name")
+	if !model.ValidName(object, 3, 3) {
+		object = "(invalid name)"
+	}
+	rec := audit.Record{Actor: actor, Action: "object.version_modify_attempt", Object: object, Decision: "deny",
+		Details: details(map[string]string{"method": r.Method, "path": clip(r.URL.Path, 200)})}
+	if err := s.RT.Audit.Write(r.Context(), rec); err != nil {
+		slog.Error("audit write failed", "action", rec.Action, "err", err)
+	}
+	fail(w, http.StatusMethodNotAllowed, "versions are only added by an accepted change")
 }
 
 // session tells the web interface whether sign-in is offered and who is signed in. It
@@ -527,16 +650,10 @@ func (s *Server) setClass(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, authz.ErrForbidden):
 		// The same answer for a missing object and for a missing privilege. The attempt
 		// is on record either way.
-		object := req.Object
-		if !model.ValidName(object, 3, 3) {
-			object = "(invalid name)"
-		}
-		rec := audit.Record{Actor: principalFrom(r).Ref(), Action: "object.class_change_refused", Object: object, Decision: "deny",
-			Details: details(map[string]string{"class": clip(req.Class, 64)})}
-		if err := s.RT.Audit.Write(r.Context(), rec); err != nil {
-			slog.Error("audit write failed", "action", rec.Action, "err", err)
-		}
+		s.refused(r, "object.class_change_refused", req.Object, map[string]string{"class": clip(req.Class, 64)})
 		fail(w, http.StatusForbidden, "you need MODIFY on this object")
+	case errors.Is(err, tags.ErrNotStored):
+		fail(w, http.StatusServiceUnavailable, err.Error())
 	case err != nil:
 		fail(w, http.StatusBadRequest, err.Error())
 	case rv != nil:

@@ -30,6 +30,7 @@ import (
 	"github.com/sanyaden/ostrog/internal/oidctoken"
 	"github.com/sanyaden/ostrog/internal/policy"
 	"github.com/sanyaden/ostrog/internal/tags"
+	"github.com/sanyaden/ostrog/internal/versions"
 	"github.com/sanyaden/ostrog/internal/websession"
 )
 
@@ -279,6 +280,10 @@ type Runtime struct {
 
 	provider identity.Provider   // nil for the file provider
 	verifier *oidctoken.Verifier // nil when no OpenID Connect provider is configured
+	// Versions keeps every accepted change to an object's metadata, beside the audit log.
+	Versions    *versions.Store
+	lastVersion int64
+	versionMu   sync.Mutex
 	// Sessions signs people in to the web interface. Nil when that is not configured.
 	Sessions *websession.Manager
 	syncMu   sync.Mutex
@@ -301,6 +306,55 @@ func (rt *Runtime) sys(action, actor, object, detail string) {
 		slog.Error("audit write failed", "action", action, "object", object, "err", err)
 	}
 }
+
+// objectEvent records a change to an object. An accepted change carries the request id
+// its stored version carries too.
+func (rt *Runtime) objectEvent(e tags.Event) {
+	if e.RequestID == "" {
+		rt.sys(e.Action, e.Actor, e.Object, e.Detail)
+		return
+	}
+	actor := e.Actor
+	if actor == "" {
+		actor = "ostrog"
+	}
+	d, _ := json.Marshal(map[string]string{"detail": e.Detail})
+	rec := audit.Record{Actor: actor, Action: e.Action, Object: e.Object, RequestID: e.RequestID, Details: d}
+	if err := rt.Audit.Write(context.Background(), rec); err != nil {
+		slog.Error("audit write failed", "action", e.Action, "object", e.Object, "err", err)
+	}
+}
+
+func storedChanges(in []tags.FieldChange) []versions.Change {
+	out := make([]versions.Change, len(in))
+	for i, c := range in {
+		out[i] = versions.Change{Field: c.Field, Old: c.Old, New: c.New}
+	}
+	return out
+}
+
+// RefreshStored brings the objects to the state of the stored changes: all of them at
+// start, and afterwards those that other processes stored since the last call.
+func (rt *Runtime) RefreshStored(ctx context.Context) error {
+	rt.versionMu.Lock()
+	defer rt.versionMu.Unlock()
+	vs, err := rt.Versions.After(ctx, rt.lastVersion)
+	if err != nil {
+		return err
+	}
+	for _, v := range vs {
+		changes := make([]tags.FieldChange, len(v.Changes))
+		for i, c := range v.Changes {
+			changes[i] = tags.FieldChange{Field: c.Field, Old: c.Old, New: c.New}
+		}
+		rt.Objects.ApplyStored(v.Object, changes)
+		rt.lastVersion = v.ID
+	}
+	return nil
+}
+
+// StoredRefreshInterval is how often a process looks for changes other processes stored.
+const StoredRefreshInterval = 5 * time.Second
 
 // openAudit opens the audit log where the configuration says it lives.
 func (c *Config) openAudit(ctx context.Context) (*audit.Log, error) {
@@ -404,8 +458,22 @@ func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
 			return nil, err
 		}
 	}
-	if rt.Objects, err = tags.NewRegistry(tcfg, func(e tags.Event) { rt.sys(e.Action, e.Actor, e.Object, e.Detail) }); err != nil {
+	if rt.Objects, err = tags.NewRegistry(tcfg, rt.objectEvent); err != nil {
 		return nil, fmt.Errorf("tags: %w", err)
+	}
+	if rt.Versions, err = versions.Open(ctx, rt.Audit.DB(), rt.Audit.Backend() == "postgres"); err != nil {
+		return nil, err
+	}
+	rt.Objects.PersistWith(func(e tags.Event) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := rt.Versions.Append(ctx, e.Object, e.Actor, e.RequestID, storedChanges(e.Changes))
+		return err
+	})
+	// Objects registered below, and later by discovery, come up in the state of the
+	// stored changes.
+	if err := rt.RefreshStored(ctx); err != nil {
+		return nil, fmt.Errorf("stored changes: %w", err)
 	}
 	if c.GatewayOnlyClass != "" {
 		if err := rt.Objects.Classes().Check(c.GatewayOnlyClass); err != nil {

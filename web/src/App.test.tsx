@@ -333,12 +333,37 @@ const orders = {
   max_class: "personal",
   actions: [{ action: "change_class", allowed: true }],
 };
-const reader = { ...orders, row_filtered: false, actions: [{ action: "change_class", allowed: false, reason: "needs_modify" }] };
+const reader = {
+  ...orders,
+  row_filtered: false,
+  actions: [
+    { action: "edit_description", allowed: false, reason: "needs_modify" },
+    { action: "change_tags", allowed: false, reason: "needs_modify" },
+    { action: "change_class", allowed: false, reason: "needs_modify" },
+    { action: "see_history", allowed: true },
+  ],
+};
+const owned = {
+  ...orders,
+  tag_dictionary: { domain: ["reference", "sales"], tier: ["gold"] },
+  actions: [
+    { action: "edit_description", allowed: true },
+    { action: "change_tags", allowed: true },
+    { action: "change_class", allowed: true },
+    { action: "see_history", allowed: true },
+  ],
+};
+const history = {
+  versions: [
+    { number: "1.1", time: "2026-12-01T10:01:00Z", actor: "user:alice", changes: [{ field: "description", old: "Orders", new: "Customer orders" }, { field: "tag:domain", new: "sales" }] },
+    { number: "2.0", time: "2026-12-02T09:00:00Z", actor: "user:dave", changes: [{ field: "data_class", old: "public", new: "internal" }] },
+  ],
+};
 const ORDERS = "/v1/catalog/objects/tpch.tiny.orders";
 
 /** Opens the object page. The routes returned are the live ones: a test may change them. */
 function openOrders(routes: Record<string, { status: number; body: unknown }>) {
-  const live: Record<string, { status: number; body: unknown }> = { ...up, "/v1/session": alice, ...routes };
+  const live: Record<string, { status: number; body: unknown }> = { ...up, "/v1/session": alice, [ORDERS + "/versions"]: { status: 200, body: { versions: [] } }, ...routes };
   answer(live);
   window.history.replaceState(null, "", BASE + "catalog/tpch.tiny.orders");
   render(<App />);
@@ -441,5 +466,112 @@ describe("Allowed actions per object", () => {
     await screen.findByText(/спершу увійдіть/);
     expect(screen.getAllByRole("link", { name: "Увійти" }).some((a) => a.getAttribute("href") === "/ui/auth/login?return=%2Fui%2Fcatalog%2Ftpch.tiny.orders")).toBe(true);
     expect(calls.some((c) => c.path.startsWith("/v1/catalog"))).toBe(false);
+  });
+});
+
+describe("Editing a description and tags", () => {
+  it("offers the form to a person who may edit, with tags from the dictionary only", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: owned } });
+    const text = (await screen.findByRole("textbox", { name: "Опис" })) as HTMLTextAreaElement;
+    expect(text.value).toBe("Customer orders");
+    const domain = screen.getByRole("combobox", { name: "тег domain" }) as HTMLSelectElement;
+    expect(domain.value).toBe("sales");
+    expect(Array.from(domain.options).map((o) => o.value)).toEqual(["", "reference", "sales"]);
+    expect((screen.getByRole("combobox", { name: "тег tier" }) as HTMLSelectElement).value).toBe("");
+  });
+
+  it("saves the description and tags and says that a version was added", async () => {
+    const routes = openOrders({ [ORDERS]: { status: 200, body: owned }, "/v1/objects/edit": { status: 200, body: { changed: true } } });
+    fireEvent.change(await screen.findByRole("textbox", { name: "Опис" }), { target: { value: "Orders of customers" } });
+    fireEvent.change(screen.getByRole("combobox", { name: "тег domain" }), { target: { value: "" } });
+    fireEvent.change(screen.getByRole("combobox", { name: "тег tier" }), { target: { value: "gold" } });
+    routes[ORDERS] = { status: 200, body: { ...owned, comment: "Orders of customers", tags: { tier: "gold" } } };
+    fireEvent.click(screen.getByRole("button", { name: "Зберегти" }));
+    await waitFor(() => expect(calls.some((c) => c.path === "/v1/objects/edit")).toBe(true));
+    const call = calls.find((c) => c.path === "/v1/objects/edit");
+    expect(call?.headers["X-Ostrog-CSRF"]).toBe("c-1");
+    expect(JSON.parse(call?.body ?? "{}")).toEqual({ object: "tpch.tiny.orders", description: "Orders of customers", tags: { tier: "gold" } });
+    await waitFor(() => expect((screen.getByRole("textbox", { name: "Опис" }) as HTMLTextAreaElement).value).toBe("Orders of customers"));
+    await waitFor(() => expect(calls.filter((c) => c.path === ORDERS + "/versions").length).toBeGreaterThan(1));
+  });
+
+  it("Scenario: Nothing changed - says that there is no new version", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: owned }, "/v1/objects/edit": { status: 200, body: { changed: false } } });
+    fireEvent.click(await screen.findByRole("button", { name: "Зберегти" }));
+    expect(await screen.findByText("Нічого не змінилося, тож нової версії немає.")).toBeTruthy();
+  });
+
+  it("Scenario: No MODIFY - a reader gets no form, and a stale page is told so", async () => {
+    const routes = openOrders({ [ORDERS]: { status: 200, body: owned }, "/v1/objects/edit": { status: 403, body: {} } });
+    const save = await screen.findByRole("button", { name: "Зберегти" });
+    routes[ORDERS] = { status: 200, body: reader };
+    fireEvent.click(save);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Зберегти" })).toBeNull());
+    expect(screen.getByText("Щоб змінити опис і теги, потрібне право MODIFY на цей об'єкт.")).toBeTruthy();
+  });
+
+  it("Scenario: Tag outside the dictionary - a save the service does not accept says so", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: owned }, "/v1/objects/edit": { status: 400, body: {} } });
+    fireEvent.click(await screen.findByRole("button", { name: "Зберегти" }));
+    expect((await screen.findByText("Сервіс не прийняв ці зміни.")).getAttribute("role")).toBe("alert");
+  });
+
+  it("shows a save that failed as an error", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: owned }, "/v1/objects/edit": { status: 503, body: {} } });
+    fireEvent.click(await screen.findByRole("button", { name: "Зберегти" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("503");
+  });
+});
+
+describe("Version history of an object", () => {
+  it("says so when nothing was changed yet", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: reader } });
+    expect(await screen.findByText("Змін ще не було: діє початковий стан, версія 1.0.")).toBeTruthy();
+  });
+
+  it("lists the versions, newest first, with who changed what", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: reader }, [ORDERS + "/versions"]: { status: 200, body: history } });
+    const first = await screen.findByRole("row", { name: /^2\.0/ });
+    expect(first.textContent).toContain("user:dave");
+    expect(first.textContent).toContain("клас даних: «public» → «internal»");
+    const second = screen.getByRole("row", { name: /^1\.1/ });
+    expect(second.textContent).toContain("опис: «Orders» → «Customer orders»");
+    expect(second.textContent).toContain("тег domain: додано «sales»");
+    const rows = screen.getAllByRole("row").map((r) => r.textContent ?? "");
+    expect(rows.findIndex((r) => r.startsWith("2.0"))).toBeLessThan(rows.findIndex((r) => r.startsWith("1.1")));
+  });
+
+  it("Scenario: Compare - asks the service for two versions and lists each differing field once", async () => {
+    openOrders({
+      [ORDERS]: { status: 200, body: reader },
+      [ORDERS + "/versions"]: { status: 200, body: history },
+      [ORDERS + "/versions/compare"]: { status: 200, body: { changes: [{ field: "tag:domain", old: "sales" }, { field: "data_class", old: "public", new: "internal" }] } },
+    });
+    const from = (await screen.findByRole("combobox", { name: "Від версії" })) as HTMLSelectElement;
+    expect(from.value).toBe("1.0");
+    expect((screen.getByRole("combobox", { name: "До версії" }) as HTMLSelectElement).value).toBe("2.0");
+    fireEvent.change(from, { target: { value: "1.1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Показати відмінності" }));
+    expect(await screen.findByText("тег domain: прибрано «sales»")).toBeTruthy();
+    expect(calls.some((c) => c.path === ORDERS + "/versions/compare?from=1.1&to=2.0")).toBe(true);
+  });
+
+  it("says so when two versions do not differ", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: reader }, [ORDERS + "/versions"]: { status: 200, body: history }, [ORDERS + "/versions/compare"]: { status: 200, body: { changes: [] } } });
+    fireEvent.click(await screen.findByRole("button", { name: "Показати відмінності" }));
+    expect(await screen.findByText("Ці версії не відрізняються.")).toBeTruthy();
+  });
+
+  it("shows a history that cannot be read as an error, not as an empty history", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: reader }, [ORDERS + "/versions"]: { status: 503, body: {} } });
+    expect((await screen.findByRole("alert")).textContent).toContain("503");
+    expect(screen.queryByText(/Змін ще не було/)).toBeNull();
+  });
+
+  it("has no way to change or remove a version", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: owned }, [ORDERS + "/versions"]: { status: 200, body: history } });
+    const section = (await screen.findByRole("heading", { name: "Історія версій" })).closest("section") as HTMLElement;
+    await screen.findByRole("row", { name: /^2\.0/ });
+    expect(Array.from(section.querySelectorAll("button")).map((b) => b.textContent)).toEqual(["Показати відмінності"]);
   });
 });
