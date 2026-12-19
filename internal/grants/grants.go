@@ -227,6 +227,24 @@ func (s *Store) TransferOwnership(by model.Principal, securable, newOwner string
 	return nil
 }
 
+// AdoptOwner records the owner of a securable that came into being at run time, such as
+// an uploaded file whose uploader owns it. The caller has decided that this is right:
+// no privilege is checked here, and a securable that already has an owner keeps it.
+func (s *Store) AdoptOwner(securable, owner string) error {
+	if err := checkSecurable(securable); err != nil {
+		return err
+	}
+	if err := s.check(owner); err != nil {
+		return fmt.Errorf("owner %q: %w", owner, err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.owners[securable] == "" {
+		s.owners[securable] = owner
+	}
+	return nil
+}
+
 // Grants lists grantee -> privileges on one securable, sorted.
 func (s *Store) Grants(securable string) map[string][]Privilege {
 	s.mu.RLock()

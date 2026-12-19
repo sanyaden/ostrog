@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	"github.com/sanyaden/ostrog/internal/model"
 	"github.com/sanyaden/ostrog/internal/policy"
 	"github.com/sanyaden/ostrog/internal/tags"
+	"github.com/sanyaden/ostrog/internal/uploads"
 	"github.com/sanyaden/ostrog/internal/versions"
 	"github.com/sanyaden/ostrog/internal/websession"
 	"github.com/sanyaden/ostrog/internal/webui"
@@ -90,6 +92,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/catalog/objects/{name}/requests", s.user(s.listRequests))
 	mux.HandleFunc("GET /v1/catalog/schemas/{schema}/descriptions", s.user(s.exportDescriptions))
 	mux.HandleFunc("POST /v1/descriptions/import", s.user(s.importDescriptions))
+	mux.HandleFunc("GET /v1/uploads/config", s.user(s.uploadsConfig))
+	mux.HandleFunc("POST /v1/uploads", s.user(s.upload))
+	mux.HandleFunc("GET /v1/files/{name}", s.user(s.download))
 	mux.HandleFunc("POST /v1/requests", s.user(s.fileRequest))
 	mux.HandleFunc("POST /v1/requests/{id}/{decision}", s.user(s.decideRequest))
 
@@ -212,9 +217,90 @@ func (s *Server) object(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "there is no such object, or you may not see it")
 	case err != nil:
 		fail(w, http.StatusServiceUnavailable, err.Error())
+	case page.Type == uploads.TypeFile && s.RT.Uploads != nil:
+		// An uploaded file: its stored facts, and whether this person may have its bytes.
+		out := struct {
+			brain.ObjectPage
+			File *uploads.File `json:"file,omitempty"`
+		}{ObjectPage: page}
+		if f, err := s.RT.Uploads.Get(r.Context(), principalFrom(r), page.Name); err == nil {
+			out.File = &f
+			out.Actions = append(out.Actions, brain.Action{Name: "download", Allowed: s.RT.Uploads.MayRead(principalFrom(r), page.Name), Reason: "not_readable"})
+			if out.Actions[len(out.Actions)-1].Allowed {
+				out.Actions[len(out.Actions)-1].Reason = ""
+			}
+		}
+		writeJSON(w, http.StatusOK, out)
 	default:
 		writeJSON(w, http.StatusOK, page)
 	}
+}
+
+// uploadsConfig says whether uploads are on, and their limits.
+func (s *Server) uploadsConfig(w http.ResponseWriter, _ *http.Request) {
+	if s.RT.Uploads == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false})
+		return
+	}
+	maxBytes, ext := s.RT.Uploads.Limits()
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "max_bytes": maxBytes, "extensions": ext, "classes": s.RT.Objects.Classes()})
+}
+
+// upload takes a file as the request body and registers it in a schema. What it is
+// comes in the query: schema, file (the file's name), and optionally name, class and
+// description.
+func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
+	if s.RT.Uploads == nil {
+		fail(w, http.StatusNotFound, "uploads are not configured")
+		return
+	}
+	q := r.URL.Query()
+	maxBytes, _ := s.RT.Uploads.Limits()
+	f, err := s.RT.Uploads.Upload(r.Context(), principalFrom(r), uploads.Request{Schema: q.Get("schema"), Name: q.Get("name"), Class: q.Get("class"),
+		FileName: q.Get("file"), Description: q.Get("description")}, http.MaxBytesReader(w, r.Body, maxBytes+1))
+	var tooLarge *http.MaxBytesError
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusCreated, f)
+	case errors.Is(err, uploads.ErrForbidden):
+		fail(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, uploads.ErrTooLarge), errors.As(err, &tooLarge):
+		fail(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("the file is over the limit of %d bytes", maxBytes))
+	case errors.Is(err, uploads.ErrExists):
+		fail(w, http.StatusConflict, err.Error())
+	case errors.Is(err, uploads.ErrInvalid):
+		fail(w, http.StatusBadRequest, err.Error())
+	default:
+		slog.Error("upload failed", "err", err)
+		fail(w, http.StatusServiceUnavailable, "the file could not be stored")
+	}
+}
+
+// download hands the bytes of an uploaded file to a person who may read it. It is always
+// sent as a download, never as a page the browser would show.
+func (s *Server) download(w http.ResponseWriter, r *http.Request) {
+	if s.RT.Uploads == nil {
+		fail(w, http.StatusNotFound, uploads.ErrNotFound.Error())
+		return
+	}
+	f, body, err := s.RT.Uploads.Open(r.Context(), principalFrom(r), r.PathValue("name"))
+	switch {
+	case errors.Is(err, uploads.ErrNotFound):
+		fail(w, http.StatusNotFound, err.Error())
+		return
+	case errors.Is(err, uploads.ErrDenied):
+		fail(w, http.StatusForbidden, err.Error())
+		return
+	case err != nil:
+		slog.Error("download failed", "err", err)
+		fail(w, http.StatusServiceUnavailable, "the file is unavailable")
+		return
+	}
+	defer func() { _ = body.Close() }()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatInt(f.Size, 10))
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": f.FileName}))
+	_, _ = io.Copy(w, body)
 }
 
 // refused records a change that was not allowed. The answer to the caller is the same

@@ -33,6 +33,7 @@ import (
 	"github.com/sanyaden/ostrog/internal/oidctoken"
 	"github.com/sanyaden/ostrog/internal/policy"
 	"github.com/sanyaden/ostrog/internal/tags"
+	"github.com/sanyaden/ostrog/internal/uploads"
 	"github.com/sanyaden/ostrog/internal/versions"
 	"github.com/sanyaden/ostrog/internal/websession"
 )
@@ -126,6 +127,14 @@ type Config struct {
 		ChangeRules string `yaml:"change_rules"`
 		Connectors  string `yaml:"connectors"`
 	} `yaml:"files"`
+
+	// Uploads lets people add files through the web interface and the API. It is off
+	// until Dir names the directory that keeps the files.
+	Uploads struct {
+		Dir        string   `yaml:"dir"`
+		MaxBytes   int64    `yaml:"max_bytes"`  // default 100 MiB
+		Extensions []string `yaml:"extensions"` // default: csv, tsv, json, jsonl, parquet, txt, md, pdf
+	} `yaml:"uploads"`
 
 	// DescriptionsImport limits a CSV of descriptions that a person imports.
 	DescriptionsImport struct {
@@ -282,6 +291,8 @@ type Runtime struct {
 	Grants    *grants.Store
 	Objects   *tags.Registry
 	Policies  *policy.Store
+	// Uploads takes and serves uploaded files; nil when uploads are not configured.
+	Uploads *uploads.Service
 	// Descriptions exports and imports descriptions as CSV.
 	Descriptions *descio.Service
 	// ChangeRules holds the change rules in force.
@@ -367,6 +378,11 @@ func (rt *Runtime) RefreshStored(ctx context.Context) error {
 		}
 		rt.Objects.ApplyStored(v.Object, changes)
 		rt.lastVersion = v.ID
+	}
+	if rt.Uploads != nil {
+		// Files other processes took. One that cannot be registered here is reported
+		// and does not hold back the rest.
+		return rt.Uploads.Load(ctx)
 	}
 	return nil
 }
@@ -576,6 +592,25 @@ func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
 	}
 	rt.ChangeRules = changerules.NewStore(rt.Objects.Classes())
 	rt.Requests.Rules = rt.ChangeRules
+	if c.Uploads.Dir != "" {
+		store, err := uploads.NewDir(c.Path(c.Uploads.Dir))
+		if err != nil {
+			return nil, err
+		}
+		rt.Uploads, err = uploads.New(ctx, rt.Audit.DB(), rt.Audit.Backend() == "postgres", rt.Authz, store, func(ctx context.Context, action, actor, object, decision, detail string) error {
+			d, _ := json.Marshal(map[string]string{"detail": detail})
+			return rt.Audit.Write(ctx, audit.Record{Actor: actor, Action: action, Object: object, Decision: decision, Details: d})
+		})
+		if err != nil {
+			return nil, err
+		}
+		rt.Uploads.MaxBytes, rt.Uploads.Extensions = c.Uploads.MaxBytes, c.Uploads.Extensions
+		if err := rt.Uploads.Load(ctx); err != nil {
+			// A stored file that no longer fits the configuration stays closed; the
+			// service still starts.
+			slog.Error("some uploaded files could not be registered", "err", err)
+		}
+	}
 	rt.Descriptions = &descio.Service{Authz: rt.Authz, Requests: rt.Requests, MaxBytes: c.DescriptionsImport.MaxBytes, MaxRows: c.DescriptionsImport.MaxRows, Record: rt.Requests.Record}
 	if c.Files.ChangeRules != "" {
 		if _, err := rt.ReloadChangeRules(); err != nil {

@@ -1,7 +1,7 @@
 // Copyright 2026 The Ostrog Authors
 // SPDX-License-Identifier: Apache-2.0
 import { type FormEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useState } from "react";
-import { ApiError, type ObjectPage, changeClass, objectPage } from "./api";
+import { ApiError, type ObjectPage, changeClass, fileAddress, objectPage } from "./api";
 import type { Key } from "./i18n";
 import { EditForm, History, RuleHint } from "./ObjectEdit";
 import { Requests } from "./Requests";
@@ -143,6 +143,32 @@ export function ObjectPageView({ name, csrf, lang, t, back, onBack, onError }: {
             <dt>{t("object.reading")}</dt>
             <dd className={page.readable ? "ok" : "warn"}>{page.readable ? (page.rowFiltered ? t("object.filtered") : t("object.readable")) : t("object.notReadable")}</dd>
           </dl>
+          {page.file && (
+            <section aria-labelledby="file-title">
+              <h2 id="file-title">{t("file.title")}</h2>
+              <dl className="facts">
+                <dt>{t("file.name")}</dt>
+                <dd>{page.file.fileName}</dd>
+                <dt>{t("file.size")}</dt>
+                <dd>{t("file.bytes", { n: page.file.size })}</dd>
+                <dt>SHA-256</dt>
+                <dd>{page.file.sha256}</dd>
+                <dt>{t("file.added")}</dt>
+                <dd>
+                  {page.file.owner}, {Number.isNaN(Date.parse(page.file.created)) ? page.file.created : new Date(page.file.created).toLocaleString(lang)}
+                </dd>
+              </dl>
+              {page.actions.some((a) => a.action === "download" && a.allowed) ? (
+                <p>
+                  <a href={fileAddress(page.name)} download>
+                    {t("file.download")}
+                  </a>
+                </p>
+              ) : (
+                <p>{t("file.noDownload")}</p>
+              )}
+            </section>
+          )}
           <section aria-labelledby="columns-title" className="results">
             <h2 id="columns-title">{t("object.columns")}</h2>
             {page.columns.length === 0 ? (

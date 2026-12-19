@@ -1,9 +1,10 @@
 // Copyright 2026 The Ostrog Authors
 // SPDX-License-Identifier: Apache-2.0
 import { type MouseEvent, useCallback, useEffect, useState } from "react";
-import { ApiError, type ServiceState, type Session, serviceState, session, signInAddress, signOut } from "./api";
+import { ApiError, type ServiceState, type Session, serviceState, session, signInAddress, signOut, uploadConfig } from "./api";
 import { CatalogPageView } from "./Catalog";
 import { DescriptionsPage } from "./Descriptions";
+import { UploadPage } from "./Upload";
 import { ObjectPageView } from "./ObjectPage";
 import { type Key, type Lang, initialLang, saveLang, translate } from "./i18n";
 import { Logo } from "./Logo";
@@ -142,6 +143,7 @@ function Account({ state, t }: { state: SessionState; t: T }) {
 
 const CATALOG = "catalog";
 const DESCRIPTIONS = "descriptions";
+const UPLOAD = "upload";
 
 function safeDecode(part: string): string | null {
   try {
@@ -168,6 +170,14 @@ export function App() {
   }, []);
   useEffect(loadSession, [loadSession]);
   const signedIn = Boolean(ses?.signIn && ses.user);
+  // The upload screen is offered only where the server takes uploads.
+  const [uploads, setUploads] = useState(false);
+  useEffect(() => {
+    if (!signedIn) return;
+    uploadConfig()
+      .then((c) => setUploads(c.enabled))
+      .catch(() => setUploads(false));
+  }, [signedIn]);
 
   useEffect(() => {
     const onPop = () => setPath(currentPath());
@@ -203,6 +213,11 @@ export function App() {
             <a href={BASE + DESCRIPTIONS} aria-current={path === DESCRIPTIONS ? "page" : undefined} onClick={(e) => go(e, DESCRIPTIONS)}>
               {t("nav.descriptions")}
             </a>
+            {uploads && (
+              <a href={BASE + UPLOAD} aria-current={path === UPLOAD ? "page" : undefined} onClick={(e) => go(e, UPLOAD)}>
+                {t("nav.upload")}
+              </a>
+            )}
             <a href={BASE} aria-current={path === "" ? "page" : undefined} onClick={(e) => go(e, "")}>
               {t("nav.state")}
             </a>
@@ -241,10 +256,18 @@ export function App() {
           />
         ) : path === DESCRIPTIONS && signedIn && ses?.csrf ? (
           <DescriptionsPage csrf={ses.csrf} t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
-        ) : (path === CATALOG || path === DESCRIPTIONS || objectName !== null) && ses?.signIn ? (
+        ) : path === UPLOAD && signedIn && ses?.csrf ? (
+          <UploadPage
+            csrf={ses.csrf}
+            t={t}
+            objectAddress={(name) => BASE + CATALOG + "/" + encodeURIComponent(name)}
+            onOpen={(e, name) => go(e, CATALOG + "/" + encodeURIComponent(name))}
+            onError={(error) => <ErrorBox error={error} t={t} />}
+          />
+        ) : (path === CATALOG || path === DESCRIPTIONS || path === UPLOAD || objectName !== null) && ses?.signIn ? (
           <section aria-labelledby="page-title">
-            <h1 id="page-title">{t(path === DESCRIPTIONS ? "desc.title" : "catalog.title")}</h1>
-            <p>{t(path === DESCRIPTIONS ? "desc.signIn" : "catalog.signIn")}</p>
+            <h1 id="page-title">{t(path === DESCRIPTIONS ? "desc.title" : path === UPLOAD ? "upload.title" : "catalog.title")}</h1>
+            <p>{t(path === DESCRIPTIONS ? "desc.signIn" : path === UPLOAD ? "upload.signIn" : "catalog.signIn")}</p>
             <p>
               <a href={signInAddress(BASE + path)}>{t("session.signIn")}</a>
             </p>
