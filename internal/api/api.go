@@ -17,6 +17,7 @@ import (
 	"github.com/sanyaden/ostrog/internal/audit"
 	"github.com/sanyaden/ostrog/internal/authz"
 	"github.com/sanyaden/ostrog/internal/brain"
+	"github.com/sanyaden/ostrog/internal/changereq"
 	"github.com/sanyaden/ostrog/internal/config"
 	"github.com/sanyaden/ostrog/internal/gateway"
 	"github.com/sanyaden/ostrog/internal/model"
@@ -82,6 +83,9 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc(m+" /v1/catalog/objects/{name}/versions/{rest...}", s.versionChangeAttempt)
 	}
 	mux.HandleFunc("POST /v1/objects/edit", s.user(s.editObject))
+	mux.HandleFunc("GET /v1/catalog/objects/{name}/requests", s.user(s.listRequests))
+	mux.HandleFunc("POST /v1/requests", s.user(s.fileRequest))
+	mux.HandleFunc("POST /v1/requests/{id}/{decision}", s.user(s.decideRequest))
 
 	// Sign-in to the web interface, when it is configured. Without it the routes do not
 	// exist, and the interface offers no sign-in.
@@ -245,6 +249,82 @@ func (s *Server) editObject(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusOK, map[string]any{"changed": changed})
 	}
+}
+
+// requestAnswer writes the outcome of filing or deciding a request.
+func requestAnswer(w http.ResponseWriter, ok int, r changereq.Request, err error) {
+	switch {
+	case err == nil:
+		writeJSON(w, ok, r)
+	case errors.Is(err, changereq.ErrNotFound):
+		fail(w, http.StatusNotFound, changereq.ErrNotFound.Error())
+	case errors.Is(err, changereq.ErrForbidden), errors.Is(err, changereq.ErrOwn):
+		fail(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, changereq.ErrStale), errors.Is(err, changereq.ErrClosed):
+		// The request comes back with the current and the proposed value.
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "request": r})
+	case errors.Is(err, changereq.ErrInvalid):
+		fail(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, tags.ErrNotStored):
+		fail(w, http.StatusServiceUnavailable, err.Error())
+	default:
+		slog.Error("change request failed", "err", err)
+		fail(w, http.StatusServiceUnavailable, "change requests are unavailable")
+	}
+}
+
+// fileRequest opens a request to change an object's description or one tag.
+func (s *Server) fileRequest(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Object string  `json:"object"`
+		Field  string  `json:"field"`
+		Value  *string `json:"value"`
+		Reason string  `json:"reason"`
+	}
+	if !readJSON(w, r, 1<<16, &req) {
+		return
+	}
+	out, err := s.RT.Requests.File(r.Context(), principalFrom(r), req.Object, req.Field, req.Value, req.Reason)
+	requestAnswer(w, http.StatusCreated, out, err)
+}
+
+// listRequests lists the requests on an object for whoever may see it.
+func (s *Server) listRequests(w http.ResponseWriter, r *http.Request) {
+	list, err := s.RT.Requests.List(r.Context(), principalFrom(r), r.PathValue("name"))
+	if err != nil {
+		requestAnswer(w, 0, changereq.Request{}, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"requests": list})
+}
+
+// decideRequest approves, rejects or withdraws a request.
+func (s *Server) decideRequest(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		fail(w, http.StatusNotFound, changereq.ErrNotFound.Error())
+		return
+	}
+	var out changereq.Request
+	p := principalFrom(r)
+	switch r.PathValue("decision") {
+	case "approve":
+		out, err = s.RT.Requests.Approve(r.Context(), p, id)
+	case "withdraw":
+		out, err = s.RT.Requests.Withdraw(r.Context(), p, id)
+	case "reject":
+		var req struct {
+			Reason string `json:"reason"`
+		}
+		if !readJSON(w, r, 1<<16, &req) {
+			return
+		}
+		out, err = s.RT.Requests.Reject(r.Context(), p, id, req.Reason)
+	default:
+		fail(w, http.StatusNotFound, "a request is approved, rejected or withdrawn")
+		return
+	}
+	requestAnswer(w, http.StatusOK, out, err)
 }
 
 // browsable answers whether the caller may see the object; when not, it has already

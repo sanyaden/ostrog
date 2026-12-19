@@ -35,6 +35,8 @@ type Event struct {
 	Action, Actor, Object, Detail string
 	// RequestID ties the audit record of a change to its stored version.
 	RequestID string
+	// Requester is who asked for the change, when it is applied on someone's request.
+	Requester string
 	// Changes lists the fields an accepted change touches, with old and new values.
 	Changes []FieldChange
 }
@@ -168,6 +170,11 @@ func (r *Registry) ApplyStored(object string, changes []FieldChange) {
 // dictionary. It reports whether anything changed. The caller is responsible for
 // checking that by may modify the object.
 func (r *Registry) Edit(by model.Principal, name string, comment *string, newTags map[string]string) (bool, error) {
+	return r.EditFor(by, "", name, comment, newTags)
+}
+
+// EditFor is Edit for a change applied on the request of requester (a typed reference).
+func (r *Registry) EditFor(by model.Principal, requester, name string, comment *string, newTags map[string]string) (bool, error) {
 	if newTags != nil {
 		if err := r.ValidateTags(newTags); err != nil {
 			return false, err
@@ -222,12 +229,15 @@ func (r *Registry) Edit(by model.Principal, name string, comment *string, newTag
 	if len(changes) == 0 {
 		return false, nil // a save that changes nothing is not a change
 	}
-	e := Event{Action: "object.edit", Actor: by.Ref(), Object: name, RequestID: requestID(), Changes: changes}
+	e := Event{Action: "object.edit", Actor: by.Ref(), Object: name, RequestID: requestID(), Requester: requester, Changes: changes}
 	fields := make([]string, len(changes))
 	for i, c := range changes {
 		fields[i] = c.Field
 	}
 	e.Detail = strings.Join(fields, ", ")
+	if requester != "" {
+		e.Detail += " (requested by " + requester + ")"
+	}
 	if err := r.commitLocked(e); err != nil {
 		return false, err
 	}

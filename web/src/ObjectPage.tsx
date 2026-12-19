@@ -4,6 +4,7 @@ import { type FormEvent, type MouseEvent, type ReactNode, useCallback, useEffect
 import { ApiError, type ObjectPage, changeClass, objectPage } from "./api";
 import type { Key } from "./i18n";
 import { EditForm, History } from "./ObjectEdit";
+import { Requests } from "./Requests";
 
 type T = (key: Key, vars?: Record<string, string | number>) => string;
 
@@ -77,7 +78,7 @@ function ClassChange({ page, csrf, t, outcome, setOutcome, onDone, onError }: { 
   );
 }
 
-export function ObjectPageView({ name, csrf, lang, t, back, onBack, onError }: { name: string; csrf: string; lang: string; t: T; back: string; onBack: (e: MouseEvent<HTMLAnchorElement>) => void; onError: (error: ApiError) => ReactNode }) {
+export function ObjectPageView({ name, csrf, user, lang, t, back, onBack, onError }: { name: string; csrf: string; user: string; lang: string; t: T; back: string; onBack: (e: MouseEvent<HTMLAnchorElement>) => void; onError: (error: ApiError) => ReactNode }) {
   const [page, setPage] = useState<ObjectPage | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const [loading, setLoading] = useState(true);
@@ -160,6 +161,7 @@ export function ObjectPageView({ name, csrf, lang, t, back, onBack, onError }: {
           </section>
           <EditForm key={page.comment + "|" + JSON.stringify(page.tags)} page={page} csrf={csrf} t={t} onDone={load} onError={setError} />
           <ClassChange key={page.dataClass} page={page} csrf={csrf} t={t} outcome={outcome} setOutcome={setOutcome} onDone={load} onError={setError} />
+          <Requests page={page} csrf={csrf} user={user} lang={lang} t={t} onDone={load} onError={setError} />
           {page.actions.some((a) => a.action === "see_history" && a.allowed) && (
             <History name={page.name} stamp={page.dataClass + "|" + page.comment + "|" + JSON.stringify(page.tags)} lang={lang} t={t} onError={setError} />
           )}

@@ -1,6 +1,6 @@
 // Copyright 2026 The Ostrog Authors
 // SPDX-License-Identifier: Apache-2.0
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App, BASE } from "./App";
 
@@ -363,7 +363,7 @@ const ORDERS = "/v1/catalog/objects/tpch.tiny.orders";
 
 /** Opens the object page. The routes returned are the live ones: a test may change them. */
 function openOrders(routes: Record<string, { status: number; body: unknown }>) {
-  const live: Record<string, { status: number; body: unknown }> = { ...up, "/v1/session": alice, [ORDERS + "/versions"]: { status: 200, body: { versions: [] } }, ...routes };
+  const live: Record<string, { status: number; body: unknown }> = { ...up, "/v1/session": alice, [ORDERS + "/versions"]: { status: 200, body: { versions: [] } }, [ORDERS + "/requests"]: { status: 200, body: { requests: [] } }, ...routes };
   answer(live);
   window.history.replaceState(null, "", BASE + "catalog/tpch.tiny.orders");
   render(<App />);
@@ -573,5 +573,126 @@ describe("Version history of an object", () => {
     const section = (await screen.findByRole("heading", { name: "Історія версій" })).closest("section") as HTMLElement;
     await screen.findByRole("row", { name: /^2\.0/ });
     expect(Array.from(section.querySelectorAll("button")).map((b) => b.textContent)).toEqual(["Показати відмінності"]);
+  });
+});
+
+const asker = { ...reader, tag_dictionary: { domain: ["reference", "sales"] }, actions: [...reader.actions, { action: "request_change", allowed: true }] };
+const pending = { id: 7, object: "tpch.tiny.orders", field: "description", value: "Orders of customers", base: "Customer orders", current: "Customer orders", reason: "Clearer", requester: "user:bob", assignee: "user:alice", status: "open", created: "2026-12-03T09:00:00Z" };
+const REQUESTS = ORDERS + "/requests";
+
+describe("Change requests", () => {
+  it("Scenario: Reader requests a change - sends the field, the value and the reason", async () => {
+    const routes = openOrders({ [ORDERS]: { status: 200, body: asker }, "/v1/requests": { status: 201, body: { ...pending, requester: "user:alice" } } });
+    const form = await screen.findByRole("form", { name: "Новий запит на зміну" });
+    expect(await screen.findByText("Запитів на зміни цього об'єкта ще не було.")).toBeTruthy();
+    fireEvent.change(within(form).getByRole("textbox", { name: "Нове значення" }), { target: { value: "Orders of customers" } });
+    fireEvent.change(within(form).getByRole("textbox", { name: "Навіщо" }), { target: { value: "Clearer" } });
+    routes[REQUESTS] = { status: 200, body: { requests: [{ ...pending, requester: "user:alice" }] } };
+    fireEvent.click(within(form).getByRole("button", { name: "Надіслати запит" }));
+    expect(await screen.findByText(/Запит надіслано/)).toBeTruthy();
+    const call = calls.find((c) => c.path === "/v1/requests");
+    expect(call?.headers["X-Ostrog-CSRF"]).toBe("c-1");
+    expect(JSON.parse(call?.body ?? "{}")).toEqual({ object: "tpch.tiny.orders", field: "description", value: "Orders of customers", reason: "Clearer" });
+    // Their own request: they may withdraw it, and nothing offers to approve it.
+    const row = await screen.findByRole("row", { name: /^7/ });
+    expect(row.textContent).toContain("опис: «Customer orders» → «Orders of customers»");
+    expect(row.textContent).toContain("Чекає на user:alice");
+    expect(within(row).getByRole("button", { name: "Відкликати" })).toBeTruthy();
+    expect(within(row).queryByRole("button", { name: "Схвалити" })).toBeNull();
+  });
+
+  it("proposes a tag from the dictionary, or its removal", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: asker }, "/v1/requests": { status: 201, body: pending } });
+    const form = await screen.findByRole("form", { name: "Новий запит на зміну" });
+    fireEvent.change(within(form).getByRole("combobox", { name: "Що змінити" }), { target: { value: "tag:domain" } });
+    const value = within(form).getByRole("combobox", { name: "Нове значення" });
+    expect(Array.from(value.querySelectorAll("option")).map((o) => o.textContent)).toEqual(["без тегу", "reference", "sales"]);
+    fireEvent.change(value, { target: { value: "reference" } });
+    fireEvent.change(within(form).getByRole("textbox", { name: "Навіщо" }), { target: { value: "It is reference data" } });
+    fireEvent.click(within(form).getByRole("button", { name: "Надіслати запит" }));
+    await screen.findByText(/Запит надіслано/);
+    expect(JSON.parse(calls.find((c) => c.path === "/v1/requests")?.body ?? "{}")).toEqual({ object: "tpch.tiny.orders", field: "tag:domain", value: "reference", reason: "It is reference data" });
+  });
+
+  it("offers no request form to someone who may edit directly", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: { ...owned, actions: [...owned.actions, { action: "request_change", allowed: false, reason: "edit_directly" }] } } });
+    expect(await screen.findByText("Запитів на зміни цього об'єкта ще не було.")).toBeTruthy();
+    expect(screen.queryByRole("form", { name: "Новий запит на зміну" })).toBeNull();
+  });
+
+  it("says so when the service does not accept a request", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: asker }, "/v1/requests": { status: 400, body: {} } });
+    const form = await screen.findByRole("form", { name: "Новий запит на зміну" });
+    fireEvent.change(within(form).getByRole("textbox", { name: "Навіщо" }), { target: { value: "x" } });
+    fireEvent.click(within(form).getByRole("button", { name: "Надіслати запит" }));
+    expect((await screen.findByText(/Сервіс не прийняв цей запит/)).getAttribute("role")).toBe("alert");
+  });
+
+  it("Scenario: Owner approves - applies the change and reloads the object", async () => {
+    const routes = openOrders({ [ORDERS]: { status: 200, body: owned }, [REQUESTS]: { status: 200, body: { requests: [pending] } }, "/v1/requests/7/approve": { status: 200, body: { ...pending, status: "approved" } } });
+    const row = await screen.findByRole("row", { name: /^7/ });
+    expect(within(row).queryByRole("button", { name: "Відкликати" })).toBeNull();
+    routes[ORDERS] = { status: 200, body: { ...owned, comment: "Orders of customers" } };
+    routes[REQUESTS] = { status: 200, body: { requests: [{ ...pending, status: "approved", decided_by: "user:alice", current: "Orders of customers" }] } };
+    fireEvent.click(within(row).getByRole("button", { name: "Схвалити" }));
+    expect(await screen.findByText(/Запит схвалено, зміну застосовано/)).toBeTruthy();
+    expect(calls.find((c) => c.path === "/v1/requests/7/approve")?.headers["X-Ostrog-CSRF"]).toBe("c-1");
+    await waitFor(() => expect(screen.getByRole("row", { name: /^7/ }).textContent).toContain("Схвалено"));
+    await waitFor(() => expect(screen.getAllByText("Orders of customers").length).toBeGreaterThan(0));
+    expect(within(screen.getByRole("row", { name: /^7/ })).queryByRole("button")).toBeNull();
+  });
+
+  it("Scenario: Owner rejects - needs a reason and sends it", async () => {
+    const routes = openOrders({ [ORDERS]: { status: 200, body: owned }, [REQUESTS]: { status: 200, body: { requests: [pending] } }, "/v1/requests/7/reject": { status: 200, body: { ...pending, status: "rejected" } } });
+    const row = await screen.findByRole("row", { name: /^7/ });
+    fireEvent.click(within(row).getByRole("button", { name: "Відхилити" }));
+    expect((await screen.findByText("Щоб відхилити запит, вкажіть причину.")).getAttribute("role")).toBe("alert");
+    expect(calls.some((c) => c.path === "/v1/requests/7/reject")).toBe(false);
+    fireEvent.change(within(row).getByRole("textbox", { name: "Причина відхилення запиту 7" }), { target: { value: "Not accurate" } });
+    routes[REQUESTS] = { status: 200, body: { requests: [{ ...pending, status: "rejected", decided_by: "user:alice", decision_reason: "Not accurate" }] } };
+    fireEvent.click(within(row).getByRole("button", { name: "Відхилити" }));
+    expect(await screen.findByText("Запит відхилено.")).toBeTruthy();
+    expect(JSON.parse(calls.find((c) => c.path === "/v1/requests/7/reject")?.body ?? "{}")).toEqual({ reason: "Not accurate" });
+    await waitFor(() => expect(screen.getByRole("row", { name: /^7/ }).textContent).toContain("Not accurate"));
+  });
+
+  it("Scenario: Requester withdraws their own request", async () => {
+    const mine = { ...pending, requester: "user:alice" };
+    const routes = openOrders({ [ORDERS]: { status: 200, body: asker }, [REQUESTS]: { status: 200, body: { requests: [mine] } }, "/v1/requests/7/withdraw": { status: 200, body: { ...mine, status: "withdrawn" } } });
+    const row = await screen.findByRole("row", { name: /^7/ });
+    routes[REQUESTS] = { status: 200, body: { requests: [{ ...mine, status: "withdrawn" }] } };
+    fireEvent.click(within(row).getByRole("button", { name: "Відкликати" }));
+    expect(await screen.findByText("Запит відкликано.")).toBeTruthy();
+    await waitFor(() => expect(screen.getByRole("row", { name: /^7/ }).textContent).toContain("Відкликано"));
+  });
+
+  it("Scenario: Object changed since the request - shows the current value and does not offer to approve", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: { ...owned, comment: "Moved on" } }, [REQUESTS]: { status: 200, body: { requests: [{ ...pending, current: "Moved on" }] } } });
+    const row = await screen.findByRole("row", { name: /^7/ });
+    expect(row.textContent).toContain("Тепер тут «Moved on»");
+    expect((within(row).getByRole("button", { name: "Схвалити" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((within(row).getByRole("button", { name: "Відхилити" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("says that nothing was applied when the service finds the request stale", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: owned }, [REQUESTS]: { status: 200, body: { requests: [pending] } }, "/v1/requests/7/approve": { status: 409, body: { error: "stale", request: pending } } });
+    fireEvent.click(within(await screen.findByRole("row", { name: /^7/ })).getByRole("button", { name: "Схвалити" }));
+    expect((await screen.findByText(/Нічого не застосовано/)).getAttribute("role")).toBe("alert");
+    expect(calls.filter((c) => c.path === REQUESTS).length).toBeGreaterThan(1);
+  });
+
+  it("Scenario: Stale answer - a refused decision says so and reloads the allowed actions", async () => {
+    const routes = openOrders({ [ORDERS]: { status: 200, body: owned }, [REQUESTS]: { status: 200, body: { requests: [pending] } }, "/v1/requests/7/approve": { status: 403, body: {} } });
+    const row = await screen.findByRole("row", { name: /^7/ });
+    routes[ORDERS] = { status: 200, body: reader };
+    fireEvent.click(within(row).getByRole("button", { name: "Схвалити" }));
+    expect((await screen.findByText(/Цю дію вам не дозволено/)).getAttribute("role")).toBe("alert");
+    await waitFor(() => expect(within(screen.getByRole("row", { name: /^7/ })).queryByRole("button", { name: "Схвалити" })).toBeNull());
+  });
+
+  it("shows requests that cannot be read as an error, not as an empty list", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: reader }, [REQUESTS]: { status: 503, body: {} } });
+    expect((await screen.findByRole("alert")).textContent).toContain("503");
+    expect(screen.queryByText(/Запитів на зміни цього об'єкта ще не було/)).toBeNull();
   });
 });

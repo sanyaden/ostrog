@@ -40,7 +40,9 @@ type Version struct {
 	Time      time.Time `json:"time"`
 	Actor     string    `json:"actor"`
 	RequestID string    `json:"request_id,omitempty"`
-	Changes   []Change  `json:"changes"`
+	// Requester is who asked for the change, when it was applied on someone's request.
+	Requester string   `json:"requester,omitempty"`
+	Changes   []Change `json:"changes"`
 }
 
 // Number is the version's number as people read it, for example "2.1".
@@ -58,28 +60,42 @@ var ErrBusy = errors.New("the object was changed at the same moment; try again")
 
 const tsLayout = "2006-01-02T15:04:05.000000000Z"
 
-// Open prepares the store in db, which is the audit log's database. When the table
-// exists already nothing is changed, so the service can run as a role that may only
-// SELECT and INSERT there.
+// Open prepares the store in db, which is the audit log's database.
 func Open(ctx context.Context, db *sql.DB, postgres bool) (*Store, error) {
 	s := &Store{db: db, postgres: postgres, now: time.Now}
 	id := "id INTEGER PRIMARY KEY AUTOINCREMENT"
+	exists := `SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'object_versions'`
+	column := `SELECT count(*) > 0 FROM pragma_table_info('object_versions') WHERE name = 'requester'`
 	if postgres {
-		var ready bool
-		if err := db.QueryRowContext(ctx, `SELECT to_regclass('object_versions') IS NOT NULL`).Scan(&ready); err != nil {
-			return nil, fmt.Errorf("versions: %w", err)
-		}
-		if ready {
-			return s, nil
-		}
 		id = "id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY"
+		exists = `SELECT to_regclass('object_versions') IS NOT NULL`
+		column = `SELECT count(*) > 0 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'object_versions' AND column_name = 'requester'`
 	}
-	stmt := `CREATE TABLE IF NOT EXISTS object_versions (` + id + `,
-		object TEXT NOT NULL, major INTEGER NOT NULL, minor INTEGER NOT NULL, at TEXT NOT NULL,
-		actor TEXT NOT NULL, request_id TEXT NOT NULL, changes TEXT NOT NULL,
-		UNIQUE (object, major, minor))`
-	if _, err := db.ExecContext(ctx, stmt); err != nil {
-		return nil, fmt.Errorf("versions: the table object_versions does not exist and could not be created (%w); start ostrog once as the role that owns the audit table, then grant the service's role SELECT and INSERT on object_versions", err)
+	const hint = "start ostrog once as the role that owns the audit table, then grant the service's role SELECT and INSERT on object_versions"
+	var ready, hasRequester bool
+	if err := db.QueryRowContext(ctx, exists).Scan(&ready); err != nil {
+		return nil, fmt.Errorf("versions: %w", err)
+	}
+	if !ready {
+		stmt := `CREATE TABLE IF NOT EXISTS object_versions (` + id + `,
+			object TEXT NOT NULL, major INTEGER NOT NULL, minor INTEGER NOT NULL, at TEXT NOT NULL,
+			actor TEXT NOT NULL, request_id TEXT NOT NULL, changes TEXT NOT NULL, requester TEXT NOT NULL DEFAULT '',
+			UNIQUE (object, major, minor))`
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return nil, fmt.Errorf("versions: the table object_versions does not exist and could not be created (%w); %s", err, hint)
+		}
+		return s, nil
+	}
+	// A table from before versions recorded the requester gets the column. When it is
+	// there already nothing is changed, so the service can run as a role that may only
+	// SELECT and INSERT.
+	if err := db.QueryRowContext(ctx, column).Scan(&hasRequester); err != nil {
+		return nil, fmt.Errorf("versions: %w", err)
+	}
+	if !hasRequester {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE object_versions ADD COLUMN requester TEXT NOT NULL DEFAULT ''`); err != nil {
+			return nil, fmt.Errorf("versions: the table object_versions could not be brought up to date (%w); %s", err, hint)
+		}
 	}
 	return s, nil
 }
@@ -118,6 +134,11 @@ func Major(changes []Change) bool {
 // Append stores a new version of the object. The object's starting state counts as
 // version 1.0, so the first change is 1.1 or 2.0. Changes must not be empty.
 func (s *Store) Append(ctx context.Context, object, actor, requestID string, changes []Change) (Version, error) {
+	return s.AppendFor(ctx, object, actor, "", requestID, changes)
+}
+
+// AppendFor is Append for a change applied on the request of requester.
+func (s *Store) AppendFor(ctx context.Context, object, actor, requester, requestID string, changes []Change) (Version, error) {
 	if len(changes) == 0 {
 		return Version{}, errors.New("versions: a version needs at least one change")
 	}
@@ -130,7 +151,7 @@ func (s *Store) Append(ctx context.Context, object, actor, requestID string, cha
 		return Version{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	v := Version{Object: object, Major: 1, Actor: actor, RequestID: requestID, Changes: changes, Time: s.now().UTC()}
+	v := Version{Object: object, Major: 1, Actor: actor, Requester: requester, RequestID: requestID, Changes: changes, Time: s.now().UTC()}
 	err = tx.QueryRowContext(ctx, s.q(`SELECT major, minor FROM object_versions WHERE object = ? ORDER BY id DESC LIMIT 1`), object).Scan(&v.Major, &v.Minor)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Version{}, err
@@ -140,8 +161,8 @@ func (s *Store) Append(ctx context.Context, object, actor, requestID string, cha
 	} else {
 		v.Minor++
 	}
-	if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO object_versions (object, major, minor, at, actor, request_id, changes) VALUES (?, ?, ?, ?, ?, ?, ?)`),
-		object, v.Major, v.Minor, v.Time.Format(tsLayout), actor, requestID, string(raw)); err != nil {
+	if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO object_versions (object, major, minor, at, actor, request_id, changes, requester) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`),
+		object, v.Major, v.Minor, v.Time.Format(tsLayout), actor, requestID, string(raw), requester); err != nil {
 		// The only constraint is the version number: two processes took the same one.
 		return Version{}, fmt.Errorf("%w (%w)", ErrBusy, err)
 	}
@@ -152,7 +173,7 @@ func (s *Store) Append(ctx context.Context, object, actor, requestID string, cha
 }
 
 func (s *Store) query(ctx context.Context, where string, args ...any) ([]Version, error) {
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT id, object, major, minor, at, actor, request_id, changes FROM object_versions `+where+` ORDER BY id`), args...)
+	rows, err := s.db.QueryContext(ctx, s.q(`SELECT id, object, major, minor, at, actor, request_id, changes, requester FROM object_versions `+where+` ORDER BY id`), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -161,7 +182,7 @@ func (s *Store) query(ctx context.Context, where string, args ...any) ([]Version
 	for rows.Next() {
 		var v Version
 		var at, raw string
-		if err := rows.Scan(&v.ID, &v.Object, &v.Major, &v.Minor, &at, &v.Actor, &v.RequestID, &raw); err != nil {
+		if err := rows.Scan(&v.ID, &v.Object, &v.Major, &v.Minor, &at, &v.Actor, &v.RequestID, &raw, &v.Requester); err != nil {
 			return nil, err
 		}
 		if v.Time, err = time.Parse(tsLayout, at); err != nil {

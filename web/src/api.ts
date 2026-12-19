@@ -289,3 +289,70 @@ export async function compareVersions(name: string, from: string, to: string): P
   const { body } = await getJSON("/v1/catalog/objects/" + encodeURIComponent(name) + "/versions/compare?" + q, [200]);
   return changeList((body as Record<string, unknown>).changes);
 }
+
+/** A proposal to change an object's description or one tag, for whoever may decide. */
+export interface ChangeRequest {
+  id: number;
+  field: string;
+  /** The proposed value; null proposes to remove what is there. */
+  value: string | null;
+  /** The value the object had when the request was filed. */
+  base: string | null;
+  /** The value the object has now. */
+  current: string | null;
+  reason: string;
+  requester: string;
+  assignee: string;
+  status: string;
+  created: string;
+  decidedBy: string;
+  decisionReason: string;
+}
+
+function orNull(v: unknown): string | null {
+  return typeof v === "string" ? v : null;
+}
+
+function request(v: unknown): ChangeRequest {
+  const r = v as Record<string, unknown>;
+  if (!r || typeof r.id !== "number" || typeof r.status !== "string") throw new ApiError(200);
+  return {
+    id: r.id,
+    field: str(r.field),
+    value: orNull(r.value),
+    base: orNull(r.base),
+    current: orNull(r.current),
+    reason: str(r.reason),
+    requester: str(r.requester),
+    assignee: str(r.assignee),
+    status: r.status,
+    created: str(r.created),
+    decidedBy: str(r.decided_by),
+    decisionReason: str(r.decision_reason),
+  };
+}
+
+/** The requests on an object, newest first. */
+export async function objectRequests(name: string): Promise<ChangeRequest[]> {
+  const { body } = await getJSON("/v1/catalog/objects/" + encodeURIComponent(name) + "/requests", [200]);
+  const list = (body as Record<string, unknown>).requests;
+  if (!Array.isArray(list)) throw new ApiError(200);
+  return list.map(request);
+}
+
+/** Proposes a new description or tag value. An empty value proposes to remove it. */
+export async function fileRequest(csrf: string, object: string, field: string, value: string, reason: string): Promise<void> {
+  const res = await post("/v1/requests", csrf, { object, field, value, reason });
+  if (res.status !== 201) throw new ApiError(res.status);
+}
+
+/**
+ * Approves, rejects or withdraws a request. "stale" means nothing was applied because the
+ * object changed after the request was filed, or someone else closed the request first.
+ */
+export async function decideRequest(csrf: string, id: number, decision: "approve" | "reject" | "withdraw", reason = ""): Promise<"done" | "stale"> {
+  const res = await post(`/v1/requests/${id}/${decision}`, csrf, { reason });
+  if (res.status === 200) return "done";
+  if (res.status === 409) return "stale";
+  throw new ApiError(res.status);
+}
