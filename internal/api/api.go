@@ -944,7 +944,7 @@ func (s *Server) sync(w http.ResponseWriter, r *http.Request) {
 	if !s.audited(w, r, audit.Record{Actor: operatorName(r), Action: "identity.sync_requested", Details: details(map[string]bool{"force": force})}) {
 		return
 	}
-	res, err := s.RT.SyncDirectory(r.Context(), force)
+	res, err := s.RT.SyncDirectoryEverywhere(r.Context(), force)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "run": res})
 		return
@@ -956,7 +956,7 @@ func (s *Server) discover(w http.ResponseWriter, r *http.Request) {
 	if !s.audited(w, r, audit.Record{Actor: operatorName(r), Action: "catalog.discovery_requested"}) {
 		return
 	}
-	res, err := s.RT.Discover(r.Context())
+	res, err := s.RT.DiscoverEverywhere(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "run": res})
 		return
