@@ -1,0 +1,8 @@
+# Static identity snapshot for development. In production, sync from SCIM or a directory API.
+users:
+  - {id: alice, active: true, groups: [staff, security]}
+  - {id: bob, active: true, groups: [staff, sales], attributes: {region: EU}}
+  - {id: rita, active: true, groups: [staff, recruiting]}
+service_principals:
+  - {id: research-agent, owner: alice, groups: [staff]}
+  - {id: conn-files, owner: alice}

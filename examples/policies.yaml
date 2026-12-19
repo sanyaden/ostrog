@@ -1,0 +1,95 @@
+# Example policy set. Policies are evaluated in order; deny overrides allow.
+# Placeholders: ${principal.id}, ${principal.attr.KEY}, and ${column} in masks.
+# Every change must keep these tests passing, or it is not applied.
+version: 1
+policies:
+  - id: personal-data-recruiting-only
+    description: Personal data is readable only by recruiting and HR.
+    match:
+      data_classes: [personal]
+    effect: deny
+    unless:
+      groups_any: [recruiting, hr]
+
+  - id: restricted-security-only
+    description: Restricted data is readable only by the security team.
+    match:
+      min_data_class: restricted
+    effect: deny
+    unless:
+      groups_any: [security]
+
+  - id: sales-by-region
+    description: Sales people see only their own region.
+    match:
+      tags: {domain: sales}
+    effect: row_filter
+    row_filter: region = ${principal.attr.region}
+    unless:
+      groups_any: [sales-leads]
+
+  - id: mask-email
+    description: Email addresses are masked except for recruiting.
+    match:
+      column_tags: {pii: email}
+    effect: mask
+    mask: "regexp_replace(${column}, '^[^@]+', '***')"
+    unless:
+      groups_any: [recruiting]
+
+tests:
+  - name: engineer cannot read personal data
+    principal: {id: eng1, kind: user, groups: [engineering]}
+    resource: {name: main.hr.candidates, data_class: personal}
+    expect: {allow: false}
+
+  - name: recruiter reads personal data with emails in clear
+    principal: {id: rec1, kind: user, groups: [recruiting]}
+    resource:
+      name: main.hr.candidates
+      data_class: personal
+      columns: [{name: email, tags: {pii: email}}, {name: name}]
+    expect: {allow: true}
+
+  - name: hr reads personal data with emails masked
+    principal: {id: hr1, kind: user, groups: [hr]}
+    resource:
+      name: main.hr.candidates
+      data_class: personal
+      columns: [{name: email, tags: {pii: email}}, {name: name}]
+    expect:
+      allow: true
+      masks: {email: "regexp_replace(\"email\", '^[^@]+', '***')"}
+
+  - name: sales rep sees own region
+    principal: {id: s1, kind: user, groups: [sales], attributes: {region: EU}}
+    resource: {name: main.sales.orders, data_class: internal, tags: {domain: sales}}
+    expect: {allow: true, row_filters: ["region = 'EU'"]}
+
+  - name: sales rep without region is denied
+    principal: {id: s2, kind: user, groups: [sales]}
+    resource: {name: main.sales.orders, data_class: internal, tags: {domain: sales}}
+    expect: {allow: false}
+
+  - name: agent for a recruiter is limited by the agent too
+    principal:
+      id: agent-1
+      kind: service_principal
+      groups: [agents]
+      on_behalf_of: {id: rec1, kind: user, groups: [recruiting]}
+    resource: {name: main.hr.candidates, data_class: personal}
+    expect: {allow: false}
+
+  - name: recruiting agent for a recruiter
+    principal:
+      id: agent-2
+      kind: service_principal
+      groups: [recruiting]
+      on_behalf_of: {id: rec1, kind: user, groups: [recruiting]}
+    resource: {name: main.hr.candidates, data_class: personal}
+    expect: {allow: true}
+
+  - name: restricted needs security
+    principal: {id: rec1, kind: user, groups: [recruiting]}
+    resource: {name: main.vault.keys, data_class: restricted}
+    expect: {allow: false}

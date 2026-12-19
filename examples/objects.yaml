@@ -1,0 +1,20 @@
+objects:
+  - name: main.sales.orders
+    type: table
+    data_class: internal
+    tags: {domain: sales}
+    comment: Customer orders
+    columns:
+      - {name: id, type: bigint}
+      - {name: region, type: string}
+      - {name: customer_email, type: string, tags: {pii: email}}
+  - name: main.hr.candidates
+    type: table
+    comment: Job candidates
+    columns:
+      - {name: name, type: string, tags: {pii: name}}
+      - {name: email, type: string, tags: {pii: email}}
+  - name: main.web.pages
+    type: table
+    data_class: public
+    comment: Published web pages

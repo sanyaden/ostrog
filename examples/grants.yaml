@@ -1,0 +1,8 @@
+owners:
+  main: alice
+grants:
+  - {securable: main, grantee: staff, privileges: [USE_CATALOG, BROWSE]}
+  - {securable: main.sales, grantee: sales, privileges: [USE_SCHEMA, SELECT]}
+  - {securable: main.web, grantee: staff, privileges: [USE_SCHEMA, SELECT]}
+  - {securable: main.hr, grantee: recruiting, privileges: [USE_SCHEMA, SELECT]}
+  - {securable: main.sales, grantee: research-agent, privileges: [SELECT]}

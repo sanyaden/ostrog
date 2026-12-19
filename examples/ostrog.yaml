@@ -1,0 +1,27 @@
+# Example configuration. Paths are relative to this file.
+listen: ":8181"          # API and Trino OPA endpoints (keep on an internal network)
+guard_listen: ":8082"    # credential guard: point engines here instead of at Unity Catalog
+mcp_listen: ":8090"      # MCP over streamable HTTP
+audit_db: ostrog-audit.db
+
+unity_catalog:
+  url: http://unitycatalog:8080
+trino:
+  url: http://trino:8080
+  catalogs: {unity: main}   # Trino catalog -> Unity Catalog catalog
+
+admin_token_env: OSTROG_ADMIN_TOKEN
+gateway_only_class: personal   # personal and restricted data: gateway only
+allow_path_credentials: false
+
+files:
+  tags: tags.yaml
+  directory: directory.yaml
+  grants: grants.yaml
+  objects: objects.yaml
+  policies: policies.yaml
+  connectors: connectors.yaml
+
+agents:
+  research-agent:
+    tools: [search_assets, get_asset, query]

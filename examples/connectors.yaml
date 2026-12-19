@@ -1,0 +1,10 @@
+connectors:
+  - id: shared-files
+    owner: alice
+    service_principal: conn-files
+    source: shared file storage
+    target_catalog: main
+    target_schema: docs
+    data_class: internal
+    retention_days: 365
+    legal_basis: legitimate interest

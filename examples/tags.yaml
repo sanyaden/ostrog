@@ -1,0 +1,10 @@
+classes: [public, internal, confidential, personal, restricted]
+security_group: security
+tags:
+  - {key: domain, values: [sales, hr, finance, web], description: Business domain}
+  - {key: pii, values: [email, phone, name], description: Kind of personal data in a column}
+schema_defaults:
+  main.hr: personal
+  main.finance: confidential
+schema_max:
+  main.web: public

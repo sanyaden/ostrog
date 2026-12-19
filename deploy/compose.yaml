@@ -37,5 +37,20 @@ services:
       - ./trino/etc/access-control.properties:/etc/trino/access-control.properties:ro
       - ./trino/etc/catalog/unity.properties:/etc/trino/catalog/unity.properties:ro
 
+  ostrog:
+    build:
+      context: ..
+    environment:
+      OSTROG_ADMIN_TOKEN: ${OSTROG_ADMIN_TOKEN:-change-me}
+    volumes:
+      - ../examples:/etc/ostrog:ro
+      - ostrog-audit:/var/lib/ostrog
+    command: ["serve", "-config", "/etc/ostrog/ostrog.yaml"]
+    ports:
+      - "8181:8181"   # API (keep internal in production)
+      - "8082:8082"   # credential guard in front of Unity Catalog
+      - "8090:8090"   # MCP
+
 volumes:
   pgdata:
+  ostrog-audit:
