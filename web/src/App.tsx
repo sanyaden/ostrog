@@ -7,22 +7,6 @@ import { Logo } from "./Logo";
 
 export const BASE = "/ui/";
 
-interface Section {
-  path: string;
-  label: Key;
-}
-
-// The sections of the first version. Only "state" talks to the API today.
-export const SECTIONS: Section[] = [
-  { path: "", label: "nav.search" },
-  { path: "add", label: "nav.add" },
-  { path: "tags", label: "nav.tags" },
-  { path: "reviews", label: "nav.reviews" },
-  { path: "access", label: "nav.access" },
-  { path: "audit", label: "nav.audit" },
-  { path: "state", label: "nav.state" },
-];
-
 function currentPath(): string {
   const p = window.location.pathname;
   return p.startsWith(BASE) ? p.slice(BASE.length).replace(/\/+$/, "") : "";
@@ -95,18 +79,6 @@ function StatePage({ t }: { t: T }) {
   );
 }
 
-function StubPage({ title, t }: { title: string; t: T }) {
-  return (
-    <section aria-labelledby="page-title">
-      <h1 id="page-title">{title}</h1>
-      <div className="stub">
-        <strong>{t("stub.title")}</strong>
-        <p>{t("stub.body")}</p>
-      </div>
-    </section>
-  );
-}
-
 export function App() {
   const [lang, setLang] = useState<Lang>(initialLang);
   const [path, setPath] = useState(currentPath);
@@ -129,7 +101,6 @@ export function App() {
     setPath(to);
   };
 
-  const section = SECTIONS.find((s) => s.path === path);
   return (
     <div className="shell">
       <header className="top">
@@ -137,37 +108,26 @@ export function App() {
           <Logo />
           <span>Ostrog</span>
         </a>
-        <div className="top-right">
-          <span className="muted">{t("signin.pending")}</span>
-          <label>
-            <span className="visually-hidden">{t("lang.label")}</span>
-            <select value={lang} onChange={(e) => setLang(e.target.value === "en" ? "en" : "uk")}>
-              <option value="uk">Українська</option>
-              <option value="en">English</option>
-            </select>
-          </label>
-        </div>
+        <label>
+          <span className="visually-hidden">{t("lang.label")}</span>
+          <select value={lang} onChange={(e) => setLang(e.target.value === "en" ? "en" : "uk")}>
+            <option value="uk">Українська</option>
+            <option value="en">English</option>
+          </select>
+        </label>
       </header>
-      <nav className="side" aria-label={t("nav.label")}>
-        <ul>
-          {SECTIONS.map((s) => (
-            <li key={s.path}>
-              <a href={BASE + s.path} aria-current={s.path === path ? "page" : undefined} onClick={(e) => go(e, s.path)}>
-                {t(s.label)}
-              </a>
-            </li>
-          ))}
-        </ul>
-      </nav>
       <main className="main">
-        {section === undefined ? (
-          <section aria-labelledby="page-title">
-            <h1 id="page-title">{t("notfound.title")}</h1>
-          </section>
-        ) : section.path === "state" ? (
+        {path === "" ? (
           <StatePage t={t} />
         ) : (
-          <StubPage title={t(section.label)} t={t} />
+          <section aria-labelledby="page-title">
+            <h1 id="page-title">{t("notfound.title")}</h1>
+            <p>
+              <a href={BASE} onClick={(e) => go(e, "")}>
+                {t("notfound.back")}
+              </a>
+            </p>
+          </section>
         )}
       </main>
     </div>

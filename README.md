@@ -1,3 +1,5 @@
+<img src="docs/logo/ostrog-logo.svg" alt="Ostrog logo: a shield with a palisade" width="72" align="right">
+
 # Ostrog
 
 [![ci](https://github.com/sanyaden/ostrog/actions/workflows/ci.yml/badge.svg)](https://github.com/sanyaden/ostrog/actions/workflows/ci.yml)
@@ -15,6 +17,7 @@ Open-source Unity Catalog gives you the catalog core: catalogs, schemas, Delta a
 - an append-only, hash-chained audit log of every decision, in a file or in PostgreSQL;
 - Prometheus metrics for operating it;
 - an MCP server, so AI agents search and query only what the user they act for may see;
+- a web interface served by the same binary; today it shows the service state, and its screens are on the [roadmap](#web-interface);
 - a connector registry with an owner, a data class and a retention period for every source.
 
 **Status: early.** The MVP below is implemented and tested, including against real Unity Catalog and Trino, and it has not run in production yet. [Roadmap to production](#roadmap-to-production) says what is in place and what is still ahead.
@@ -24,16 +27,19 @@ Open-source Unity Catalog gives you the catalog core: catalogs, schemas, Delta a
 ```mermaid
 flowchart LR
     U[People and BI tools] -->|SQL| T[Trino<br/>governed gateway]
+    B[People in a browser] -->|HTTPS| W
     A[AI agents] -->|MCP| O
     E[Spark, DuckDB,<br/>other engines] -->|catalog API| G
     subgraph Ostrog
         O[MCP server :8090]
+        W[Web interface /ui/<br/>static files, same listener]
         P[Policy service and API :8181<br/>grants, classes, ABAC]
         G[Credential guard :8082]
         L[(Audit log)]
     end
     T -->|allow? row filters? masks?| P
     O --> P
+    W -->|same-origin API calls| P
     O -->|query as the user| T
     G --> P
     P --> L
@@ -282,13 +288,36 @@ Boundaries that are part of the design, not items to finish:
 
 Later phases add lineage capture from the gateway, permission-aware search, automatic classification, ontology and data-quality monitoring. The product requirements and the feature comparison with managed Unity Catalog are in [docs/PRD.md](docs/PRD.md).
 
-## Web interface (skeleton)
+## Web interface
 
-`ostrog` serves a web interface under `/ui/` on the API listener. Today it is a skeleton: the frame with the logo, the navigation in Ukrainian and English, and one live page that shows the service state. Sign-in, search, the object page, adding and deleting data, reviews, the access explainer and the audit screen are not built yet, and the pages say so.
+`ostrog` serves a web interface under `/ui/` on the API listener (`http://localhost:8181/ui/` in the local stack). It is our own code, written for Ostrog, in TypeScript and React.
 
-The interface is static files embedded in the binary. It loads nothing from another origin, is sent with a Content-Security-Policy that forbids inline scripts and framing, holds no token, and shows a failed request as an error, never as an empty result.
+What it does today:
 
-`make web` builds it into `internal/webui/dist` (Node 22 or newer); the Docker image builds it by itself. A binary built without it answers `/ui/` with a message that says so.
+- shows the service state: whether the service is ready, the policy version in force, the number of registered objects and where the audit log is kept;
+- works in Ukrainian and English;
+- carries the Ostrog logo and name.
+
+That is all of it. The interface offers only what works end to end, so it has no menu yet. A screen is added when its API route exists and the whole path is tested.
+
+Screens ahead, in this order:
+
+1. Sign-in through the organisation's identity provider (OpenID Connect), with no admin token in the browser.
+2. Catalog: search with filters by type, data class, tag and owner; a person sees only objects they hold BROWSE on.
+3. Object page: description, columns, class, tags, owner, the actions this person is allowed, and the version history of changes.
+4. Adding data and deleting it, with a soft delete that can be undone before the data is removed for good.
+5. Change requests for descriptions and tags, and export and import of descriptions with a trial run.
+6. For security: the review queue, the access explainer and the audit log.
+7. For operators: policies in force and operator actions.
+
+How it is built:
+
+- Static files embedded in the binary. Nothing is loaded from another origin, so it works with no internet access.
+- Sent with a Content-Security-Policy that forbids inline scripts and framing.
+- It holds no token and has no rights of its own; a failed request is shown as an error, never as an empty result.
+- Everything it ships is under MIT, BSD or Apache-2.0 and listed in `NOTICE`; CI fails otherwise.
+
+`make web` builds it into `internal/webui/dist` (Node 22 or newer), and the Docker image builds it by itself, so `make up` is enough to see it. A binary built without it answers `/ui/` with a message that says so.
 
 ## Repository layout
 
@@ -302,7 +331,7 @@ The interface is static files embedded in the binary. It loads nothing from anot
 | `deploy/` | Docker Compose stack: PostgreSQL, Unity Catalog, Trino, ostrog |
 | `test/integration/`, `scripts/`, `loadtest/` | Integration tests, seed and smoke scripts, Locust scenarios |
 | `docs/PRD.md` | Product requirements and the feature comparison |
-| `docs/logo/` | The Ostrog mark and wordmark |
+| `docs/logo/` | The Ostrog logo: mark, wordmark and the coloured mark used above |
 
 ## Contributing
 

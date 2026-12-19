@@ -1,0 +1,4 @@
+<!-- Copyright 2026 The Ostrog Authors. SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Ostrog" fill="#1f4fd8" fill-rule="evenodd">
+  <path d="M32 3 56 11v19c0 16-11 26-24 31C19 56 8 46 8 30V11zM17 45h8V27l-4-8-4 8zM28 49h8V23l-4-9-4 9zM39 45h8V27l-4-8-4 8z"/>
+</svg>
