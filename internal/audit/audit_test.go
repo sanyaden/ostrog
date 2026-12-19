@@ -3,16 +3,25 @@ package audit
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/sanyaden/ostrog/internal/testenv"
 )
+
+// usePostgres switches open to PostgreSQL. TestPostgres sets it and runs the same tests again.
+var usePostgres bool
 
 func open(t *testing.T) *Log {
 	t.Helper()
+	if usePostgres {
+		return openPostgres(t, newSchema(t))
+	}
 	l, err := Open(filepath.Join(t.TempDir(), "audit.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -59,7 +68,11 @@ func TestRecordsCannotBeChangedThroughStorage(t *testing.T) {
 
 func tamper(t *testing.T, l *Log, stmt string, args ...any) {
 	t.Helper()
-	for _, s := range []string{`DROP TRIGGER audit_no_update`, `DROP TRIGGER audit_no_delete`, stmt} {
+	drops := []string{`DROP TRIGGER audit_no_update`, `DROP TRIGGER audit_no_delete`}
+	if l.postgres {
+		drops = []string{`DROP TRIGGER audit_no_change ON audit`}
+	}
+	for _, s := range append(drops, stmt) {
 		a := args
 		if s != stmt {
 			a = nil
@@ -269,5 +282,251 @@ func TestOpenErrors(t *testing.T) {
 	}
 	if _, err := l.Verify(ctx); err == nil {
 		t.Fatal("verifying a closed log must fail")
+	}
+}
+
+// ---- PostgreSQL ----
+
+// newSchema returns a connection URL for an empty schema of the scratch database, or
+// skips the test when no database is configured.
+func newSchema(t *testing.T) string { return testenv.PostgresSchema(t) }
+
+func openPostgres(t *testing.T, dsn string) *Log {
+	t.Helper()
+	l, err := OpenPostgres(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	return l
+}
+
+// TestPostgres runs the storage-independent tests again on PostgreSQL, then the ones
+// that only make sense there.
+func TestPostgres(t *testing.T) {
+	newSchema(t) // skips without a database
+	usePostgres = true
+	defer func() { usePostgres = false }()
+	for _, tc := range []struct {
+		name string
+		f    func(*testing.T)
+	}{
+		{"AgentCall", TestAgentCallRecordsAgentAndUser},
+		{"NoChangeThroughStorage", TestRecordsCannotBeChangedThroughStorage},
+		{"FirstBrokenRecord", TestChainVerificationFindsFirstBrokenRecord},
+		{"RemovedAndMalformed", TestVerificationFindsRemovedAndMalformedRecords},
+		{"OneAgentInADay", TestAllCallsOfOneAgentInADay},
+		{"InvalidRecords", TestInvalidRecordsAreRefused},
+		{"ConcurrentAppends", TestConcurrentAppendsKeepTheChainIntact},
+		{"Observe", TestObserveSeesEveryAppend},
+		{"SeveralProcesses", testSeveralProcessesShareOneChain},
+		{"Truncate", testTruncateIsRefused},
+		{"RolledBackAppendLeavesNoGap", testRolledBackAppendLeavesNoGap},
+		{"LeastPrivilegeRole", testServiceRoleCanOnlyAppendAndRead},
+	} {
+		t.Run(tc.name, tc.f)
+	}
+}
+
+// Several ostrog processes write to one log: every record lands in one gapless chain,
+// and a process that starts later continues it.
+func testSeveralProcessesShareOneChain(t *testing.T) {
+	dsn := newSchema(t)
+	const procs, each = 4, 40
+	logs := make([]*Log, procs)
+	var open sync.WaitGroup
+	for i := range logs { // all start at once: schema creation must not race
+		open.Add(1)
+		go func(i int) {
+			defer open.Done()
+			l, err := OpenPostgres(ctx, dsn)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			logs[i] = l
+		}(i)
+	}
+	open.Wait()
+	if t.Failed() {
+		t.FailNow()
+	}
+	var wg sync.WaitGroup
+	for i, l := range logs {
+		t.Cleanup(func() { _ = l.Close() })
+		wg.Add(1)
+		go func(i int, l *Log) {
+			defer wg.Done()
+			for j := 0; j < each; j++ {
+				if err := l.Write(ctx, Record{Actor: "sp:proc-" + string(rune('a'+i)), Action: "gateway.read"}); err != nil {
+					t.Error(err)
+				}
+			}
+		}(i, l)
+	}
+	wg.Wait()
+	res, err := logs[0].Verify(ctx)
+	if err != nil || res.FirstBroken != 0 || res.Head.Count != procs*each || res.Head.Seq != procs*each {
+		t.Fatalf("one gapless chain expected: %+v %v", res, err)
+	}
+	late := openPostgres(t, dsn)
+	rec, err := late.Append(ctx, Record{Actor: "sp:late", Action: "gateway.read"})
+	if err != nil || rec.Seq != procs*each+1 || rec.PrevHash != res.Head.Hash {
+		t.Fatalf("a later process must continue the chain: %+v %v", rec, err)
+	}
+	for i := 0; i < procs; i++ {
+		got, _ := late.Query(ctx, Filter{Actor: "sp:proc-" + string(rune('a'+i))})
+		if len(got) != each {
+			t.Errorf("process %d: %d records, want %d", i, len(got), each)
+		}
+	}
+}
+
+func testTruncateIsRefused(t *testing.T) {
+	l := open(t)
+	_ = l.Write(ctx, Record{Actor: "user:a", Action: "x"})
+	if _, err := l.DB().Exec(`TRUNCATE audit`); err == nil || !strings.Contains(err.Error(), "append-only") {
+		t.Fatalf("truncate must be refused, got %v", err)
+	}
+	if res, _ := l.Verify(ctx); res.Head.Count != 1 {
+		t.Fatalf("the record must still be there: %+v", res)
+	}
+}
+
+// A database sequence would skip a number when an append fails half way; the log must not.
+func testRolledBackAppendLeavesNoGap(t *testing.T) {
+	l := open(t)
+	_ = l.Write(ctx, Record{Actor: "user:a", Action: "x"})
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := l.Write(cancelled, Record{Actor: "user:a", Action: "x"}); err == nil {
+		t.Fatal("an append with a cancelled context must fail")
+	}
+	rec, err := l.Append(ctx, Record{Actor: "user:a", Action: "x"})
+	if err != nil || rec.Seq != 2 {
+		t.Fatalf("the next record must be number 2: %+v %v", rec, err)
+	}
+	if res, _ := l.Verify(ctx); res.FirstBroken != 0 || res.Head.Count != 2 {
+		t.Fatalf("chain: %+v", res)
+	}
+}
+
+func TestOpenPostgresErrors(t *testing.T) {
+	if _, err := OpenPostgres(ctx, "  "); err == nil {
+		t.Fatal("an empty connection string must be refused")
+	}
+	// Nothing listens on port 1. The error must not repeat the password.
+	short, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for _, dsn := range []string{
+		"postgres://ostrog:s3cr3t-pass@127.0.0.1:1/audit?sslmode=disable&connect_timeout=2",
+		"host=127.0.0.1 port=1 user=ostrog password=s3cr3t-pass dbname=audit sslmode=disable connect_timeout=2",
+	} {
+		_, err := OpenPostgres(short, dsn)
+		if err == nil {
+			t.Fatal("an unreachable server must be an error")
+		}
+		if strings.Contains(err.Error(), "s3cr3t-pass") {
+			t.Fatalf("the error leaks the password: %v", err)
+		}
+	}
+}
+
+func TestRedactDSN(t *testing.T) {
+	dsn := "postgres://u:p%40ss@db:5432/audit"
+	for in, want := range map[string]string{
+		"cannot connect to " + dsn:      "cannot connect to [connection string]",
+		"auth failed (password p@ss)":   "auth failed (password [password])",
+		"auth failed (password p%40ss)": "auth failed (password [password])",
+		"nothing secret here":           "nothing secret here",
+	} {
+		if got := redactDSN(in, dsn); got != want {
+			t.Errorf("redactDSN(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := redactDSN("bad password=hunter22 given", "host=db password=hunter22"); strings.Contains(got, "hunter22") {
+		t.Errorf("key=value password leaked: %q", got)
+	}
+}
+
+func TestPlaceholdersAreRebound(t *testing.T) {
+	stmt := "SELECT 1 FROM audit WHERE actor = ? AND ts >= ? LIMIT ?"
+	if got := (&Log{}).q(stmt); got != stmt {
+		t.Fatalf("SQLite statements stay as they are: %q", got)
+	}
+	if got := (&Log{postgres: true}).q(stmt); got != "SELECT 1 FROM audit WHERE actor = $1 AND ts >= $2 LIMIT $3" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestObserveSeesEveryAppend(t *testing.T) {
+	l := open(t)
+	type seen struct {
+		action string
+		seq    int64
+		failed bool
+		took   time.Duration
+	}
+	var got []seen
+	l.Observe(func(r Record, took time.Duration, err error) {
+		got = append(got, seen{r.Action, r.Seq, err != nil, took})
+	})
+	_ = l.Write(ctx, Record{Actor: "user:a", Action: "gateway.read", Decision: "allow"})
+	_ = l.Write(ctx, Record{Action: "mcp.query"}) // refused: no actor
+	if len(got) != 2 || got[0].action != "gateway.read" || got[0].seq != 1 || got[0].failed || got[0].took <= 0 ||
+		got[1].action != "mcp.query" || !got[1].failed {
+		t.Fatalf("observed: %+v", got)
+	}
+}
+
+// The service does not need to own the table. A role that may only SELECT and INSERT can
+// run it, and that role cannot change records even by dropping the triggers first.
+func testServiceRoleCanOnlyAppendAndRead(t *testing.T) {
+	ownerDSN := newSchema(t)
+	owner := openPostgres(t, ownerDSN) // creates the table and triggers
+	if owner.Backend() != "postgres" {
+		t.Fatalf("backend: %s", owner.Backend())
+	}
+	_ = owner.Write(ctx, Record{Actor: "user:a", Action: "x"})
+
+	u, _ := url.Parse(ownerDSN)
+	schema := u.Query().Get("search_path")
+	role := "svc_" + strings.TrimPrefix(schema, "ostrog_test_")
+	for _, stmt := range []string{
+		`CREATE ROLE ` + role + ` LOGIN PASSWORD 'svc-pass-for-tests'`,
+		`GRANT USAGE ON SCHEMA ` + schema + ` TO ` + role,
+		`GRANT SELECT, INSERT ON ` + schema + `.audit TO ` + role,
+	} {
+		if _, err := owner.DB().Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		_, _ = owner.DB().Exec(`DROP OWNED BY ` + role)
+		_, _ = owner.DB().Exec(`DROP ROLE ` + role)
+	})
+	u.User = url.UserPassword(role, "svc-pass-for-tests")
+	svc := openPostgres(t, u.String()) // must not try to change the schema
+	rec, err := svc.Append(ctx, Record{Actor: "user:b", Action: "y"})
+	if err != nil || rec.Seq != 2 {
+		t.Fatalf("the service role must be able to append: %+v %v", rec, err)
+	}
+	if got, err := svc.Query(ctx, Filter{}); err != nil || len(got) != 2 {
+		t.Fatalf("the service role must be able to read: %d %v", len(got), err)
+	}
+	for _, stmt := range []string{
+		`UPDATE audit SET actor = 'user:z'`,
+		`DELETE FROM audit`,
+		`TRUNCATE audit`,
+		`DROP TRIGGER audit_no_change ON audit`,
+		`ALTER TABLE audit DISABLE TRIGGER ALL`,
+		`DROP TABLE audit`,
+	} {
+		if _, err := svc.DB().Exec(stmt); err == nil {
+			t.Errorf("the service role must not be able to run: %s", stmt)
+		}
+	}
+	if res, _ := owner.Verify(ctx); res.FirstBroken != 0 || res.Head.Count != 2 {
+		t.Fatalf("chain: %+v", res)
 	}
 }

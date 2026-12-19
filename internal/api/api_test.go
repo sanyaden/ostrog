@@ -87,7 +87,7 @@ func TestHealthAndReadiness(t *testing.T) {
 		t.Fatalf("healthz: %d %v", code, out)
 	}
 	code, out := e.do("GET", "/readyz", "", "")
-	if code != 200 || out["status"] != "ready" || out["objects"] != float64(5) || out["policies"] == "" {
+	if code != 200 || out["status"] != "ready" || out["objects"] != float64(5) || out["policies"] == "" || out["audit"] != "sqlite" {
 		t.Fatalf("readyz: %d %v", code, out)
 	}
 	_ = e.rt.Audit.Close()
@@ -454,5 +454,56 @@ func TestServiceUserFromConfiguration(t *testing.T) {
 	}
 	if _, out := e.do("POST", "/v1/data/trino/allow", "", imp("alice")); out["result"] != false {
 		t.Fatal("a user may not")
+	}
+}
+
+func getText(t *testing.T, url, token string) (int, string) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, url, nil)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(raw)
+}
+
+func TestMetricsEndpoint(t *testing.T) {
+	e := newEnv(t)
+	if code, _ := e.do("POST", "/v1/tokens", adminToken, `{"principal":"user:bob"}`); code != http.StatusCreated {
+		t.Fatalf("token: %d", code)
+	}
+	code, body := getText(t, e.srv.URL+"/metrics", "")
+	if code != http.StatusOK {
+		t.Fatalf("metrics: %d %s", code, body)
+	}
+	for _, line := range []string{
+		`ostrog_audit_records_total{component="token",decision="allow"} 1`,
+		"# TYPE ostrog_audit_append_duration_seconds histogram",
+		"ostrog_registered_objects 5",
+	} {
+		if !strings.Contains(body, line+"\n") {
+			t.Errorf("missing %q in:\n%s", line, body)
+		}
+	}
+	if strings.Contains(body, "bob") {
+		t.Fatal("metrics must not name a principal")
+	}
+
+	// With a token configured, the endpoint is closed to everybody else.
+	const metricsToken = "metrics-token-0123456789abcdef"
+	closed := httptest.NewServer((&Server{RT: e.rt, AdminToken: adminToken, MetricsToken: metricsToken}).Handler())
+	defer closed.Close()
+	for name, tok := range map[string]string{"nobody": "", "a wrong token": "wrong", "the admin token": adminToken} {
+		if code, body := getText(t, closed.URL+"/metrics", tok); code != http.StatusUnauthorized || strings.Contains(body, "ostrog_") {
+			t.Errorf("%s must not read metrics: %d", name, code)
+		}
+	}
+	if code, body := getText(t, closed.URL+"/metrics", metricsToken); code != http.StatusOK || !strings.Contains(body, "ostrog_policies 5") {
+		t.Fatalf("the metrics token must work: %d", code)
 	}
 }

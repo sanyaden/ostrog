@@ -152,6 +152,16 @@ func TestServeRefusesUnsafeStartup(t *testing.T) {
 	if code, _, errs := runCmd("serve", "-config", cfg); code != 1 || !strings.Contains(errs, "OSTROG_OPA_PATH_KEY is empty") {
 		t.Fatalf("a named but empty key must stop startup: %d %q", code, errs)
 	}
+	t.Setenv("OSTROG_OPA_PATH_KEY", "0123456789abcdef01234567")
+	t.Setenv("OSTROG_TEST_METRICS_TOKEN", "short")
+	withMetricsToken := testenv.Examples(t, "../..", "admin_token_env: OSTROG_ADMIN_TOKEN", "admin_token_env: OSTROG_ADMIN_TOKEN\nmetrics_token_env: OSTROG_TEST_METRICS_TOKEN")
+	if code, _, errs := runCmd("serve", "-config", withMetricsToken); code != 1 || !strings.Contains(errs, "metrics_token_env") {
+		t.Fatalf("a short metrics token must stop startup: %d %q", code, errs)
+	}
+	t.Setenv("OSTROG_TEST_AUDIT_DSN", "postgres://ostrog:pw@127.0.0.1:1/audit")
+	if code, _, errs := runCmd("serve", "-config", cfg, "-audit-db", "x.db", "-audit-postgres-dsn-env", "OSTROG_TEST_AUDIT_DSN"); code != 1 || !strings.Contains(errs, "cannot be used as well") {
+		t.Fatalf("two places for the audit log must be refused: %d %q", code, errs)
+	}
 	if code, _, _ := runCmd("serve", "-config", filepath.Join(t.TempDir(), "missing.yaml")); code != 1 {
 		t.Fatal("missing configuration")
 	}
@@ -377,6 +387,31 @@ func TestServeEndToEnd(t *testing.T) {
 		t.Fatalf("gateway decisions: %v", recs)
 	}
 
+	// Metrics cover all three listeners and the audit trail, and name nobody.
+	resp, err := http.Get(base + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	text := string(raw)
+	for _, want := range []string{
+		`ostrog_build_info{version="` + version + `"} 1`,
+		`ostrog_http_requests_total{listener="api",code="2xx"}`,
+		`ostrog_http_requests_total{listener="guard",code="4xx"}`,
+		`ostrog_http_requests_total{listener="mcp",code="2xx"}`,
+		`ostrog_audit_records_total{component="mcp",decision="allow"}`,
+		`ostrog_audit_records_total{component="guard",decision="deny"}`,
+		`ostrog_operations_total{operation="catalog_discovery",result="ok"}`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("metrics lack %s", want)
+		}
+	}
+	if strings.Contains(text, "bob") || strings.Contains(text, "candidates") {
+		t.Fatalf("metrics must not name users or objects:\n%s", text)
+	}
+
 	// A reload signal applies the policy file; a shutdown signal stops the service cleanly.
 	_ = syscall.Kill(os.Getpid(), syscall.SIGHUP)
 	time.Sleep(200 * time.Millisecond)
@@ -391,5 +426,38 @@ func TestServeEndToEnd(t *testing.T) {
 	}
 	if code, out, errs := runCmd("audit-verify", "-db", auditDB); code != 0 {
 		t.Fatalf("the audit log must verify after shutdown: %q %q", out, errs)
+	}
+}
+
+func TestAuditVerifyInPostgres(t *testing.T) {
+	t.Setenv("OSTROG_TEST_AUDIT_DSN", "")
+	if code, _, errs := runCmd("audit-verify", "-postgres-dsn-env", "OSTROG_TEST_AUDIT_DSN"); code != 1 || !strings.Contains(errs, "is empty") {
+		t.Fatalf("a named but empty connection string: %d %q", code, errs)
+	}
+	t.Setenv("OSTROG_TEST_AUDIT_DSN", "postgres://ostrog:s3cr3t-pass@127.0.0.1:1/audit?sslmode=disable&connect_timeout=2")
+	if code, _, errs := runCmd("audit-verify", "-postgres-dsn-env", "OSTROG_TEST_AUDIT_DSN"); code != 1 || strings.Contains(errs, "s3cr3t-pass") {
+		t.Fatalf("an unreachable database must fail without leaking the password: %d %q", code, errs)
+	}
+
+	dsn := testenv.PostgresSchema(t) // skips without a database
+	t.Setenv("OSTROG_TEST_AUDIT_DSN", dsn)
+	l, err := audit.OpenPostgres(context.Background(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	for i := 0; i < 3; i++ {
+		_ = l.Write(context.Background(), audit.Record{Actor: "user:a", Action: "read"})
+	}
+	if code, out, errs := runCmd("audit-verify", "-postgres-dsn-env", "OSTROG_TEST_AUDIT_DSN"); code != 0 || !strings.Contains(out, "intact, 3 records, head ") {
+		t.Fatalf("intact log: %d %q %q", code, out, errs)
+	}
+	for _, stmt := range []string{"DROP TRIGGER audit_no_change ON audit", "UPDATE audit SET actor = 'user:b' WHERE seq = 2"} {
+		if _, err := l.DB().Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code, _, errs := runCmd("audit-verify", "-postgres-dsn-env", "OSTROG_TEST_AUDIT_DSN"); code != 1 || !strings.Contains(errs, "broken at record 2") {
+		t.Fatalf("tampered log: %d %q", code, errs)
 	}
 }
