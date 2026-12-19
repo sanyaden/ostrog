@@ -79,3 +79,87 @@ export async function signOut(csrf: string): Promise<void> {
 export function signInAddress(path: string): string {
   return "/ui/auth/login?return=" + encodeURIComponent(path);
 }
+
+export interface Count {
+  value: string;
+  count: number;
+}
+
+/** An object in a result list: what it is, never what it holds. */
+export interface CatalogItem {
+  name: string;
+  type: string;
+  dataClass: string;
+  owner: string;
+  comment: string;
+  tags: Record<string, string>;
+  readable: boolean;
+}
+
+export interface CatalogPage {
+  total: number;
+  offset: number;
+  items: CatalogItem[];
+  types: Count[];
+  classes: Count[];
+  tags: Count[];
+  owners: Count[];
+}
+
+export interface CatalogQuery {
+  q: string;
+  types: string[];
+  classes: string[];
+  tags: string[];
+  owners: string[];
+  offset: number;
+}
+
+export const CATALOG_PAGE = 50;
+
+/** The query as an address: the same text the screen keeps in its own address. */
+export function catalogParams(query: CatalogQuery): URLSearchParams {
+  const p = new URLSearchParams();
+  if (query.q) p.set("q", query.q);
+  for (const v of query.types) p.append("type", v);
+  for (const v of query.classes) p.append("class", v);
+  for (const v of query.tags) p.append("tag", v);
+  for (const v of query.owners) p.append("owner", v);
+  if (query.offset > 0) p.set("offset", String(query.offset));
+  return p;
+}
+
+function str(v: unknown): string {
+  return typeof v === "string" ? v : "";
+}
+
+function countList(v: unknown): Count[] {
+  if (!Array.isArray(v)) throw new ApiError(200);
+  return v.map((c: Record<string, unknown>) => ({ value: str(c.value), count: typeof c.count === "number" ? c.count : 0 }));
+}
+
+/** Objects the signed-in person holds BROWSE on, with the counts of every filter. */
+export async function searchCatalog(query: CatalogQuery): Promise<CatalogPage> {
+  const params = catalogParams(query);
+  params.set("limit", String(CATALOG_PAGE));
+  const { body } = await getJSON("/v1/catalog/search?" + params.toString(), [200]);
+  const b = body as Record<string, unknown>;
+  if (typeof b.total !== "number" || !Array.isArray(b.items)) throw new ApiError(200);
+  return {
+    total: b.total,
+    offset: typeof b.offset === "number" ? b.offset : 0,
+    items: b.items.map((i: Record<string, unknown>) => ({
+      name: str(i.name),
+      type: str(i.type),
+      dataClass: str(i.data_class),
+      owner: str(i.owner),
+      comment: str(i.comment),
+      tags: i.tags && typeof i.tags === "object" ? (i.tags as Record<string, string>) : {},
+      readable: i.readable === true,
+    })),
+    types: countList(b.types),
+    classes: countList(b.classes),
+    tags: countList(b.tags),
+    owners: countList(b.owners),
+  };
+}

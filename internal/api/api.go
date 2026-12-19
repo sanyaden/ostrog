@@ -16,6 +16,7 @@ import (
 
 	"github.com/sanyaden/ostrog/internal/audit"
 	"github.com/sanyaden/ostrog/internal/authz"
+	"github.com/sanyaden/ostrog/internal/brain"
 	"github.com/sanyaden/ostrog/internal/config"
 	"github.com/sanyaden/ostrog/internal/gateway"
 	"github.com/sanyaden/ostrog/internal/model"
@@ -69,6 +70,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/reviews", s.security(s.listReviews))
 	mux.HandleFunc("POST /v1/reviews/{id}/approve", s.security(s.approveReview))
 	mux.HandleFunc("POST /v1/objects/class", s.user(s.setClass))
+	mux.HandleFunc("GET /v1/catalog/search", s.user(s.searchCatalog))
 
 	// Sign-in to the web interface, when it is configured. Without it the routes do not
 	// exist, and the interface offers no sign-in.
@@ -143,6 +145,40 @@ func (s *Server) admin(h http.HandlerFunc) http.HandlerFunc {
 		}
 		h(w, r)
 	}
+}
+
+// searchCatalog lists the objects the caller holds BROWSE on, with the counts of every
+// filter. It returns metadata only, never data values.
+func (s *Server) searchCatalog(w http.ResponseWriter, r *http.Request) {
+	v := r.URL.Query()
+	q := brain.CatalogQuery{Q: v.Get("q"), Types: v["type"], Classes: v["class"], Tags: v["tag"], Owners: v["owner"]}
+	if len(q.Q) > brain.MaxQueryBytes {
+		fail(w, http.StatusBadRequest, "the search text is too long")
+		return
+	}
+	for _, list := range [][]string{q.Types, q.Classes, q.Tags, q.Owners} {
+		if len(list) > brain.MaxFilterValues {
+			fail(w, http.StatusBadRequest, "too many values in one filter")
+			return
+		}
+	}
+	for name, dst := range map[string]*int{"offset": &q.Offset, "limit": &q.Limit} {
+		if raw := v.Get(name); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 0 || n > 1_000_000 {
+				fail(w, http.StatusBadRequest, name+" must be a non-negative number")
+				return
+			}
+			*dst = n
+		}
+	}
+	svc := &brain.Service{Authz: s.RT.Authz, Audit: s.RT.Audit}
+	page, err := svc.Catalog(r.Context(), brain.Caller{Principal: principalFrom(r)}, q)
+	if err != nil {
+		fail(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
 }
 
 // session tells the web interface whether sign-in is offered and who is signed in. It
