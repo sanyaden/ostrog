@@ -3,10 +3,12 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -19,6 +21,7 @@ import (
 	"github.com/sanyaden/ostrog/internal/brain"
 	"github.com/sanyaden/ostrog/internal/changereq"
 	"github.com/sanyaden/ostrog/internal/config"
+	"github.com/sanyaden/ostrog/internal/descio"
 	"github.com/sanyaden/ostrog/internal/gateway"
 	"github.com/sanyaden/ostrog/internal/model"
 	"github.com/sanyaden/ostrog/internal/policy"
@@ -85,6 +88,8 @@ func (s *Server) Handler() http.Handler {
 	}
 	mux.HandleFunc("POST /v1/objects/edit", s.user(s.editObject))
 	mux.HandleFunc("GET /v1/catalog/objects/{name}/requests", s.user(s.listRequests))
+	mux.HandleFunc("GET /v1/catalog/schemas/{schema}/descriptions", s.user(s.exportDescriptions))
+	mux.HandleFunc("POST /v1/descriptions/import", s.user(s.importDescriptions))
 	mux.HandleFunc("POST /v1/requests", s.user(s.fileRequest))
 	mux.HandleFunc("POST /v1/requests/{id}/{decision}", s.user(s.decideRequest))
 
@@ -306,6 +311,49 @@ func requestAnswer(w http.ResponseWriter, ok int, r changereq.Request, err error
 	default:
 		slog.Error("change request failed", "err", err)
 		fail(w, http.StatusServiceUnavailable, "change requests are unavailable")
+	}
+}
+
+// exportDescriptions answers the descriptions of a schema's objects and columns as CSV.
+// A schema the caller sees nothing of answers like one that does not exist.
+func (s *Server) exportDescriptions(w http.ResponseWriter, r *http.Request) {
+	schema := r.PathValue("schema")
+	var buf bytes.Buffer
+	if err := s.RT.Descriptions.Export(principalFrom(r), schema, &buf); err != nil {
+		if errors.Is(err, descio.ErrNotFound) {
+			fail(w, http.StatusNotFound, err.Error())
+			return
+		}
+		fail(w, http.StatusServiceUnavailable, "the export failed")
+		return
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="descriptions-`+schema+`.csv"`)
+	_, _ = w.Write(buf.Bytes())
+}
+
+// importDescriptions reads a CSV of descriptions. Without apply=true it is a trial run:
+// nothing is written and the answer says what each row would do.
+func (s *Server) importDescriptions(w http.ResponseWriter, r *http.Request) {
+	maxBytes, _ := s.RT.Descriptions.Limits()
+	src, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBytes))
+	if err != nil {
+		// Refused before any row is read.
+		fail(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("the file is over the limit of %d bytes", maxBytes))
+		return
+	}
+	res, err := s.RT.Descriptions.Import(r.Context(), principalFrom(r), src, r.URL.Query().Get("apply") != "true")
+	switch {
+	case errors.Is(err, descio.ErrTooLarge):
+		fail(w, http.StatusRequestEntityTooLarge, err.Error())
+	case errors.Is(err, descio.ErrFormat):
+		fail(w, http.StatusBadRequest, err.Error())
+	case err != nil:
+		// A change could not be stored: the rows before it were applied and are listed.
+		slog.Error("importing descriptions stopped", "err", err)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "a change could not be stored; the import stopped", "result": res})
+	default:
+		writeJSON(w, http.StatusOK, res)
 	}
 }
 

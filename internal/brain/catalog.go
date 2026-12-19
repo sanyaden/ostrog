@@ -199,6 +199,8 @@ type ObjectColumn struct {
 	Type   string            `json:"type,omitempty"`
 	Masked bool              `json:"masked,omitempty"`
 	Tags   map[string]string `json:"tags,omitempty"`
+	// Comment is the column's description.
+	Comment string `json:"comment,omitempty"`
 }
 
 // Action is something the interface can offer on an object, with the decision for this
@@ -289,6 +291,7 @@ func (s *Service) Object(ctx context.Context, c Caller, name string) (ObjectPage
 			oc.Masked = masked
 		} else {
 			oc.Type = col.Type
+			oc.Comment = col.Comment
 			if len(col.Tags) > 0 {
 				oc.Tags = map[string]string{}
 				for k, v := range col.Tags {

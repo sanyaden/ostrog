@@ -11,6 +11,7 @@ const ALERTS: Note[] = ["invalid", "refused", "stale", "needsReason", "ruled"];
 
 function fieldName(field: string, t: T): string {
   if (field === "data_class") return t("history.field.data_class");
+  if (field.startsWith("column:")) return t("history.field.column", { name: field.slice(7) });
   return field.startsWith("tag:") ? t("history.field.tag", { key: field.slice(4) }) : t("history.field.description");
 }
 
@@ -104,6 +105,11 @@ export function Requests({ page, csrf, stamp, lang, t, onDone, onError }: { page
               }}
             >
               <option value="description">{t("history.field.description")}</option>
+              {page.columns.map((c) => (
+                <option key={"column:" + c.name} value={"column:" + c.name}>
+                  {t("history.field.column", { name: c.name })}
+                </option>
+              ))}
               {tagKeys.map((k) => (
                 <option key={k} value={"tag:" + k}>
                   {t("history.field.tag", { key: k })}

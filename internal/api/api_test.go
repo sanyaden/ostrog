@@ -1219,3 +1219,87 @@ func TestWithoutARuleFileTheBuiltInRulesApply(t *testing.T) {
 		t.Fatalf("%d %v", code, out)
 	}
 }
+
+// Description export and import with a trial run.
+func TestDescriptionsExportAndImport(t *testing.T) {
+	e := newEnv(t, "admin_token_env: OSTROG_ADMIN_TOKEN", "admin_token_env: OSTROG_ADMIN_TOKEN\ndescriptions_import: {max_bytes: 400, max_rows: 3}")
+	alice, bob := e.token("user:alice"), e.token("user:bob")
+	raw := func(method, path, tok, body string) (int, string, http.Header) {
+		t.Helper()
+		req, _ := http.NewRequest(method, e.srv.URL+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b), resp.Header
+	}
+	code, csv, hdr := raw("GET", "/v1/catalog/schemas/tpch.tiny/descriptions", bob, "")
+	if code != 200 || !strings.HasPrefix(csv, "object,column,description\n") || !strings.Contains(csv, "tpch.tiny.orders,,Customer orders\n") ||
+		hdr.Get("Content-Type") != "text/csv; charset=utf-8" || hdr.Get("Content-Disposition") != `attachment; filename="descriptions-tpch.tiny.csv"` || hdr.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("%d %s %v", code, csv, hdr)
+	}
+	if code, _, _ := raw("GET", "/v1/catalog/schemas/main.hr/descriptions", bob, ""); code != http.StatusNotFound {
+		t.Fatalf("a schema the person sees nothing of: %d", code)
+	}
+	if code, _ := e.do("GET", "/v1/catalog/schemas/tpch.tiny/descriptions", "", ""); code != http.StatusUnauthorized {
+		t.Fatal(code)
+	}
+	file := "object,column,description,data_class\ntpch.tiny.orders,,Orders of customers,public\ntpch.tiny.orders,orderkey,The key,\ntpch.tiny.nope,,x,\n"
+	// Scenario: Trial run - the default; nothing is written.
+	code, out := e.do("POST", "/v1/descriptions/import", alice, file)
+	rows, _ := out["rows"].([]any)
+	if code != 200 || out["trial"] != true || len(rows) != 3 || rows[0].(map[string]any)["outcome"] != "would_change" || rows[2].(map[string]any)["reason"] != "not_found" ||
+		fmt.Sprint(out["ignored_columns"]) != "[data_class]" {
+		t.Fatalf("%d %v", code, out)
+	}
+	if res, _ := e.rt.Objects.Get("tpch.tiny.orders"); res.Comment != "Customer orders" {
+		t.Fatalf("%+v", res)
+	}
+	// Scenario: Mixed rights - bob may see the objects but not change them.
+	code, out = e.do("POST", "/v1/descriptions/import?apply=true", bob, file)
+	if code != 200 || out["counts"].(map[string]any)["refused"] != float64(3) {
+		t.Fatalf("%d %v", code, out)
+	}
+	code, out = e.do("POST", "/v1/descriptions/import?apply=true", alice, file)
+	if code != 200 || out["trial"] != false || out["counts"].(map[string]any)["changed"] != float64(2) {
+		t.Fatalf("%d %v", code, out)
+	}
+	res, _ := e.rt.Objects.Get("tpch.tiny.orders")
+	if res.Comment != "Orders of customers" || res.DataClass != "internal" || res.Columns[0].Comment != "The key" {
+		t.Fatalf("%+v", res)
+	}
+	// The applied rows are versions and audit records; the page shows the column's description.
+	_, hist := e.do("GET", "/v1/catalog/objects/tpch.tiny.orders/versions", alice, "")
+	if vs := hist["versions"].([]any); len(vs) != 2 || vs[1].(map[string]any)["changes"].([]any)[0].(map[string]any)["field"] != "column:orderkey" {
+		t.Fatalf("%v", hist)
+	}
+	if recs := e.audit(audit.Filter{Action: "object.edit"}); len(recs) != 2 {
+		t.Fatalf("%+v", recs)
+	}
+	if recs := e.audit(audit.Filter{Action: "descriptions.import"}); len(recs) != 3 {
+		t.Fatalf("%+v", recs)
+	}
+	_, page := e.do("GET", "/v1/catalog/objects/tpch.tiny.orders", alice, "")
+	if page["columns"].([]any)[0].(map[string]any)["comment"] != "The key" {
+		t.Fatalf("%v", page["columns"])
+	}
+	// Scenario: File over the limit - by size and by row count.
+	if code, _ := e.do("POST", "/v1/descriptions/import", alice, "object,description\n"+strings.Repeat("x", 400)); code != http.StatusRequestEntityTooLarge {
+		t.Fatal(code)
+	}
+	if code, _ := e.do("POST", "/v1/descriptions/import?apply=true", alice, "object,description\na,1\nb,2\nc,3\nd,4\n"); code != http.StatusRequestEntityTooLarge {
+		t.Fatal(code)
+	}
+	if code, _ := e.do("POST", "/v1/descriptions/import", alice, "name,text\n"); code != http.StatusBadRequest {
+		t.Fatal(code)
+	}
+	// Scenario: Audit storage is down - no row is applied.
+	_ = e.rt.Audit.Close()
+	code, out = e.do("POST", "/v1/descriptions/import?apply=true", alice, "object,description\ntpch.tiny.orders,Third\n")
+	if res, _ := e.rt.Objects.Get("tpch.tiny.orders"); code != http.StatusServiceUnavailable || res.Comment != "Orders of customers" {
+		t.Fatalf("%d %v %+v", code, out, res)
+	}
+}

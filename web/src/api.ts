@@ -169,6 +169,8 @@ export interface ObjectColumn {
   type: string;
   masked: boolean;
   tags: Record<string, string>;
+  /** The column's description. */
+  comment: string;
 }
 
 export interface ObjectAction {
@@ -209,7 +211,7 @@ export async function objectPage(name: string): Promise<ObjectPage> {
     tags: tagMap(b.tags),
     readable: b.readable === true,
     rowFiltered: b.row_filtered === true,
-    columns: b.columns.map((c: Record<string, unknown>) => ({ name: str(c.name), type: str(c.type), masked: c.masked === true, tags: tagMap(c.tags) })),
+    columns: b.columns.map((c: Record<string, unknown>) => ({ name: str(c.name), type: str(c.type), masked: c.masked === true, tags: tagMap(c.tags), comment: str(c.comment) })),
     classes: b.classes.filter((c): c is string => typeof c === "string"),
     maxClass: str(b.max_class),
     actions: b.actions.map((a: Record<string, unknown>) => ({ action: str(a.action), allowed: a.allowed === true, reason: str(a.reason), outcome: str(a.outcome), approver: str(a.approver) })),
@@ -388,5 +390,69 @@ export async function decideRequest(csrf: string, id: number, decision: "approve
   if (res.status === 200) return "done";
   if (res.status === 202) return "passed";
   if (res.status === 409) return "stale";
+  throw new ApiError(res.status);
+}
+
+/** Where the browser downloads a schema's descriptions as CSV. */
+export function descriptionsAddress(schema: string): string {
+  return "/v1/catalog/schemas/" + encodeURIComponent(schema) + "/descriptions";
+}
+
+export interface ImportRow {
+  line: number;
+  object: string;
+  column: string;
+  outcome: string;
+  reason: string;
+  approver: string;
+}
+
+export interface ImportResult {
+  trial: boolean;
+  rows: ImportRow[];
+  /** Columns of the file that an import never reads. */
+  ignored: string[];
+  counts: Record<string, number>;
+}
+
+function importResult(v: unknown): ImportResult {
+  const b = v as Record<string, unknown>;
+  if (!b || !Array.isArray(b.rows)) throw new ApiError(200);
+  return {
+    trial: b.trial === true,
+    rows: b.rows.map((r: Record<string, unknown>) => ({
+      line: typeof r.line === "number" ? r.line : 0,
+      object: str(r.object),
+      column: str(r.column),
+      outcome: str(r.outcome),
+      reason: str(r.reason),
+      approver: str(r.approver),
+    })),
+    ignored: Array.isArray(b.ignored_columns) ? b.ignored_columns.filter((c): c is string => typeof c === "string") : [],
+    counts: b.counts && typeof b.counts === "object" ? (b.counts as Record<string, number>) : {},
+  };
+}
+
+/**
+ * Sends a CSV of descriptions. Without apply it is a trial run that writes nothing.
+ * `stopped` means a change could not be stored: the rows listed were done, the rest not.
+ */
+export async function importDescriptions(csrf: string, csv: string, apply: boolean): Promise<{ result: ImportResult; stopped: boolean }> {
+  let res: Response;
+  try {
+    res = await fetch("/v1/descriptions/import" + (apply ? "?apply=true" : ""), {
+      method: "POST",
+      headers: { "Content-Type": "text/csv", "X-Ostrog-CSRF": csrf },
+      credentials: "same-origin",
+      body: csv,
+    });
+  } catch {
+    throw new ApiError(null);
+  }
+  if (res.status === 200) return { result: importResult(await answerBody(res)), stopped: false };
+  if (res.status === 503) {
+    const partial = (await answerBody(res)).result;
+    if (partial) return { result: importResult(partial), stopped: true };
+  }
   throw new ApiError(res.status);
 }
