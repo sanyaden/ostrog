@@ -24,7 +24,6 @@ func TestHTTPCountsByListenerAndStatusClass(t *testing.T) {
 		}
 	})
 	srv := httptest.NewServer(HTTP(r, "api", mux))
-	defer srv.Close()
 	for _, p := range []string{"/ok", "/ok", "/silent", "/denied", "/missing", "/stream"} {
 		resp, err := http.Get(srv.URL + p)
 		if err != nil {
@@ -32,6 +31,10 @@ func TestHTTPCountsByListenerAndStatusClass(t *testing.T) {
 		}
 		_ = resp.Body.Close()
 	}
+	// A request is counted when its handler returns, which can be after the client has
+	// the whole answer (the streamed one is flushed early). Closing the server waits for
+	// every handler, so the counts below are final.
+	srv.Close()
 	got := render(t, r)
 	for _, line := range []string{
 		`ostrog_http_requests_total{listener="api",code="2xx"} 4`,
