@@ -598,3 +598,85 @@ export async function explainAccess(csrf: string, ask: { object: string; princip
   }
   return { principal: str(b.principal), onBehalfOf: str(b.on_behalf_of), object: str(b.object), allow: d.allow, reason: str(d.reason), rowFilters: strings(d.row_filters), masks, policies: strings(d.policies), matched: strings(d.matched) };
 }
+
+/** One record of the audit log, as the service returns it. */
+export interface AuditRecord {
+  seq: number;
+  time: string;
+  actor: string;
+  onBehalfOf: string;
+  action: string;
+  object: string;
+  decision: string;
+  policies: string[];
+  requestId: string;
+  /** The record's details, as JSON text; empty when it has none. */
+  details: string;
+  prevHash: string;
+  hash: string;
+}
+
+/** What to look for in the audit log. Empty fields match anything. */
+export interface AuditQuery {
+  actor: string;
+  onBehalfOf: string;
+  object: string;
+  action: string;
+  decision: string;
+  requestId: string;
+  /** RFC 3339 times, or empty. */
+  from: string;
+  to: string;
+  limit: number;
+}
+
+export function auditParams(q: AuditQuery): URLSearchParams {
+  const p = new URLSearchParams();
+  const put = (k: string, v: string) => {
+    if (v.trim() !== "") p.set(k, v.trim());
+  };
+  put("actor", q.actor);
+  put("on_behalf_of", q.onBehalfOf);
+  put("object", q.object);
+  put("action", q.action);
+  put("decision", q.decision);
+  put("request_id", q.requestId);
+  put("from", q.from);
+  put("to", q.to);
+  if (q.limit > 0) p.set("limit", String(q.limit));
+  return p;
+}
+
+/** Reads audit records. Only the security role gets an answer, and the read is itself recorded. */
+export async function auditRecords(q: AuditQuery): Promise<AuditRecord[]> {
+  const { body } = await getJSON("/v1/audit?" + auditParams(q).toString(), [200]);
+  const list = (body as Record<string, unknown>).records;
+  if (!Array.isArray(list)) throw new ApiError(200);
+  return list.map((v) => {
+    const r = v as Record<string, unknown>;
+    if (!r || typeof r.seq !== "number") throw new ApiError(200);
+    return {
+      seq: r.seq,
+      time: str(r.time),
+      actor: str(r.actor),
+      onBehalfOf: str(r.on_behalf_of),
+      action: str(r.action),
+      object: str(r.object),
+      decision: str(r.decision),
+      policies: strings(r.policies),
+      requestId: str(r.request_id),
+      details: r.details === undefined || r.details === null ? "" : JSON.stringify(r.details, null, 2),
+      prevHash: str(r.prev_hash),
+      hash: str(r.hash),
+    };
+  });
+}
+
+/** Checks the hash chain of the audit log. firstBroken is 0 when the chain is intact. */
+export async function verifyAudit(): Promise<{ intact: boolean; firstBroken: number }> {
+  const { body } = await getJSON("/v1/audit/verify", [200]);
+  const b = body as Record<string, unknown>;
+  if (typeof b.intact !== "boolean") throw new ApiError(200);
+  return { intact: b.intact, firstBroken: typeof b.first_broken_seq === "number" ? b.first_broken_seq : 0 };
+}
+
