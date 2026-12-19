@@ -507,3 +507,36 @@ func TestMetricsEndpoint(t *testing.T) {
 		t.Fatalf("the metrics token must work: %d", code)
 	}
 }
+
+// Scenario: the API accepts the identity provider's tokens and stops issuing its own.
+func TestProviderTokensOnTheAPI(t *testing.T) {
+	p := testenv.NewOIDCProvider(t)
+	e := newEnv(t, "  token_ttl: 1h\n", "  token_ttl: 1h\n"+p.YAML(""))
+	alice := p.Token(t, map[string]any{"sub": "u-alice", "preferred_username": "alice", "azp": "ostrog-web"})
+	bob := p.Token(t, map[string]any{"sub": "u-bob", "preferred_username": "bob", "azp": "ostrog-web"})
+	if code, _ := e.do("GET", "/v1/audit", alice, ""); code != http.StatusOK {
+		t.Fatalf("security reads the audit log with a provider token: %d", code)
+	}
+	if code, _ := e.do("GET", "/v1/audit", bob, ""); code != http.StatusForbidden {
+		t.Fatalf("bob: %d", code)
+	}
+	for name, tok := range map[string]string{
+		"expired":  p.Token(t, map[string]any{"preferred_username": "alice", "exp": 1}),
+		"audience": p.Token(t, map[string]any{"preferred_username": "alice", "aud": "elsewhere"}),
+		"stranger": p.Token(t, map[string]any{"preferred_username": "mallory"}),
+	} {
+		if code, _ := e.do("GET", "/v1/audit", tok, ""); code != http.StatusUnauthorized {
+			t.Errorf("%s: %d", name, code)
+		}
+	}
+	if recs := e.audit(audit.Filter{Action: "identity.token_refused"}); len(recs) != 3 {
+		t.Fatalf("refusals are recorded: %+v", recs)
+	}
+	code, out := e.do("POST", "/v1/tokens", adminToken, `{"principal":"user:bob"}`)
+	if code != http.StatusForbidden || out["token"] != nil {
+		t.Fatalf("own tokens are off with a provider: %d %v", code, out)
+	}
+	if recs := e.audit(audit.Filter{Action: "token.issue"}); len(recs) != 0 {
+		t.Fatalf("nothing was issued: %+v", recs)
+	}
+}

@@ -27,6 +27,7 @@ import (
 	"github.com/sanyaden/ostrog/internal/mcpserver"
 	"github.com/sanyaden/ostrog/internal/metrics"
 	"github.com/sanyaden/ostrog/internal/model"
+	"github.com/sanyaden/ostrog/internal/oidctoken"
 	"github.com/sanyaden/ostrog/internal/policy"
 	"github.com/sanyaden/ostrog/internal/tags"
 )
@@ -97,6 +98,12 @@ type Config struct {
 		} `yaml:"scim"`
 		SyncInterval Duration `yaml:"sync_interval"`
 		TokenTTL     Duration `yaml:"token_ttl"`
+		// OIDC, when its issuer is set, makes every listener accept access tokens of
+		// that OpenID Connect provider. See OIDC.
+		OIDC OIDC `yaml:"oidc"`
+		// OwnTokens says whether ostrog issues and accepts its own opaque tokens
+		// (POST /v1/tokens). Unset means yes without OIDC and no with it.
+		OwnTokens *bool `yaml:"own_tokens"`
 	} `yaml:"identity"`
 
 	AdminTokenEnv        string `yaml:"admin_token_env"`
@@ -197,6 +204,9 @@ func (c *Config) validate() error {
 	default:
 		fail("identity.provider must be \"file\" or \"scim\", got %q", c.Identity.Provider)
 	}
+	for _, msg := range c.Identity.OIDC.problems() {
+		fail("identity.oidc: %s", msg)
+	}
 	if ttl := time.Duration(c.Identity.TokenTTL); ttl > identity.MaxTokenTTL {
 		fail("identity.token_ttl must be at most %s", identity.MaxTokenTTL)
 	}
@@ -266,7 +276,8 @@ type Runtime struct {
 	operations  *metrics.Counter
 	lastSuccess *metrics.Gauge
 
-	provider identity.Provider // nil for the file provider
+	provider identity.Provider   // nil for the file provider
+	verifier *oidctoken.Verifier // nil when no OpenID Connect provider is configured
 	syncMu   sync.Mutex
 }
 
@@ -401,6 +412,7 @@ func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
 
 	rt.Directory = identity.NewDirectory(func(e identity.Event) { rt.sys(e.Action, "", e.Object, e.Detail) })
 	rt.Directory.TokenTTL = time.Duration(c.Identity.TokenTTL)
+	rt.verifier = c.Identity.OIDC.verifier()
 	if c.Identity.Provider == "scim" {
 		tok, err := Secret("identity.scim.token_env", c.Identity.SCIM.TokenEnv, 1)
 		if err != nil {

@@ -399,6 +399,29 @@ func (d *Directory) userLocked(id string) (model.Principal, error) {
 	return model.Principal{ID: id, Kind: model.KindUser, Groups: groups, Attributes: attrs}, nil
 }
 
+// UserWithGroups resolves an active user by id and gives the principal the groups passed
+// in, instead of the ones the directory holds. It is for deployments where a person's
+// groups come from their token: the two sources are never merged. Group names that are
+// not valid ids are dropped.
+func (d *Directory) UserWithGroups(id string, groups []string) (model.Principal, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	p, err := d.userLocked(id)
+	if err != nil {
+		return model.Principal{}, err
+	}
+	seen := map[string]bool{}
+	p.Groups = p.Groups[:0]
+	for _, g := range groups {
+		if model.ValidID(g) && !seen[g] {
+			seen[g] = true
+			p.Groups = append(p.Groups, g)
+		}
+	}
+	sort.Strings(p.Groups)
+	return p, nil
+}
+
 // Agent resolves a usable service principal by id.
 func (d *Directory) Agent(id string) (model.Principal, error) {
 	d.mu.RLock()

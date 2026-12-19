@@ -9,6 +9,7 @@ Ostrog is an open governance layer for [Unity Catalog OSS](https://github.com/un
 Open-source Unity Catalog gives you the catalog core: catalogs, schemas, Delta and Iceberg tables, views, volumes, functions, models, credential vending and basic grants. It does not have the governance layer that managed catalogs add on top of the same APIs. Ostrog builds that layer as one self-hosted Go binary that runs next to an **unmodified** upstream Unity Catalog server:
 
 - users, groups and service principals synced from your identity provider (SCIM 2.0);
+- sign-in with access tokens of your OpenID Connect provider, for people and for machine clients; Ostrog validates tokens and keeps no passwords;
 - the full privilege set, ownership and grants to groups, kept as code;
 - governed tags and a mandatory data class on every object;
 - attribute-based access control (ABAC): policies as code, with tests that must pass before a policy applies;
@@ -45,7 +46,8 @@ flowchart LR
     P --> L
     G -->|everything that is allowed| UC[Unity Catalog OSS<br/>unmodified]
     T -->|Iceberg REST| UC
-    I[Identity provider] -->|SCIM| P
+    I[Identity provider] -->|SCIM: users and groups| P
+    I -.->|signs access tokens,<br/>publishes its keys| Ostrog
 ```
 
 Open-source Unity Catalog hands engines credentials to the table files themselves, so a row filter or a column mask cannot be enforced inside the catalog. Ostrog therefore splits reads into two paths:
@@ -54,6 +56,29 @@ Open-source Unity Catalog hands engines credentials to the table files themselve
 - **Around the gateway.** Other engines reach the catalog through the credential guard, a reverse proxy. It refuses storage credentials, and the Iceberg REST routes that carry them, for every object that any policy applies to, that is at or above the configured gateway-only class, or that nobody registered. Everything else passes through to Unity Catalog unchanged.
 
 Every decision on both paths, and every MCP call, is written to the audit log first. If the record cannot be written, the action does not happen.
+
+### The parts and what each one keeps
+
+| Part | What it does | What it keeps |
+| --- | --- | --- |
+| Policy service and API, port 8181 | Answers Trino's access-control calls, serves the admin and security API and the web interface | Grants, classes, tags and policies, read from the governance files into memory at start and on reload |
+| Credential guard, port 8082 | Stands in front of Unity Catalog for every engine that is not the gateway | A map of table and volume ids it has seen, in memory |
+| MCP server, port 8090 | Gives agents search, object lookup and governed queries | Nothing of its own: it calls the same decision code and runs queries through Trino as the user |
+| Audit log | One hash-chained record per decision, written before the decision takes effect | A SQLite file, or PostgreSQL when several processes share the log |
+| Identity directory | Knows which people are active, their groups and attributes, and every service principal with its owner | In memory, from `directory.yaml` or synced from SCIM |
+
+All of it is one Go binary and one process. It needs no database of its own unless you put the audit log in PostgreSQL. Unity Catalog, Trino, the identity provider and the storage are separate services that Ostrog talks to and does not replace.
+
+### Who is calling
+
+Every request to the security API and to MCP carries a bearer token, and Ostrog turns it into a principal on every request, so a person who was disabled or an agent that was suspended is refused at once, whatever their token says. There are two kinds of token:
+
+- **Access tokens of your OpenID Connect provider** (`identity.oidc`). Ostrog does not sign anyone in and stores no passwords: people and machine clients get a token from the provider, and Ostrog checks its signature against the provider's published keys, its issuer, its audience and its validity period. A person's token maps to the active user of the directory with the same id. A machine client's own token (client credentials) maps to the service principal registered under the client's id; a client that nobody registered is refused. A refused token of the provider is recorded in the audit log with the reason.
+- **Ostrog's own tokens** (`POST /v1/tokens` with the admin token). These are for development and for deployments without a provider. Once a provider is configured they are switched off unless `identity.own_tokens: true` says otherwise.
+
+Groups come from exactly one place: the directory (the default) or a claim of the token (`groups_source: token`). The two are never merged. A service principal's groups are always those of its registration.
+
+Only asymmetric signatures are accepted (RS, PS and ES families; RS256 and ES256 unless configured). A token signed with a shared secret or not signed at all is refused before any key is read. If the provider's keys cannot be read, tokens are refused; nobody is let in on a guess.
 
 ## Quickstart
 
@@ -115,7 +140,7 @@ Ostrog serves the [Model Context Protocol](https://modelcontextprotocol.io) over
 | `X-Ostrog-Agent-Token` | `<the agent's own token>` |
 | `X-Ostrog-Session` | optional: any id that ties one agent session together in the audit log |
 
-Issue both tokens with the admin API (`POST /v1/tokens` with `{"principal": "user:bob"}` and `{"principal": "sp:research-agent"}`); they expire after an hour by default. Then point an MCP client at the server:
+With an OpenID Connect provider configured, both are the provider's access tokens: the user's own, and the one the agent got with its client credentials ([Setting up the identity provider](#setting-up-the-identity-provider)). Without a provider, issue both with the admin API (`POST /v1/tokens` with `{"principal": "user:bob"}` and `{"principal": "sp:research-agent"}`); they expire after an hour by default. Then point an MCP client at the server:
 
 ```json
 {
@@ -161,6 +186,61 @@ Things worth knowing:
 - **Policies are tested before they apply.** A policy file carries its own tests, every policy must be exercised by one, and a file that fails is never applied: `SIGHUP` or `POST /v1/policies/reload` keeps the old set.
 - **Trino cannot authenticate to an access-control service**, so the address it calls contains a secret key (`trino.opa_path_key_env`) and must stay on a private network. See [`deploy/trino/etc/access-control.properties`](deploy/trino/etc/access-control.properties).
 - **TLS** for all three listeners is one `tls:` block in `ostrog.yaml`.
+- **Sign-in is the provider's job.** `identity.oidc` names the issuer and the audience; everything else has a default. The issuer must be `https` (`insecure_http: true` exists for a provider on your own machine).
+
+### Setting up the identity provider
+
+Any OpenID Connect provider that signs access tokens as JWTs works. Ostrog needs four things from it, whatever the product:
+
+1. **An audience.** Tokens meant for Ostrog carry one agreed value in `aud`. A token issued for another service is refused.
+2. **A claim with the person's user id**, equal to the id the directory knows them by. The default is `preferred_username`.
+3. **A client for every machine caller** (an agent, a connector, a pipeline) that can get a token with the client-credentials grant. Its client id is the id of a service principal in `directory.yaml`, which is where it gets an owner and groups. Ostrog takes a token as the client's own only when the token says so: its `sub` is the client id, or its user claim is the service-account prefix followed by the client id. A person's token issued through the same client stays that person's.
+4. **Short-lived access tokens.** Ostrog cannot revoke a token of the provider. Disabling the user or suspending the service principal in the directory stops them at once; a token that is merely stolen works until it expires.
+
+```yaml
+identity:
+  oidc:
+    issuer: https://idp.example.com/realms/data   # exactly as it stands in the tokens' "iss"
+    audience: ostrog
+    # keys_url:                 # default: taken from <issuer>/.well-known/openid-configuration
+    # algorithms: [RS256, ES256]
+    # user_claim: preferred_username
+    # client_claim: azp
+    # service_account_prefix: service-account-
+    # groups_source: directory  # or "token", then groups_claim (default "groups") lists them
+    # clock_skew: 30s
+    # keys_refresh_interval: 1m # a token signed with an unknown key re-reads the keys at most this often
+  # own_tokens: false           # the default once oidc is set
+```
+
+#### Worked example: Keycloak
+
+The defaults above match Keycloak, so `issuer` and `audience` are the only settings. In the realm that holds your people:
+
+1. **Audience.** Create a client scope, say `ostrog-audience`, and give it a mapper of type *Audience* with `ostrog` as the included custom audience, added to the access token. Add this scope as a default scope to every client below. Without it Keycloak's tokens do not carry `aud: ostrog` and are refused.
+2. **A client for people.** A public OpenID Connect client with the standard flow (authorization code) and PKCE with S256; no client secret, no direct access grants. This is the client a person's tool signs in through. Keycloak's built-in `profile` scope puts `preferred_username` into the token; keep it among the client's default scopes.
+3. **A client per machine caller.** A confidential client (client authentication on) with only *service accounts roles* enabled, named exactly as its service principal, for example `research-agent`. Keycloak gives it a service-account user called `service-account-research-agent`, which is how Ostrog recognises the token as the client's own. Keep the client secret in your secret store; Ostrog never sees it.
+4. **Groups, if they should come from the token.** Add a mapper of type *Group Membership* with the claim name `groups` and *full group path* switched off, and set `groups_source: token`. Group names must be valid Ostrog ids (letters, digits and `. _ @ + -`); a name that is not is dropped, and a leading `/` is removed. With the default `groups_source: directory` no mapper is needed.
+5. **Lifetimes.** Keep the realm's access-token lifespan short; Keycloak's default is five minutes.
+
+Then register the machine client and check it:
+
+```yaml
+# directory.yaml
+service_principals:
+  - {id: research-agent, owner: alice, groups: [agents]}
+```
+
+```sh
+TOKEN=$(curl -s https://idp.example.com/realms/data/protocol/openid-connect/token \
+  -d grant_type=client_credentials -d client_id=research-agent -d client_secret="$RESEARCH_AGENT_SECRET" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+```
+
+Two things to know before you plan a deployment around Keycloak:
+
+- **People still have to be in the directory.** A valid token for someone the directory does not hold as an active user is refused. Keycloak has no SCIM endpoint of its own, so with Keycloak people are listed in `directory.yaml`, or synced from a SCIM service you run beside it. Taking groups from the token removes the need to keep memberships in two places, not the need for the user to exist.
+- **How this was tested.** The test suite checks every rule above against a stand-in provider that signs real tokens. A test against a running Keycloak is not part of the stack yet; the claim names and steps above follow Keycloak's documented behaviour.
 
 Commands:
 
@@ -207,6 +287,28 @@ Treat these as a baseline for spotting regressions on the same machine, not as c
 
 ## Running it for real
 
+### Hardware
+
+Ostrog itself is small; the machines are sized by what stands around it. Figures marked *measured* come from one run on a 4-core, 16 GB virtual machine (Intel Xeon, 2.3 GHz) with the example configuration and the audit log in a SQLite file. The load generator ran on the same machine, so read them as orders of magnitude.
+
+| What | Figure | Kind |
+| --- | --- | --- |
+| Binary, with the web interface inside | 19 MB | measured |
+| Memory after start, idle | 22 MB | measured |
+| Memory under load (32 connections, 90,000 access-control decisions in 20 s) | 32 MB | measured |
+| Processor time per access-control decision, audit record included | about 0.33 ms | measured |
+| Throughput of that path on the 4 cores, shared with the load generator | about 4,500 decisions/s, p99 13 ms, no errors | measured |
+| Validating one provider token (RS256, 2048-bit key) and resolving its principal | about 33 µs | measured |
+| Audit log growth in SQLite | about 0.5 KB per record | measured |
+
+What follows from them, as estimates and not as tested limits:
+
+- **For Ostrog alone, 1 core and 256 MB of memory are enough to start with**, on any 64-bit Linux. Memory grows with the number of registered objects, grants and policies, which all live in memory; the measurement above had five objects and five policies, and nobody has measured a catalog of tens of thousands yet.
+- **Plan disk for the audit log, not for the binary.** Trino asks several questions per query, and each one is a record, so count records, not queries. A million records a day is about 0.5 GB a day in SQLite. The same figure for PostgreSQL has not been measured.
+- **With the audit log in PostgreSQL, every decision is a commit there.** The database's disk and its distance from Ostrog set the latency; see the [load test baseline](#load-test-baseline) for both storages side by side.
+
+Unity Catalog, Trino, PostgreSQL and the identity provider have their own requirements, set by their own documentation and by your data, and Trino's dwarf everything here. The whole local stack, with Locust beside it, runs on the 4-core, 16 GB machine used for the baseline.
+
 ### Metrics
 
 `GET /metrics` on the API port serves Prometheus metrics. Set `metrics_token_env` to make it require a bearer token.
@@ -250,6 +352,7 @@ With the audit log in PostgreSQL, several ostrog processes can run from the same
 | Shared | Per process |
 | --- | --- |
 | The audit log: one chain, written and read by all of them | Tokens issued by `POST /v1/tokens`: a token works only on the process that issued it |
+| Access tokens of the identity provider: every process validates them by itself | |
 | Grants, classes, policies and connectors, as long as every process reads the same files | A class changed through the API and a pending review: only the process that took the call knows them, and they are gone when it restarts |
 | The identity provider and Unity Catalog | Identity sync and table discovery: each process runs its own, so for up to one interval two processes can answer differently |
 | | The guard's map of table and volume ids: a client has to look an object up and ask for its credentials through the same process |
@@ -258,7 +361,7 @@ What this gives you now:
 
 - **An audit log that outlives the host**, and a second process that can take over, or run alongside, without forking or losing the chain.
 - **Trino's access-control calls can be spread over several processes**, if classes are changed in the files and not through the API. A class raised through the API on one process is unknown to the others, and they keep deciding by the old one.
-- **The guard, MCP and the security API need each caller pinned to one process.** A process that has not issued a token or seen an id refuses the request; it does not let it through.
+- **The guard, MCP and the security API need each caller pinned to one process** when callers use Ostrog's own tokens. A process that has not issued a token or seen an id refuses the request; it does not let it through. With provider tokens, MCP and the security API accept a caller on any process; class changes, reviews and the guard's ids are still per process.
 
 There is no leader election and no shared cache. Running every listener on several processes behind a plain load balancer is the first item on the roadmap below, not something to rely on yet.
 
@@ -269,6 +372,7 @@ In place:
 - Decisions fail closed, and every one is on record before it takes effect.
 - Tests against real Unity Catalog, PostgreSQL and Trino, static analysis, vulnerability scanning and a load test run on every pull request.
 - Prometheus metrics, health and readiness checks, optional TLS on every listener, graceful shutdown.
+- Access tokens of an OpenID Connect provider for people and for machine clients, on the security API and on MCP.
 - The audit log in PostgreSQL, shared by several processes and writable by a least-privilege role.
 
 Next, in this order:
@@ -277,7 +381,7 @@ Next, in this order:
 2. **An anchor for the audit head** outside the database, written on a schedule, so that cutting records off the end of the log is detected without a manual export.
 3. **Following renames.** Objects are tracked by name: a table renamed directly in Unity Catalog, not through the guard, becomes unregistered. It stays closed, but it has to be classified again.
 4. **Retention that deletes.** The connector registry computes what has expired; deleting it is still left to the connector.
-5. **More gateways and identity providers.** Trino and SCIM 2.0 are the ones supported now.
+5. **More gateways and directory sources.** Trino is the gateway supported now. People and groups come from a file or SCIM 2.0; sign-in works with any OpenID Connect provider.
 
 Boundaries that are part of the design, not items to finish:
 
@@ -301,7 +405,7 @@ That is all of it. The interface offers only what works end to end, so it has no
 
 Screens ahead, in this order:
 
-1. Sign-in through the organisation's identity provider (OpenID Connect), with no admin token in the browser.
+1. Sign-in in the browser through the organisation's identity provider. The service already accepts the provider's tokens ([Who is calling](#who-is-calling)); what is ahead is the browser's own flow, with the session kept in a cookie the page cannot read.
 2. Catalog: search with filters by type, data class, tag and owner; a person sees only objects they hold BROWSE on.
 3. Object page: description, columns, class, tags, owner, the actions this person is allowed, and the version history of changes.
 4. Adding data and deleting it, with a soft delete that can be undone before the data is removed for good.
