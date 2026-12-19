@@ -3,7 +3,7 @@
 import { type FormEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useState } from "react";
 import { ApiError, type ObjectPage, changeClass, objectPage } from "./api";
 import type { Key } from "./i18n";
-import { EditForm, History } from "./ObjectEdit";
+import { EditForm, History, RuleHint } from "./ObjectEdit";
 import { Requests } from "./Requests";
 
 type T = (key: Key, vars?: Record<string, string | number>) => string;
@@ -15,7 +15,7 @@ function tagText(tags: Record<string, string>): string {
     .join(", ");
 }
 
-type Outcome = "applied" | "review" | "refused" | "invalid";
+type Outcome = "applied" | "review" | "refused" | "invalid" | "waiting" | "ruled";
 
 /** The class change: offered only when the service allows it, and checked again on save. */
 function ClassChange({ page, csrf, t, outcome, setOutcome, onDone, onError }: { page: ObjectPage; csrf: string; t: T; outcome: Outcome | null; setOutcome: (o: Outcome | null) => void; onDone: () => void; onError: (e: ApiError) => void }) {
@@ -66,6 +66,7 @@ function ClassChange({ page, csrf, t, outcome, setOutcome, onDone, onError }: { 
             {t("object.class.change")}
           </button>
           {page.maxClass && <span className="hint">{t("object.class.max", { max: page.maxClass })}</span>}
+          <RuleHint action={action} what="class" t={t} />
         </form>
       ) : (
         <p>{t(action.reason === "not_a_person" ? "object.class.not_a_person" : "object.class.needs_modify")}</p>
@@ -74,15 +75,19 @@ function ClassChange({ page, csrf, t, outcome, setOutcome, onDone, onError }: { 
       {outcome === "review" && <p role="status">{t("object.class.review")}</p>}
       {outcome === "refused" && <p role="alert">{t("object.class.refused")}</p>}
       {outcome === "invalid" && <p role="alert">{t("object.class.invalid")}</p>}
+      {outcome === "waiting" && <p role="status">{t("rules.saved.waiting")}</p>}
+      {outcome === "ruled" && <p role="alert">{t("rules.saved.ruled")}</p>}
     </section>
   );
 }
 
-export function ObjectPageView({ name, csrf, user, lang, t, back, onBack, onError }: { name: string; csrf: string; user: string; lang: string; t: T; back: string; onBack: (e: MouseEvent<HTMLAnchorElement>) => void; onError: (error: ApiError) => ReactNode }) {
+export function ObjectPageView({ name, csrf, lang, t, back, onBack, onError }: { name: string; csrf: string; lang: string; t: T; back: string; onBack: (e: MouseEvent<HTMLAnchorElement>) => void; onError: (error: ApiError) => ReactNode }) {
   const [page, setPage] = useState<ObjectPage | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const [loading, setLoading] = useState(true);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
+  // Counts the saves on this page: the list of requests reads again after each.
+  const [saves, setSaves] = useState(0);
 
   const load = useCallback(() => {
     setError(null);
@@ -100,6 +105,10 @@ export function ObjectPageView({ name, csrf, user, lang, t, back, onBack, onErro
     setOutcome(null);
     load();
   }, [load]);
+  const saved = () => {
+    setSaves((n) => n + 1);
+    load();
+  };
 
   return (
     <section aria-labelledby="page-title">
@@ -159,9 +168,9 @@ export function ObjectPageView({ name, csrf, user, lang, t, back, onBack, onErro
               </table>
             )}
           </section>
-          <EditForm key={page.comment + "|" + JSON.stringify(page.tags)} page={page} csrf={csrf} t={t} onDone={load} onError={setError} />
-          <ClassChange key={page.dataClass} page={page} csrf={csrf} t={t} outcome={outcome} setOutcome={setOutcome} onDone={load} onError={setError} />
-          <Requests page={page} csrf={csrf} user={user} lang={lang} t={t} onDone={load} onError={setError} />
+          <EditForm key={page.comment + "|" + JSON.stringify(page.tags)} page={page} csrf={csrf} t={t} onDone={saved} onError={setError} />
+          <ClassChange key={page.dataClass} page={page} csrf={csrf} t={t} outcome={outcome} setOutcome={setOutcome} onDone={saved} onError={setError} />
+          <Requests page={page} csrf={csrf} stamp={saves} lang={lang} t={t} onDone={load} onError={setError} />
           {page.actions.some((a) => a.action === "see_history" && a.allowed) && (
             <History name={page.name} stamp={page.dataClass + "|" + page.comment + "|" + JSON.stringify(page.tags)} lang={lang} t={t} onError={setError} />
           )}

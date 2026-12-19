@@ -5,7 +5,14 @@ import { ApiError, type FieldChange, type ObjectPage, type ObjectVersion, compar
 import type { Key } from "./i18n";
 
 type T = (key: Key, vars?: Record<string, string | number>) => string;
-type Saved = "saved" | "same" | "refused" | "invalid";
+type Saved = "saved" | "same" | "refused" | "invalid" | "waiting" | "partly" | "ruled";
+
+/** Says, before a save, what the change rules will do with it. */
+export function RuleHint({ action, what, t }: { action: { outcome: string; approver: string } | undefined; what: "description" | "tags" | "class"; t: T }) {
+  if (!action || (action.outcome !== "wait" && action.outcome !== "refuse")) return null;
+  if (action.outcome === "refuse") return <p className="hint">{t(`rules.refuse.${what}`)}</p>;
+  return <p className="hint">{t(`rules.wait.${what}`, { who: t(action.approver === "security" ? "rules.approver.security" : "rules.approver.owner") })}</p>;
+}
 
 /** Description and tags: offered only when the service allows it, and checked again on save. */
 export function EditForm({ page, csrf, t, onDone, onError }: { page: ObjectPage; csrf: string; t: T; onDone: () => void; onError: (e: ApiError) => void }) {
@@ -23,8 +30,8 @@ export function EditForm({ page, csrf, t, onDone, onError }: { page: ObjectPage;
     setSaved(null);
     editObject(csrf, page.name, { description: text, tags })
       .then((result) => {
-        setSaved(result === "changed" ? "saved" : "same");
-        if (result === "changed") onDone();
+        setSaved(result === "changed" ? "saved" : result);
+        if (result !== "same") onDone();
       })
       .catch((e: unknown) => {
         const error = e instanceof ApiError ? e : new ApiError(null);
@@ -70,6 +77,8 @@ export function EditForm({ page, csrf, t, onDone, onError }: { page: ObjectPage;
               </select>
             </label>
           ))}
+          <RuleHint action={action} what="description" t={t} />
+          <RuleHint action={page.actions.find((a) => a.action === "change_tags")} what="tags" t={t} />
           <button type="submit" disabled={busy}>
             {t("edit.save")}
           </button>
@@ -81,6 +90,9 @@ export function EditForm({ page, csrf, t, onDone, onError }: { page: ObjectPage;
       {saved === "same" && <p role="status">{t("edit.same")}</p>}
       {saved === "refused" && <p role="alert">{t("edit.refused")}</p>}
       {saved === "invalid" && <p role="alert">{t("edit.invalid")}</p>}
+      {saved === "waiting" && <p role="status">{t("rules.saved.waiting")}</p>}
+      {saved === "partly" && <p role="status">{t("rules.saved.partly")}</p>}
+      {saved === "ruled" && <p role="alert">{t("rules.saved.ruled")}</p>}
     </section>
   );
 }

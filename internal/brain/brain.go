@@ -13,6 +13,7 @@ import (
 
 	"github.com/sanyaden/ostrog/internal/audit"
 	"github.com/sanyaden/ostrog/internal/authz"
+	"github.com/sanyaden/ostrog/internal/changerules"
 	"github.com/sanyaden/ostrog/internal/model"
 )
 
@@ -58,6 +59,8 @@ type Service struct {
 	Authz   *authz.Authorizer
 	Audit   *audit.Log
 	Querier Querier // nil when no gateway is configured
+	// Rules, when set, tells the object page what the change rules do with each action.
+	Rules *changerules.Store
 }
 
 // ErrNotFound hides objects the caller may not browse.

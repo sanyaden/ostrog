@@ -224,11 +224,10 @@ export function App() {
             objectAddress={(name) => BASE + CATALOG + "/" + encodeURIComponent(name)}
             onOpen={(e, name) => go(e, CATALOG + "/" + encodeURIComponent(name))}
           />
-        ) : objectName !== null && signedIn && ses?.csrf && ses.user ? (
+        ) : objectName !== null && signedIn && ses?.csrf ? (
           <ObjectPageView
             name={objectName}
             csrf={ses.csrf}
-            user={ses.user}
             lang={lang}
             t={t}
             back={BASE + CATALOG}

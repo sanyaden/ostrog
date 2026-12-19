@@ -592,3 +592,41 @@ func TestAuditLogInPostgres(t *testing.T) {
 		t.Fatalf("each process must see the other's records, got %d", len(seen))
 	}
 }
+
+// Scenario: Failing test (through the runtime). An invalid rule file also stops startup.
+func TestChangeRulesAreLoadedAndAnInvalidSetIsRefused(t *testing.T) {
+	rt := build(t)
+	good := rt.ChangeRules.Current().Version()
+	if good == "built-in" || len(rt.ChangeRules.Current().Rules()) != 3 || rt.Requests.Rules != rt.ChangeRules {
+		t.Fatalf("the example rules are in force: %s", good)
+	}
+	path := rt.Config.Path(rt.Config.Files.ChangeRules)
+	if err := os.WriteFile(path, []byte("version: 1\nrules: [{name: all, outcome: apply}]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.ReloadChangeRules(); err == nil || rt.ChangeRules.Current().Version() != good {
+		t.Fatalf("a rule without a test is refused and the previous set stays: %v", err)
+	}
+	recs, _ := rt.Audit.Query(ctx, audit.Filter{Action: "change_rules.apply", Decision: "deny"})
+	if len(recs) != 1 || !strings.Contains(string(recs[0].Details), good) {
+		t.Fatalf("the refused set is audited: %+v", recs)
+	}
+	cfg, err := Load(filepath.Dir(path) + "/ostrog.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfg.Build(ctx); err == nil || !strings.Contains(err.Error(), "change rules") {
+		t.Fatalf("an invalid rule file stops startup: %v", err)
+	}
+	_ = os.Remove(path)
+	if _, err := rt.ReloadChangeRules(); err == nil {
+		t.Fatal("a missing rule file is an error")
+	}
+	// When the audit log cannot take the record, the new set is not put in force.
+	src, _ := os.ReadFile("../../examples/change-rules.yaml")
+	_ = os.WriteFile(path, src, 0o600)
+	_ = rt.Audit.Close()
+	if _, err := rt.ReloadChangeRules(); err == nil || !strings.Contains(err.Error(), "audit log is unavailable") {
+		t.Fatalf("%v", err)
+	}
+}

@@ -59,6 +59,7 @@ files:
   grants: grants.yaml
   objects: objects.yaml
   policies: policies.yaml
+  change_rules: change-rules.yaml   # which permitted changes apply at once and which wait; optional
   connectors: connectors.yaml
 
 # MCP tools per agent. An agent that is not listed gets no tools.

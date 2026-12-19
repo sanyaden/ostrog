@@ -242,6 +242,14 @@ func serve(args []string) error {
 			} else {
 				slog.Info("policies reloaded", "version", rt.Policies.Current().Version())
 			}
+			if rt.Config.Files.ChangeRules == "" {
+				continue
+			}
+			if _, err := rt.ReloadChangeRules(); err != nil {
+				slog.Error("change rules rejected; previous set stays active", "err", err)
+			} else {
+				slog.Info("change rules reloaded", "version", rt.ChangeRules.Current().Version())
+			}
 		}
 	}()
 

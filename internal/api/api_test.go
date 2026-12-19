@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"github.com/sanyaden/ostrog/internal/audit"
 	"github.com/sanyaden/ostrog/internal/config"
+	"github.com/sanyaden/ostrog/internal/grants"
 	"github.com/sanyaden/ostrog/internal/model"
 	"github.com/sanyaden/ostrog/internal/testenv"
 	"net/http/cookiejar"
@@ -1044,5 +1045,177 @@ func TestChangeRequestRoutes(t *testing.T) {
 	}
 	if code, _ := e.do("POST", "/v1/requests/"+id1+"/approve", alice, ""); code != http.StatusServiceUnavailable {
 		t.Fatalf("%d", code)
+	}
+}
+
+// Change rules: one answer on every path, the deciding rule in the audit log, a failing
+// rule set refused at reload.
+func TestChangeRulesDecideWhatAppliesAndWhatWaits(t *testing.T) {
+	e := newEnv(t)
+	const obj = "tpch.tiny.orders"
+	owner := model.Principal{ID: "alice", Kind: model.KindUser}
+	if err := e.rt.Grants.Grant(owner, obj, "user:carol", grants.Modify); err != nil {
+		t.Fatal(err)
+	}
+	alice, carol := e.token("user:alice"), e.token("user:carol")
+	outcomes := func(tok string) map[string]string {
+		t.Helper()
+		code, page := e.do("GET", "/v1/catalog/objects/"+obj, tok, "")
+		if code != 200 {
+			t.Fatalf("%d %v", code, page)
+		}
+		out := map[string]string{}
+		for _, a := range page["actions"].([]any) {
+			m := a.(map[string]any)
+			if o, _ := m["outcome"].(string); o != "" {
+				out[m["action"].(string)] = strings.TrimSpace(o + " " + fmt.Sprint(m["approver"]))
+			}
+		}
+		return out
+	}
+	edit := func(tok, body string) (int, map[string]any) {
+		return e.do("POST", "/v1/objects/edit", tok, `{"object":"`+obj+`",`+body+`}`)
+	}
+	class := func(tok, to string) (int, map[string]any) {
+		return e.do("POST", "/v1/objects/class", tok, `{"object":"`+obj+`","class":"`+to+`"}`)
+	}
+
+	// The allowed-actions answer says what each action would do.
+	if got := outcomes(carol); got["edit_description"] != "apply <nil>" || got["change_tags"] != "apply <nil>" || got["change_class"] != "apply <nil>" || len(got) != 3 {
+		t.Fatalf("%v", got)
+	}
+	// Scenario: Small change by a permitted person - applies and is audited with the rule.
+	if code, out := edit(carol, `"description":"Orders of customers"`); code != 200 || out["changed"] != true || out["waiting"] != nil {
+		t.Fatalf("%d %v", code, out)
+	}
+	if recs := e.audit(audit.Filter{Action: "object.edit"}); len(recs) != 1 || !strings.Contains(string(recs[0].Details), "rule direct-edits") {
+		t.Fatalf("%+v", recs)
+	}
+	if code, out := class(alice, "personal"); code != 200 || out["applied"] != true {
+		t.Fatalf("%d %v", code, out)
+	}
+	if code, out := class(alice, "personal"); code != 200 || out["applied"] != true {
+		t.Fatalf("the same class again is not an error: %d %v", code, out)
+	}
+	if recs := e.audit(audit.Filter{Action: "object.class_change"}); len(recs) != 1 || !strings.Contains(string(recs[0].Details), "rule direct-edits") {
+		t.Fatalf("%+v", recs)
+	}
+
+	// Scenario: High-class object - the same change now waits, and the page says for whom.
+	if got := outcomes(carol); got["edit_description"] != "wait security" || got["change_tags"] != "wait security" || got["change_class"] != "wait owner" {
+		t.Fatalf("%v", got)
+	}
+	if got := outcomes(alice); got["change_class"] != "apply <nil>" {
+		t.Fatalf("the owner raises alone: %v", got)
+	}
+	code, out := edit(carol, `"description":"Personal orders","tags":{"domain":"sales"}`)
+	waiting, _ := out["waiting"].([]any)
+	if code != http.StatusAccepted || out["changed"] != false || len(waiting) != 2 {
+		t.Fatalf("%d %v", code, out)
+	}
+	w := waiting[0].(map[string]any)
+	if w["approver"] != "security" || w["assignee"] != "group:security" || w["rule"] != "sensitive-objects" || w["requester"] != "user:carol" || w["field"] != "description" {
+		t.Fatalf("%v", w)
+	}
+	if res, _ := e.rt.Objects.Get(obj); res.Comment != "Orders of customers" || len(res.Tags) != 0 {
+		t.Fatalf("nothing is applied while it waits: %+v", res)
+	}
+	id := fmt.Sprint(int(w["id"].(float64)))
+	// A holder of MODIFY is not security; alice is.
+	if code, _ := e.do("POST", "/v1/requests/"+id+"/approve", carol, ""); code != http.StatusForbidden {
+		t.Fatalf("%d", code)
+	}
+	_, list := e.do("GET", "/v1/catalog/objects/"+obj+"/requests", alice, "")
+	if rs := list["requests"].([]any); len(rs) != 2 || rs[0].(map[string]any)["may_decide"] != true || rs[0].(map[string]any)["may_withdraw"] != nil {
+		t.Fatalf("%v", rs)
+	}
+	if code, done := e.do("POST", "/v1/requests/"+id+"/approve", alice, ""); code != 200 || done["status"] != "approved" {
+		t.Fatalf("%d %v", code, done)
+	}
+	// A raise by someone other than the owner waits for the owner.
+	code, out = class(carol, "restricted")
+	waiting, _ = out["waiting"].([]any)
+	if code != http.StatusAccepted || out["applied"] != false || len(waiting) != 1 || waiting[0].(map[string]any)["field"] != "data_class" {
+		t.Fatalf("%d %v", code, out)
+	}
+	cid := fmt.Sprint(int(waiting[0].(map[string]any)["id"].(float64)))
+	if code, done := e.do("POST", "/v1/requests/"+cid+"/approve", alice, ""); code != 200 || done["current"] != "restricted" {
+		t.Fatalf("%d %v", code, done)
+	}
+	_, hist := e.do("GET", "/v1/catalog/objects/"+obj+"/versions", carol, "")
+	vs := hist["versions"].([]any)
+	if last := vs[len(vs)-1].(map[string]any); last["actor"] != "user:alice" || last["requester"] != "user:carol" || last["number"] != "3.0" {
+		t.Fatalf("%v", last)
+	}
+	// Scenario: Self-approval - alice is security, but her own waiting change needs someone else.
+	code, out = edit(alice, `"tags":{"domain":"finance"}`)
+	if code != http.StatusAccepted {
+		t.Fatalf("%d %v", code, out)
+	}
+	own := fmt.Sprint(int(out["waiting"].([]any)[0].(map[string]any)["id"].(float64)))
+	if code, _ := e.do("POST", "/v1/requests/"+own+"/approve", alice, ""); code != http.StatusForbidden {
+		t.Fatalf("%d", code)
+	}
+
+	// Scenario: Failing test - the reload is refused and the previous set stays in force.
+	path := e.rt.Config.Path(e.rt.Config.Files.ChangeRules)
+	src, _ := os.ReadFile(path)
+	active := e.rt.ChangeRules.Current().Version()
+	for who, tok := range map[string]string{"nobody": "", "a user": alice} {
+		if code, _ := e.do("POST", "/v1/change-rules/reload", tok, ""); code == 200 {
+			t.Fatalf("%s reloads the rules", who)
+		}
+	}
+	_ = os.WriteFile(path, []byte(strings.Replace(string(src), "expect: {outcome: apply, rule: direct-edits}", "expect: {outcome: refuse}", 1)), 0o600)
+	code, out = e.do("POST", "/v1/change-rules/reload", adminToken, "")
+	if code != http.StatusUnprocessableEntity || out["applied"] != false || out["active"] != active || !strings.Contains(out["error"].(string), "a description of ordinary data applies at once") {
+		t.Fatalf("%d %v", code, out)
+	}
+	// Scenario: Rule tries to relax the floor - refused with a message naming the rule.
+	_ = os.WriteFile(path, []byte(strings.Replace(string(src), "actions: [description, tag, class_raise]", "actions: [description, tag, class_raise, class_lower]", 1)), 0o600)
+	code, out = e.do("POST", "/v1/change-rules/reload", adminToken, "")
+	if code != http.StatusUnprocessableEntity || !strings.Contains(out["error"].(string), `rule "direct-edits" relaxes a built-in rule`) || e.rt.ChangeRules.Current().Version() != active {
+		t.Fatalf("%d %v", code, out)
+	}
+	if recs := e.audit(audit.Filter{Action: "change_rules.apply"}); len(recs) != 3 || recs[0].Decision != "allow" || recs[2].Decision != "deny" {
+		t.Fatalf("the load and both refusals are recorded: %+v", recs)
+	}
+	// A set that refuses a change: the save is refused, says it was a rule, and is recorded.
+	frozen := strings.Replace(string(src), "rules:\n", "rules:\n  - {name: frozen, actions: [description], classes: [restricted], outcome: refuse}\n", 1) +
+		"  - name: frozen\n    change: {action: description, class: restricted, actor: {kind: person}}\n    expect: {outcome: refuse, rule: frozen}\n"
+	_ = os.WriteFile(path, []byte(frozen), 0o600)
+	if code, out := e.do("POST", "/v1/change-rules/reload", adminToken, ""); code != 200 || out["applied"] != true || out["version"] == active {
+		t.Fatalf("%d %v", code, out)
+	}
+	if got := outcomes(alice); got["edit_description"] != "refuse <nil>" {
+		t.Fatalf("%v", got)
+	}
+	if code, out := edit(alice, `"description":"x"`); code != http.StatusForbidden || out["refused_by_rule"] != true || !strings.Contains(out["error"].(string), "frozen") {
+		t.Fatalf("%d %v", code, out)
+	}
+	if recs := e.audit(audit.Filter{Action: "object.edit_refused"}); len(recs) != 1 || !strings.Contains(string(recs[0].Details), "rule frozen") {
+		t.Fatalf("%+v", recs)
+	}
+	// Lowering goes to the security review, as before; alice is security, so it applies.
+	if code, out := class(carol, "internal"); code != http.StatusAccepted || out["review"] == nil {
+		t.Fatalf("%d %v", code, out)
+	}
+	// Without MODIFY the answer is the same as before the rules existed.
+	if code, out := edit(e.token("user:bob"), `"description":"x"`); code != http.StatusForbidden || out["refused_by_rule"] != nil {
+		t.Fatalf("%d %v", code, out)
+	}
+}
+
+func TestWithoutARuleFileTheBuiltInRulesApply(t *testing.T) {
+	e := newEnv(t, "  change_rules: change-rules.yaml", "  # change_rules: change-rules.yaml")
+	if v := e.rt.ChangeRules.Current().Version(); v != "built-in" {
+		t.Fatal(v)
+	}
+	if code, out := e.do("POST", "/v1/change-rules/reload", adminToken, ""); code != http.StatusUnprocessableEntity || out["active"] != "built-in" {
+		t.Fatalf("%d %v", code, out)
+	}
+	alice := e.token("user:alice")
+	if code, out := e.do("POST", "/v1/objects/edit", alice, `{"object":"tpch.tiny.orders","description":"New"}`); code != 200 || out["changed"] != true {
+		t.Fatalf("%d %v", code, out)
 	}
 }

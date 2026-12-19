@@ -1,0 +1,59 @@
+# Change rules: which changes that a person is allowed to make apply at once, which wait
+# for approval, and which are refused. They never give anyone a right: a change needs
+# MODIFY on the object first, and only then is it looked up here.
+#
+# Rules are read top to bottom and the first one that matches decides. A change that no
+# rule matches waits for the object's owner. Lowering a data class always waits for
+# security, whatever is written here; a rule that says otherwise is refused at load.
+#
+# A rule can match on:
+#   actions   description, tag, class_raise, class_lower
+#   classes   the object's data class
+#   tags      tags the object carries
+#   types     the object's type
+#   actor     kinds (person, service, agent), groups_any, owner (true or false)
+# and its outcome is apply, wait (with approver: owner or security) or refuse.
+#
+# The file is loaded only when every test below passes and every rule is used by a test.
+version: 1
+rules:
+  - name: sensitive-objects
+    description: Descriptions and tags of personal and restricted data wait for security.
+    actions: [description, tag]
+    classes: [personal, restricted]
+    outcome: wait
+    approver: security
+
+  - name: raise-to-restricted
+    description: Only the owner marks data restricted alone; from anyone else it waits for the owner.
+    actions: [class_raise]
+    classes: [personal]
+    actor: {owner: false}
+    outcome: wait
+    approver: owner
+
+  - name: direct-edits
+    description: A person who holds MODIFY changes descriptions and tags and raises a class at once.
+    actions: [description, tag, class_raise]
+    actor: {kinds: [person]}
+    outcome: apply
+
+tests:
+  - name: a description of ordinary data applies at once
+    change: {action: description, class: internal, actor: {kind: person}}
+    expect: {outcome: apply, rule: direct-edits}
+  - name: a tag on personal data waits for security
+    change: {action: tag, class: personal, actor: {kind: person, owner: true}}
+    expect: {outcome: wait, approver: security, rule: sensitive-objects}
+  - name: someone other than the owner raises personal data
+    change: {action: class_raise, class: personal, actor: {kind: person}}
+    expect: {outcome: wait, approver: owner, rule: raise-to-restricted}
+  - name: the owner raises personal data
+    change: {action: class_raise, class: personal, actor: {kind: person, owner: true}}
+    expect: {outcome: apply, rule: direct-edits}
+  - name: lowering a class waits for security
+    change: {action: class_lower, class: internal, actor: {kind: person, owner: true}}
+    expect: {outcome: wait, approver: security}
+  - name: anything not listed waits for the owner
+    change: {action: grant, class: public, actor: {kind: person}}
+    expect: {outcome: wait, approver: owner}
