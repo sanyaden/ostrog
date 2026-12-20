@@ -52,6 +52,10 @@ type Querier interface {
 type Caller struct {
 	Principal model.Principal
 	Session   string
+	// Run is the caller's run or correlation id (for example the run of an agent bus
+	// that made the call), recorded with every audit record of the call. Empty when
+	// the caller named none.
+	Run string
 }
 
 // Service implements the agent-facing operations.
@@ -93,6 +97,9 @@ func (s *Service) Record(ctx context.Context, c Caller, tool, object, decision s
 		details = map[string]any{}
 	}
 	details["duration_ms"] = time.Since(start).Milliseconds()
+	if c.Run != "" {
+		details["run_id"] = c.Run
+	}
 	b, err := json.Marshal(details)
 	if err != nil {
 		return ErrAudit

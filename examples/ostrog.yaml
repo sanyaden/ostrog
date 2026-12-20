@@ -49,6 +49,18 @@ identity:
   #     client_id: ostrog-web
   #     public_url: https://ostrog.example.com      # the provider must allow <public_url>/ui/auth/callback
   # own_tokens: false   # POST /v1/tokens; on without oidc, off with it unless set here
+  # Trust an agent bus (abus or another) whose one token names both the agent and the
+  # person it acts for, on the MCP listener. Both are still resolved in the directory and
+  # the call gets what both may do. See "Behind an agent bus" in the README.
+  # delegation:
+  #   issuer: https://bus.example.com
+  #   audience: ostrog
+  #   keys_url: https://bus.example.com/.well-known/jwks.json
+  #   agent_claim: sub                 # default act.sub (RFC 8693)
+  #   user_claim: acting_for.sub       # default sub (RFC 8693)
+  #   run_claim: run_id                # recorded in the audit log
+  #   user_prefix: "oidc:https://idp.example.com/realms/acme:"   # abus names a person oidc:<issuer>:<subject>; the subject is the user id
+  #   users: {"oidc:https://idp.example.com/realms/acme:8f14e45f": alice}   # or name people one by one
 
 admin_token_env: OSTROG_ADMIN_TOKEN
 # uploads:                 # let people add files; off until a store is configured
