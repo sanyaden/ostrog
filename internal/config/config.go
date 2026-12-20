@@ -112,6 +112,10 @@ type Config struct {
 		// OIDC, when its issuer is set, makes every listener accept access tokens of
 		// that OpenID Connect provider. See OIDC.
 		OIDC OIDC `yaml:"oidc"`
+		// Delegation, when its issuer is set, makes the MCP listener accept tokens of a
+		// trusted agent bus that name both the agent and the person it acts for. See
+		// Delegation.
+		Delegation Delegation `yaml:"delegation"`
 		// OwnTokens says whether ostrog issues and accepts its own opaque tokens
 		// (POST /v1/tokens). Unset means yes without OIDC and no with it.
 		OwnTokens *bool `yaml:"own_tokens"`
@@ -253,6 +257,9 @@ func (c *Config) validate() error {
 	for _, msg := range c.Identity.OIDC.problems() {
 		fail("identity.oidc: %s", msg)
 	}
+	for _, msg := range c.Identity.Delegation.problems(c.Identity.OIDC.Issuer) {
+		fail("identity.%s", msg)
+	}
 	if ttl := time.Duration(c.Identity.TokenTTL); ttl > identity.MaxTokenTTL {
 		fail("identity.token_ttl must be at most %s", identity.MaxTokenTTL)
 	}
@@ -330,6 +337,8 @@ type Runtime struct {
 
 	provider identity.Provider   // nil for the file provider
 	verifier *oidctoken.Verifier // nil when no OpenID Connect provider is configured
+	// delegation validates tokens of a trusted agent bus. Nil when none is configured.
+	delegation *oidctoken.Verifier
 	// Versions keeps every accepted change to an object's metadata, beside the audit log.
 	// Requests keeps the changes people asked for, beside the audit log.
 	Requests    *changereq.Service
@@ -607,6 +616,7 @@ func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
 	rt.Directory.TokenTTL = time.Duration(c.Identity.TokenTTL)
 	rt.Directory.Shared = rt.Shared
 	rt.verifier = c.Identity.OIDC.verifier()
+	rt.delegation = c.Identity.Delegation.verifier()
 	if rt.Sessions, err = rt.sessions(); err != nil {
 		return nil, err
 	}

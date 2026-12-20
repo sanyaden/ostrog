@@ -106,7 +106,7 @@ Every request to the security API and to MCP carries a bearer token, and Ostrog 
 
 Groups come from exactly one place: the directory (the default) or a claim of the token (`groups_source: token`). The two are never merged. A service principal's groups are always those of its registration.
 
-Only asymmetric signatures are accepted (RS, PS and ES families; RS256 and ES256 unless configured). A token signed with a shared secret or not signed at all is refused before any key is read. If the provider's keys cannot be read, tokens are refused; nobody is let in on a guess.
+Only asymmetric signatures are accepted (RS, PS and ES families, and EdDSA with Ed25519; RS256 and ES256 unless configured). A token signed with a shared secret or not signed at all is refused before any key is read. If the provider's keys cannot be read, tokens are refused; nobody is let in on a guess.
 
 ## Quickstart
 
@@ -167,6 +167,7 @@ Ostrog serves the [Model Context Protocol](https://modelcontextprotocol.io) over
 | `Authorization` | `Bearer <the user's token>` |
 | `X-Ostrog-Agent-Token` | `<the agent's own token>` |
 | `X-Ostrog-Session` | optional: any id that ties one agent session together in the audit log |
+| `X-Ostrog-Run` | optional: the caller's run or correlation id, recorded with every audit record of the call |
 
 With an OpenID Connect provider configured, both are the provider's access tokens: the user's own, and the one the agent got with its client credentials ([Setting up the identity provider](#setting-up-the-identity-provider)). Without a provider, issue both with the admin API (`POST /v1/tokens` with `{"principal": "user:bob"}` and `{"principal": "sp:research-agent"}`); they expire after an hour by default. Then point an MCP client at the server:
 
@@ -190,6 +191,34 @@ With an OpenID Connect provider configured, both are the provider's access token
 | `search_assets` | Finds tables by name, comment or column. Returns only objects the pair may browse. |
 | `get_asset` | Describes one object. Masked columns are named but not described. |
 | `query` | Runs read-only SQL through Trino as the user, with the agent named, so filters and masks apply. |
+
+### Behind an agent bus (one token for the agent and the person)
+
+An agent bus such as abus already knows which agent is calling and which person the run acts for, and signs that into one short-lived token. Ostrog can trust such a bus (`identity.delegation`): it then accepts a request with only `Authorization: Bearer <the bus's token>` and no `X-Ostrog-Agent-Token`. Nothing else about the model changes:
+
+- The token must be signed by one of the bus's published keys (JWKS, `keys_url`), name the configured `issuer` and `audience`, and be inside its validity period. Only asymmetric algorithms are accepted; EdDSA, RS256 and ES256 unless configured.
+- The token must name both the agent and the person. Ostrog resolves both in its own directory on every call: the agent must be a usable service principal and the person an active user. A token that lacks either, names one that is unknown, disabled or suspended, names the same principal twice, or fails a `required_claims` value, is refused and the refusal is recorded (`identity.delegated_token_refused`).
+- The call gets the intersection of what the agent and the person may do, exactly as with two tokens. The person's groups and attributes come from the directory; groups in the bus's token are ignored.
+- The bus is trusted to say whom an agent acts for, not to bring people in: a person it names who is not in the directory is refused, never created.
+- The token's run id (`run_claim`, default `run_id`) is recorded as `run_id` in the details of every audit record of the call. Without an `X-Ostrog-Session` header it is also the record's `request_id`, so `GET /v1/audit?request_id=<run>` lists everything one run of the bus did in Ostrog.
+- A request with `X-Ostrog-Agent-Token` always takes the two-token path, so both kinds of caller can use the same listener. The bus's tokens are accepted on the MCP listener only, not on the security API.
+
+```yaml
+identity:
+  delegation:
+    issuer: https://bus.example.com            # exactly as in the bus's tokens' "iss"; must differ from identity.oidc.issuer
+    audience: ostrog                           # the bus must mint tokens for this audience only for calls to Ostrog
+    keys_url: https://bus.example.com/.well-known/jwks.json
+    algorithms: [EdDSA]                        # default: EdDSA, RS256, ES256
+    # Where the agent and the person stand in the token, as dotted claim paths.
+    # The defaults follow RFC 8693: the person is "sub" and the agent is the current actor "act.sub".
+    agent_claim: sub                           # abus: the agent is the subject...
+    user_claim: acting_for.sub                 # ...and the person the run acts for is acting_for.sub
+    run_claim: run_id                          # recorded in the audit log
+    required_claims: {acting_for.tenant: default}   # optional exact values, for example a tenant
+```
+
+The ids in the token must be the ids of the directory: the agent's id is the service principal's id and the person's id is the user's id. Ostrog does not see the bus's revocation list, so keep the bus's tokens short-lived (abus issues them for 300 seconds by default).
 
 Which tools an agent gets is set per agent in `ostrog.yaml`. An agent that is not listed gets none, and a call to a tool that is not enabled is refused and recorded. For a local agent without a network, `ostrog mcp-stdio -config ostrog.yaml -agent research-agent -user bob` serves the same tools over stdio.
 

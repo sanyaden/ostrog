@@ -128,10 +128,17 @@ func New(svc *brain.Service, caller CallerFunc, tools []string) *mcp.Server {
 // Authenticator resolves a bearer token to a principal (see identity.Directory.Authenticate).
 type Authenticator func(token string) (model.Principal, error)
 
-// Headers of the HTTP transport. Authorization carries the user's token.
+// Delegator resolves a token of a trusted agent bus, one that names both the agent and
+// the user it acts for, to the agent (with OnBehalfOf set to the user) and the run id the
+// token carries ("" when none). See config.Runtime.AuthenticateDelegated.
+type Delegator func(token string) (agent model.Principal, run string, err error)
+
+// Headers of the HTTP transport. Authorization carries the user's token, or a trusted
+// bus's token that names both the agent and the user (then AgentHeader is left out).
 const (
 	AgentHeader   = "X-Ostrog-Agent-Token" // the agent's own token
 	SessionHeader = "X-Ostrog-Session"     // optional: an id that ties the calls of one agent session together
+	RunHeader     = "X-Ostrog-Run"         // optional, with AgentHeader: the caller's run or correlation id, recorded in the audit log
 )
 
 // maxBody bounds one MCP request.
@@ -151,6 +158,14 @@ func NewSessionID() string {
 // bearer token), and gets the tools enabled for that agent at that moment. Nothing about a
 // caller outlives its request, so there is no session to steal or to go stale.
 func HTTPHandler(svc *brain.Service, auth Authenticator, toolsFor func(agentID string) []string) http.Handler {
+	return HTTPHandlerWithDelegation(svc, auth, nil, toolsFor)
+}
+
+// HTTPHandlerWithDelegation is HTTPHandler that also accepts, when delegate is not nil,
+// a request with a trusted bus's token as its only bearer token and no AgentHeader. The
+// agent and the user it names are resolved as with two tokens, and the call is granted
+// only what both may do. A request with AgentHeader always takes the two-token path.
+func HTTPHandlerWithDelegation(svc *brain.Service, auth Authenticator, delegate Delegator, toolsFor func(agentID string) []string) http.Handler {
 	type ctxKey struct{}
 	h := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		c, ok := r.Context().Value(ctxKey{}).(brain.Caller)
@@ -160,7 +175,7 @@ func HTTPHandler(svc *brain.Service, auth Authenticator, toolsFor func(agentID s
 		return New(svc, func(context.Context) (brain.Caller, error) { return c, nil }, toolsFor(c.Principal.ID))
 	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p, err := callerFrom(r, auth)
+		p, run, err := callerFrom(r, auth, delegate)
 		if err != nil {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="ostrog"`)
 			http.Error(w, "authentication failed: "+err.Error(), http.StatusUnauthorized)
@@ -168,33 +183,52 @@ func HTTPHandler(svc *brain.Service, auth Authenticator, toolsFor func(agentID s
 		}
 		session := r.Header.Get(SessionHeader)
 		if !model.ValidID(session) {
+			session = run // the run ties the calls together when no session is named
+		}
+		if session == "" {
 			session = NewSessionID()
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
-		h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, brain.Caller{Principal: p, Session: session})))
+		c := brain.Caller{Principal: p, Session: session, Run: run}
+		h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, c)))
 	})
 }
 
-func callerFrom(r *http.Request, auth Authenticator) (model.Principal, error) {
+func callerFrom(r *http.Request, auth Authenticator, delegate Delegator) (model.Principal, string, error) {
 	const prefix = "Bearer "
 	userTok := r.Header.Get("Authorization")
 	if !strings.HasPrefix(userTok, prefix) || len(userTok) == len(prefix) {
-		return model.Principal{}, errors.New("missing user bearer token")
+		return model.Principal{}, "", errors.New("missing user bearer token")
 	}
 	agentTok := r.Header.Get(AgentHeader)
+	if agentTok == "" && delegate != nil {
+		// One token of a trusted bus, naming both the agent and the user.
+		agent, run, err := delegate(strings.TrimPrefix(userTok, prefix))
+		if err != nil || agent.Kind != model.KindServicePrincipal || agent.OnBehalfOf == nil || agent.OnBehalfOf.Kind != model.KindUser {
+			return model.Principal{}, "", errors.New("invalid delegated token")
+		}
+		if !model.ValidID(run) {
+			run = ""
+		}
+		return agent, run, nil
+	}
 	if agentTok == "" {
-		return model.Principal{}, errors.New("missing " + AgentHeader)
+		return model.Principal{}, "", errors.New("missing " + AgentHeader)
 	}
 	// The same message for every failure, so a caller cannot probe which token is valid.
 	bad := errors.New("invalid user or agent token")
 	user, err := auth(strings.TrimPrefix(userTok, prefix))
 	if err != nil || user.Kind != model.KindUser {
-		return model.Principal{}, bad
+		return model.Principal{}, "", bad
 	}
 	agent, err := auth(agentTok)
 	if err != nil || agent.Kind != model.KindServicePrincipal {
-		return model.Principal{}, bad
+		return model.Principal{}, "", bad
 	}
 	agent.OnBehalfOf = &user
-	return agent, nil
+	run := r.Header.Get(RunHeader)
+	if !model.ValidID(run) {
+		run = ""
+	}
+	return agent, run, nil
 }

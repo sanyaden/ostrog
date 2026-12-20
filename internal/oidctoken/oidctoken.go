@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -55,7 +56,7 @@ func invalid(format string, a ...any) error {
 type algorithm struct {
 	hash crypto.Hash
 	new  func() hash.Hash
-	kind string // "RSA", "PSS" or "EC"
+	kind string // "RSA", "PSS", "EC" or "OKP" (EdDSA, which signs the message itself)
 	crv  string // for EC
 	size int    // byte length of one EC coordinate
 }
@@ -70,6 +71,8 @@ var algorithms = map[string]algorithm{
 	"ES256": {crypto.SHA256, sha256.New, "EC", "P-256", 32},
 	"ES384": {crypto.SHA384, sha512.New384, "EC", "P-384", 48},
 	"ES512": {crypto.SHA512, sha512.New, "EC", "P-521", 66},
+	// EdDSA with Ed25519 (RFC 8037). Only accepted when configured.
+	"EdDSA": {0, nil, "OKP", "Ed25519", 0},
 }
 
 // Supported reports whether alg is a signature algorithm this package can verify.
@@ -110,6 +113,31 @@ func (c Claims) Strings(name string) []string {
 		return []string{one}
 	}
 	return nil
+}
+
+// StringAt returns a string found by a dotted path through nested objects, such as
+// "act.sub" or "acting_for.sub", or "" when any step is absent or the value is not a
+// string. A path without a dot is the same as String.
+func (c Claims) StringAt(path string) string {
+	names := strings.Split(path, ".")
+	raw, ok := c.raw[names[0]]
+	if !ok {
+		return ""
+	}
+	for _, name := range names[1:] {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(raw, &obj) != nil {
+			return ""
+		}
+		if raw, ok = obj[name]; !ok {
+			return ""
+		}
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	return ""
 }
 
 // Has reports whether the token carries the claim at all.
@@ -277,6 +305,16 @@ func numericDate(raw json.RawMessage) (time.Time, bool) {
 }
 
 func verifySignature(alg algorithm, key crypto.PublicKey, signed, sig []byte) error {
+	if alg.kind == "OKP" {
+		pub, ok := key.(ed25519.PublicKey)
+		if !ok {
+			return invalid("the key is not of the algorithm's type")
+		}
+		if len(sig) != ed25519.SignatureSize || !ed25519.Verify(pub, signed, sig) {
+			return invalid("signature does not verify")
+		}
+		return nil
+	}
 	h := alg.new()
 	h.Write(signed)
 	digest := h.Sum(nil)
@@ -499,6 +537,15 @@ func (k jwk) public() (crypto.PublicKey, error) {
 			return nil, errors.New("RSA key is too short")
 		}
 		return &rsa.PublicKey{N: n, E: int(e.Int64())}, nil
+	case "OKP":
+		if k.Crv != "Ed25519" {
+			return nil, errors.New("unsupported curve")
+		}
+		x, err := base64.RawURLEncoding.DecodeString(k.X)
+		if err != nil || len(x) != ed25519.PublicKeySize {
+			return nil, errors.New("bad Ed25519 key")
+		}
+		return ed25519.PublicKey(x), nil
 	case "EC":
 		var curve elliptic.Curve
 		switch k.Crv {
