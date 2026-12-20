@@ -69,7 +69,8 @@ services:
       # The audit log lives in PostgreSQL. Development password, see postgres/init.
       OSTROG_AUDIT_DSN: postgres://ostrog:ostrog-dev-only@postgres:5432/ostrog_audit?sslmode=disable
     volumes:
-      - ../examples:/etc/ostrog:ro
+      # The example configuration, or your own directory with ostrog.yaml and the files it names.
+      - ${OSTROG_CONFIG_DIR:-../examples}:/etc/ostrog:ro
     command: ["serve", "-config", "/etc/ostrog/ostrog.yaml", "-audit-postgres-dsn-env", "OSTROG_AUDIT_DSN"]
     ports:
       - "127.0.0.1:8181:8181"   # admin API and Trino's access-control endpoints
@@ -88,7 +89,7 @@ services:
       OSTROG_OPA_PATH_KEY: ${OSTROG_OPA_PATH_KEY:?run "make env" first}
       OSTROG_AUDIT_DSN: postgres://ostrog:ostrog-dev-only@postgres:5432/ostrog_audit?sslmode=disable
     volumes:
-      - ../examples:/etc/ostrog:ro
+      - ${OSTROG_CONFIG_DIR:-../examples}:/etc/ostrog:ro
     command: ["serve", "-config", "/etc/ostrog/ostrog.yaml", "-audit-postgres-dsn-env", "OSTROG_AUDIT_DSN"]
     ports:
       - "127.0.0.1:18181:8181"

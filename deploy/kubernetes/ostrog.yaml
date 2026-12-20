@@ -14,6 +14,9 @@
 #          --from-literal=OSTROG_OPA_PATH_KEY=... \
 #          --from-literal=OSTROG_AUDIT_DSN=postgres://...
 #
+# kustomization.yaml beside this file lets an overlay of yours do steps 1 and 2; the README
+# shows one under "Deployment". For a cluster on your own machine: make k8s-up.
+#
 # Several processes need the audit log in PostgreSQL, and uploaded files, if you use
 # them, in the s3 store. See "Running on Kubernetes" in the README.
 apiVersion: apps/v1

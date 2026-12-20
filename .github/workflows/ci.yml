@@ -146,3 +146,49 @@ jobs:
           name: load-test
           path: loadtest/results/
           if-no-files-found: ignore
+
+  kubernetes:
+    name: deployment files and a local Kubernetes cluster
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      KIND_VERSION: v0.31.0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Compose file, manifests against the Kubernetes API schemas, tests of the deployment files
+        run: make deploy-check
+      - name: Create a cluster with kind
+        run: |
+          go install sigs.k8s.io/kind@${KIND_VERSION}
+          "$(go env GOPATH)/bin/kind" create cluster --name ostrog --wait 120s
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Build the image, apply the stack, wait until every part is ready
+        run: make k8s-up
+      - name: Two ostrog processes are ready behind the Service
+        run: test "$(kubectl -n ostrog get deployment ostrog -o jsonpath='{.status.readyReplicas}')" = 2
+      - name: Forward the ports
+        run: |
+          nohup make k8s-forward > port-forward.log 2>&1 &
+          for port in 8181 8082 8090 8081; do
+            timeout 60 bash -c "until (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; do sleep 1; done"
+          done
+      - name: Seed the sample catalog
+        run: make seed
+      - name: Smoke test
+        run: make smoke
+      - name: A changed configuration reaches the pods with a restart, without downtime
+        run: |
+          kubectl -n ostrog rollout restart deployment/ostrog
+          kubectl -n ostrog rollout status deployment/ostrog --timeout=300s
+      - name: State and logs
+        if: failure()
+        run: |
+          kubectl -n ostrog get all -o wide || true
+          kubectl -n ostrog get events --sort-by=.lastTimestamp | tail -n 60 || true
+          for d in postgres unitycatalog ostrog trino; do
+            echo "::group::$d"; kubectl -n ostrog logs "deployment/$d" --all-containers --tail 200 || true; echo "::endgroup::"
+          done
+          cat port-forward.log || true

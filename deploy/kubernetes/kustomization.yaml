@@ -1,0 +1,7 @@
+# Lets an overlay of yours build on ostrog.yaml: name this directory under "resources",
+# then set the image and generate the ConfigMap and the Secret there. The README shows one
+# under "Deployment"; ../kubernetes-local is a complete example for a cluster on your machine.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ostrog.yaml

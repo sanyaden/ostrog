@@ -1,0 +1,23 @@
+# Ostrog with everything it needs, in a Kubernetes cluster on your own machine (kind,
+# minikube, Docker Desktop and the like): the two ostrog processes of ../kubernetes plus
+# PostgreSQL, Unity Catalog and Trino from stack.yaml. Not for production, for the same
+# reasons as ../compose.yaml.
+#
+#   make k8s-up        # builds the image, creates the ConfigMaps and the Secret, applies this
+#   make k8s-forward   # brings the ports to 127.0.0.1, as the Compose stack has them
+#
+# The ConfigMaps and the Secret are not in this directory: scripts/k8s-local.sh makes them
+# from the same files the Compose stack mounts and from deploy/.env, so nothing is kept twice
+# and no secret is committed.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ostrog
+resources:
+  - namespace.yaml
+  - ../kubernetes
+  - stack.yaml
+images:
+  # The image "make k8s-up" builds and loads into the cluster.
+  - name: REPLACE-WITH-YOUR-REGISTRY/ostrog
+    newName: ostrog
+    newTag: local
