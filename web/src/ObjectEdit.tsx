@@ -158,7 +158,7 @@ export function History({ name, stamp, lang, t, onError }: { name: string; stamp
       {versions === null ? (
         <p role="status">{t("history.loading")}</p>
       ) : versions.length === 0 ? (
-        <p>{t("history.empty")}</p>
+        <p className="empty">{t("history.empty")}</p>
       ) : (
         <>
           <table>

@@ -88,7 +88,7 @@ export function AuditPage({ lang, t, onError }: { lang: string; t: T; onError: (
     <section aria-labelledby="page-title" className="results">
       <h1 id="page-title">{t("audit.title")}</h1>
       <p>{t("audit.intro")}</p>
-      <form className="stack-form" aria-label={t("audit.search")} onSubmit={search}>
+      <form className="filter-form" aria-label={t("audit.search")} onSubmit={search}>
         {text("actor", "audit.actor")}
         {text("onBehalfOf", "audit.onBehalfOf")}
         {text("object", "desc.object")}
@@ -114,14 +114,20 @@ export function AuditPage({ lang, t, onError }: { lang: string; t: T; onError: (
           <span>{t("audit.limit")}</span>
           <input type="number" min={1} max={10000} value={form.limit} onChange={(e) => setForm({ ...form, limit: e.target.value })} />
         </label>
-        <button type="submit" disabled={busy}>
-          {t("audit.search")}
-        </button>
-        <button type="button" disabled={busy} onClick={verify}>
-          {t("audit.verify")}
-        </button>
+        <div className="form-actions">
+          <button type="submit" disabled={busy}>
+            {t("audit.search")}
+          </button>
+          <button type="button" disabled={busy} onClick={verify}>
+            {t("audit.verify")}
+          </button>
+        </div>
       </form>
-      {busy && <p role="status">{t("audit.reading")}</p>}
+      {busy && (
+        <p role="status" className="loading">
+          {t("audit.reading")}
+        </p>
+      )}
       {forbidden && <p role="alert">{t("audit.forbidden")}</p>}
       {invalid && <p role="alert">{t("audit.invalid")}</p>}
       {error && onError(error)}
@@ -176,22 +182,24 @@ export function AuditPage({ lang, t, onError }: { lang: string; t: T; onError: (
             </dd>
           </dl>
           {open.details && <pre>{open.details}</pre>}
-          {open.requestId && (
-            <button type="button" disabled={busy} onClick={() => run({ ...EMPTY, requestId: open.requestId, limit: 10000 })}>
-              {t("audit.sameRequest")}
+          <div className="actions">
+            {open.requestId && (
+              <button type="button" disabled={busy} onClick={() => run({ ...EMPTY, requestId: open.requestId, limit: 10000 })}>
+                {t("audit.sameRequest")}
+              </button>
+            )}
+            <button type="button" onClick={() => setOpen(null)}>
+              {t("audit.close")}
             </button>
-          )}
-          <button type="button" onClick={() => setOpen(null)}>
-            {t("audit.close")}
-          </button>
+          </div>
         </div>
       )}
       {list !== null &&
         (list.length === 0 ? (
-          <p>{t("audit.empty")}</p>
+          <p className="empty">{t("audit.empty")}</p>
         ) : (
           <>
-            <p>
+            <p className="total">
               {t("audit.count", { n: list.length })}{" "}
               <button type="button" onClick={save}>
                 {t("audit.export")}
@@ -226,7 +234,7 @@ export function AuditPage({ lang, t, onError }: { lang: string; t: T; onError: (
                     </td>
                     <td>{r.action}</td>
                     <td>{r.object}</td>
-                    <td className={r.decision === "deny" ? "warn" : undefined}>{r.decision}</td>
+                    <td>{r.decision && <span className={r.decision === "deny" ? "badge danger" : r.decision === "allow" ? "badge ok" : "badge"}>{r.decision}</span>}</td>
                     <td>{r.policies.join(", ")}</td>
                     <td>
                       <button type="button" onClick={() => setOpen(r)}>

@@ -143,9 +143,11 @@ export function Requests({ page, csrf, stamp, lang, t, onDone, onError }: { page
       )}
       {note !== null && <p role={ALERTS.includes(note) ? "alert" : "status"}>{t(`requests.note.${note}`)}</p>}
       {list === null ? (
-        <p role="status">{t("requests.loading")}</p>
+        <p role="status" className="loading">
+          {t("requests.loading")}
+        </p>
       ) : list.length === 0 ? (
-        <p>{t("requests.empty")}</p>
+        <p className="empty">{t("requests.empty")}</p>
       ) : (
         <table>
           <thead>
@@ -186,14 +188,14 @@ export function Requests({ page, csrf, stamp, lang, t, onDone, onError }: { page
                     )}
                     {r.mayDecide && (
                       <div className="stack-form">
-                        <button type="button" disabled={busy || moved} onClick={() => decide(r, "approve")}>
+                        <button type="button" className="primary" disabled={busy || moved} onClick={() => decide(r, "approve")}>
                           {t("requests.approve")}
                         </button>
                         <label>
                           <span>{t("requests.rejectReason", { id: r.id })}</span>
                           <input type="text" maxLength={500} value={why[r.id] ?? ""} onChange={(e) => setWhy({ ...why, [r.id]: e.target.value })} />
                         </label>
-                        <button type="button" disabled={busy} onClick={() => decide(r, "reject")}>
+                        <button type="button" className="danger" disabled={busy} onClick={() => decide(r, "reject")}>
                           {t("requests.reject")}
                         </button>
                       </div>

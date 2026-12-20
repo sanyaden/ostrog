@@ -66,9 +66,13 @@ export function ReviewsPage({ csrf, lang, t, objectAddress, onOpen, onError }: {
       {note !== null && <p role={ALERTS.includes(note) ? "alert" : "status"}>{t(`reviews.note.${note}`)}</p>}
       {error && (error.status === 403 ? <p role="alert">{t("reviews.forbidden")}</p> : onError(error))}
       {list === null ? (
-        !error && <p role="status">{t("reviews.loading")}</p>
+        !error && (
+        <p role="status" className="loading">
+          {t("reviews.loading")}
+        </p>
+      )
       ) : list.length === 0 ? (
-        <p>{t("reviews.empty")}</p>
+        <p className="empty">{t("reviews.empty")}</p>
       ) : (
         <table>
           <thead>
@@ -104,14 +108,14 @@ export function ReviewsPage({ csrf, lang, t, objectAddress, onOpen, onError }: {
                   <td>
                     {r.mayDecide ? (
                       <div className="stack-form">
-                        <button type="button" disabled={busy || moved} onClick={() => decide(r, "approve")}>
+                        <button type="button" className="primary" disabled={busy || moved} onClick={() => decide(r, "approve")}>
                           {t("requests.approve")}
                         </button>
                         <label>
                           <span>{t("requests.rejectReason", { id: r.id })}</span>
                           <input type="text" maxLength={500} value={why[r.id] ?? ""} onChange={(e) => setWhy({ ...why, [r.id]: e.target.value })} />
                         </label>
-                        <button type="button" disabled={busy} onClick={() => decide(r, "reject")}>
+                        <button type="button" className="danger" disabled={busy} onClick={() => decide(r, "reject")}>
                           {t("requests.reject")}
                         </button>
                       </div>

@@ -70,7 +70,11 @@ export function ExplainPage({ csrf, me, t, onError }: { csrf: string; me: string
           {t("explain.ask")}
         </button>
       </form>
-      {busy && <p role="status">{t("explain.asking")}</p>}
+      {busy && (
+        <p role="status" className="loading">
+          {t("explain.asking")}
+        </p>
+      )}
       {note && <p role="alert">{t(`explain.note.${note}`)}</p>}
       {error && onError(error)}
       {answer && (
@@ -82,7 +86,9 @@ export function ExplainPage({ csrf, me, t, onError }: { csrf: string; me: string
             <dt>{t("desc.object")}</dt>
             <dd>{answer.object}</dd>
             <dt>{t("explain.decision")}</dt>
-            <dd className={answer.allow ? "ok" : "warn"}>{answer.allow ? t("explain.allow") : t("explain.deny")}</dd>
+            <dd>
+              <span className={answer.allow ? "badge ok" : "badge danger"}>{answer.allow ? t("explain.allow") : t("explain.deny")}</span>
+            </dd>
             {answer.reason && (
               <>
                 <dt>{t("explain.reason")}</dt>

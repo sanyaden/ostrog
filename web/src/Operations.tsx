@@ -75,7 +75,11 @@ export function OperationsPage({ csrf, operator, t, onError }: { csrf: string; o
       {forbidden && <p role="alert">{t("ops.forbidden")}</p>}
       {error && onError(error)}
       {set === null ? (
-        !error && !forbidden && <p role="status">{t("ops.loading")}</p>
+        !error && !forbidden && (
+          <p role="status" className="loading">
+            {t("ops.loading")}
+          </p>
+        )
       ) : (
         <>
           <dl className="facts">
@@ -101,7 +105,9 @@ export function OperationsPage({ csrf, operator, t, onError }: { csrf: string; o
               {set.policies.map((p) => (
                 <tr key={p.id}>
                   <th scope="row">{p.id}</th>
-                  <td>{p.effect}</td>
+                  <td>
+                    <span className={p.effect === "deny" ? "badge danger" : p.effect === "allow" ? "badge ok" : "badge"}>{p.effect}</span>
+                  </td>
                   <td>
                     {p.description}
                     {p.rowFilter && (
@@ -125,7 +131,7 @@ export function OperationsPage({ csrf, operator, t, onError }: { csrf: string; o
         <>
           <h2>{t("ops.actions")}</h2>
           <p>{t("ops.actionsIntro")}</p>
-          <div className="stack-form">
+          <div className="actions">
             {ACTIONS.map((a) => (
               <button key={a} type="button" disabled={busy} onClick={() => run(a)}>
                 {t(`ops.action.${a}`)}

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { type FormEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useState } from "react";
 import { ApiError, CATALOG_PAGE, type CatalogPage, type CatalogQuery, type Count, catalogParams, searchCatalog } from "./api";
+import { Tags } from "./Bits";
+import { Icon } from "./Icon";
 import type { Key } from "./i18n";
 
 type T = (key: Key, vars?: Record<string, string | number>) => string;
@@ -28,7 +30,10 @@ function Filter({ title, name, values, picked, onToggle, t }: { title: string; n
   if (listed.length === 0) return null;
   return (
     <fieldset className="filter">
-      <legend>{title}</legend>
+      <legend className="visually-hidden">{title}</legend>
+      <span className="filter-title" aria-hidden="true">
+        {title}
+      </span>
       {listed.map((c) => (
         <label key={c.value}>
           <input type="checkbox" checked={picked.includes(c.value)} onChange={() => onToggle(name, c.value)} />
@@ -100,15 +105,20 @@ export function CatalogPageView({ t, onError, objectAddress, onOpen }: { t: T; o
       <form className="search" role="search" onSubmit={submit}>
         <label>
           <span className="visually-hidden">{t("catalog.search")}</span>
+          <Icon name="search" />
           <input type="search" value={text} maxLength={200} placeholder={t("catalog.search")} onChange={(e) => setText(e.target.value)} />
         </label>
         <button type="submit">{t("catalog.find")}</button>
       </form>
-      {loading && <p role="status">{t("catalog.loading")}</p>}
+      {loading && (
+        <p role="status" className="loading">
+          {t("catalog.loading")}
+        </p>
+      )}
       {error && onError(error)}
       {page && (
         <div className="catalog">
-          <aside aria-label={t("catalog.filters")}>
+          <aside className="filters" aria-label={t("catalog.filters")}>
             <Filter title={t("catalog.type")} name="types" values={page.types} picked={query.types} onToggle={toggle} t={t} />
             <Filter title={t("catalog.class")} name="classes" values={page.classes} picked={query.classes} onToggle={toggle} t={t} />
             <Filter title={t("catalog.tag")} name="tags" values={page.tags} picked={query.tags} onToggle={toggle} t={t} />
@@ -120,9 +130,9 @@ export function CatalogPageView({ t, onError, objectAddress, onOpen }: { t: T; o
             )}
           </aside>
           <div className="results">
-            <p>{t("catalog.total", { total: page.total })}</p>
+            <p className="total">{t("catalog.total", { total: page.total })}</p>
             {page.total === 0 ? (
-              <p>{t("catalog.empty")}</p>
+              <p className="empty">{t("catalog.empty")}</p>
             ) : (
               <>
                 <table>
@@ -146,16 +156,15 @@ export function CatalogPageView({ t, onError, objectAddress, onOpen }: { t: T; o
                           </a>
                         </th>
                         <td>{item.type || t("catalog.none")}</td>
-                        <td>{item.dataClass}</td>
+                        <td>{item.dataClass && <span className="badge class">{item.dataClass}</span>}</td>
                         <td>{item.owner || t("catalog.none")}</td>
                         <td>
-                          {Object.entries(item.tags)
-                            .map(([k, v]) => `${k}=${v}`)
-                            .sort()
-                            .join(", ")}
+                          <Tags tags={item.tags} />
                         </td>
                         <td>{item.comment}</td>
-                        <td className={item.readable ? "ok" : "warn"}>{item.readable ? t("catalog.readable") : t("catalog.notReadable")}</td>
+                        <td>
+                          <span className={item.readable ? "badge ok" : "badge warn"}>{item.readable ? t("catalog.readable") : t("catalog.notReadable")}</span>
+                        </td>
                       </tr>
                     ))}
                   </tbody>

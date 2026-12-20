@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { App, BASE } from "./App";
+import { App, BASE, initial } from "./App";
 
 let calls: { path: string; method: string; headers: Record<string, string>; body: string }[] = [];
 
@@ -71,6 +71,94 @@ describe("interface", () => {
     fireEvent.click(screen.getByRole("link", { name: "До стану сервісу" }));
     expect(window.location.pathname).toBe(BASE);
     await screen.findByText("v7");
+  });
+});
+
+describe("Layout", () => {
+  const everyone = { status: 200, body: { sign_in: true, user: "user:alice", groups: ["analysts", "security", "operators"], csrf: "c-1", security: true, operator: true } };
+
+  it("keeps the navigation beside the page, in named groups, and marks the open section", async () => {
+    answer({ ...up, "/v1/session": everyone, "/v1/uploads/config": { status: 200, body: { enabled: false } } });
+    render(<App />);
+    const nav = await screen.findByRole("navigation", { name: "Розділи" });
+    expect(nav.closest("aside")).toBeTruthy();
+    expect(within(nav).getByText("Дані")).toBeTruthy();
+    expect(within(nav).getByText("Керування доступом")).toBeTruthy();
+    expect(within(nav).getByText("Система")).toBeTruthy();
+    expect(within(nav).getAllByRole("link").map((a) => a.textContent)).toEqual(["Каталог", "Описи", "Доступ", "Перевірка", "Аудит", "Операції", "Стан сервісу"]);
+    for (const a of within(nav).getAllByRole("link")) expect(a.querySelector("svg.icon")).toBeTruthy();
+    expect(within(nav).getByRole("link", { name: "Стан сервісу" }).getAttribute("aria-current")).toBe("page");
+    expect(within(nav).getByRole("link", { name: "Каталог" }).getAttribute("aria-current")).toBeNull();
+  });
+
+  it("names the groups of the navigation in English too", async () => {
+    answer({ ...up, "/v1/session": everyone, "/v1/uploads/config": { status: 200, body: { enabled: false } } });
+    window.localStorage.setItem("ostrog.lang", "en");
+    render(<App />);
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "en" } });
+    const nav = await screen.findByRole("navigation", { name: "Sections" });
+    expect(within(nav).getByText("Data")).toBeTruthy();
+    expect(within(nav).getByText("Governance")).toBeTruthy();
+    expect(within(nav).getByText("System")).toBeTruthy();
+  });
+
+  it("shows who is signed in in the top bar, with a mark made from the name", async () => {
+    answer({ ...up, "/v1/session": everyone, "/v1/uploads/config": { status: 200, body: { enabled: false } } });
+    render(<App />);
+    const who = await screen.findByText("user:alice");
+    expect(who.closest("header")).toBeTruthy();
+    expect(who.closest(".account")?.querySelector(".avatar")?.textContent).toBe("A");
+    expect(initial("sp:svc-etl")).toBe("S");
+    expect(initial("олена")).toBe("О");
+    expect(initial("")).toBe("?");
+  });
+
+  it("shows the state of the service as tiles, with the readiness as a badge", async () => {
+    answer(up);
+    render(<App />);
+    const ready = await screen.findByText("Готовий до роботи");
+    expect(ready.className).toBe("badge ok");
+    expect(screen.getByText("v7").closest(".stat")).toBeTruthy();
+  });
+});
+
+describe("Tabs on an object's page", () => {
+  it("opens on the overview and offers only the tabs the person may use", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: owned } });
+    const tabs = within(await screen.findByRole("tablist", { name: "Розділи об'єкта" })).getAllByRole("tab");
+    expect(tabs.map((b) => b.textContent)).toEqual(["Огляд", "Редагування", "Запити на зміни", "Історія версій"]);
+    expect(tabs.map((b) => b.getAttribute("aria-selected"))).toEqual(["true", "false", "false", "false"]);
+    expect(screen.getByRole("tabpanel", { name: "Огляд" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Колонки" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Зберегти" })).toBeNull();
+  });
+
+  it("leaves out the editing and history tabs when the service offers neither", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: { ...reader, actions: [] } } });
+    const tabs = within(await screen.findByRole("tablist")).getAllByRole("tab");
+    expect(tabs.map((b) => b.textContent)).toEqual(["Огляд", "Запити на зміни"]);
+  });
+
+  it("moves between the tabs with the arrow keys and shows one panel at a time", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: owned } });
+    const list = await screen.findByRole("tablist");
+    fireEvent.keyDown(list, { key: "ArrowRight" });
+    expect(screen.getByRole("tab", { name: "Редагування" }).getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Редагування" }));
+    expect(await screen.findByRole("button", { name: "Зберегти" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Колонки" })).toBeNull();
+    fireEvent.keyDown(list, { key: "ArrowLeft" });
+    fireEvent.keyDown(list, { key: "ArrowLeft" });
+    expect(screen.getByRole("tab", { name: "Історія версій" }).getAttribute("aria-selected")).toBe("true");
+    fireEvent.keyDown(list, { key: "a" });
+    expect(screen.getByRole("tab", { name: "Історія версій" }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("shows the class, the tags and the reading right as badges", async () => {
+    openOrders({ [ORDERS]: { status: 200, body: orders } });
+    expect((await screen.findByText("domain=sales")).className).toBe("badge tag");
+    expect(screen.getByText("дозволено, частину рядків приховано політикою").className).toContain("badge ok");
+    expect(screen.getByText("значення замасковано").className).toBe("badge warn");
   });
 });
 
@@ -370,6 +458,11 @@ function openOrders(routes: Record<string, { status: number; body: unknown }>) {
   return live;
 }
 
+/** Opens one of the tabs on an object's page, once the object has arrived. */
+async function tab(name: string) {
+  fireEvent.click(await screen.findByRole("tab", { name }));
+}
+
 describe("Allowed actions per object", () => {
   it("opens an object from the catalog and leads back", async () => {
     answer({ ...up, "/v1/session": alice, "/v1/catalog/search": { status: 200, body: found }, [ORDERS]: { status: 200, body: orders } });
@@ -395,6 +488,7 @@ describe("Allowed actions per object", () => {
 
   it("Scenario: Reader opens an object page - offers no change and says why", async () => {
     openOrders({ [ORDERS]: { status: 200, body: reader } });
+    await tab("Редагування");
     expect(await screen.findByText("Щоб змінити клас даних, потрібне право MODIFY на цей об'єкт.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Змінити клас" })).toBeNull();
     expect(screen.queryByRole("combobox", { name: "Новий клас даних" })).toBeNull();
@@ -402,6 +496,7 @@ describe("Allowed actions per object", () => {
 
   it("Scenario: Owner opens their object - changes the class and sees the new one", async () => {
     const routes = openOrders({ [ORDERS]: { status: 200, body: orders }, "/v1/objects/class": { status: 200, body: { applied: true } } });
+    await tab("Редагування");
     const pick = await screen.findByRole("combobox", { name: "Новий клас даних" });
     const save = screen.getByRole("button", { name: "Змінити клас" }) as HTMLButtonElement;
     expect(save.disabled).toBe(true);
@@ -419,6 +514,7 @@ describe("Allowed actions per object", () => {
 
   it("says that lowering a class waits for security", async () => {
     openOrders({ [ORDERS]: { status: 200, body: orders }, "/v1/objects/class": { status: 202, body: { applied: false, waiting: [{ id: 1, status: "open", field: "data_class", approver: "security" }] } } });
+    await tab("Редагування");
     fireEvent.change(await screen.findByRole("combobox", { name: "Новий клас даних" }), { target: { value: "public" } });
     fireEvent.click(screen.getByRole("button", { name: "Змінити клас" }));
     expect(await screen.findByText(/чекає на схвалення служби безпеки/)).toBeTruthy();
@@ -426,6 +522,7 @@ describe("Allowed actions per object", () => {
 
   it("Scenario: Stale answer - a refused save says so and reloads the allowed actions", async () => {
     const routes = openOrders({ [ORDERS]: { status: 200, body: orders }, "/v1/objects/class": { status: 403, body: {} } });
+    await tab("Редагування");
     fireEvent.change(await screen.findByRole("combobox", { name: "Новий клас даних" }), { target: { value: "personal" } });
     routes[ORDERS] = { status: 200, body: reader };
     fireEvent.click(screen.getByRole("button", { name: "Змінити клас" }));
@@ -436,6 +533,7 @@ describe("Allowed actions per object", () => {
 
   it("says so when the service does not accept the class", async () => {
     openOrders({ [ORDERS]: { status: 200, body: orders }, "/v1/objects/class": { status: 400, body: {} } });
+    await tab("Редагування");
     fireEvent.change(await screen.findByRole("combobox", { name: "Новий клас даних" }), { target: { value: "confidential" } });
     fireEvent.click(screen.getByRole("button", { name: "Змінити клас" }));
     expect(await screen.findByText("Сервіс не прийняв цей клас для цього об'єкта.")).toBeTruthy();
@@ -443,6 +541,7 @@ describe("Allowed actions per object", () => {
 
   it("shows a failed save as an error", async () => {
     openOrders({ [ORDERS]: { status: 200, body: orders }, "/v1/objects/class": { status: 503, body: {} } });
+    await tab("Редагування");
     fireEvent.change(await screen.findByRole("combobox", { name: "Новий клас даних" }), { target: { value: "personal" } });
     fireEvent.click(screen.getByRole("button", { name: "Змінити клас" }));
     expect((await screen.findByRole("alert")).textContent).toContain("503");
@@ -472,6 +571,7 @@ describe("Allowed actions per object", () => {
 describe("Editing a description and tags", () => {
   it("offers the form to a person who may edit, with tags from the dictionary only", async () => {
     openOrders({ [ORDERS]: { status: 200, body: owned } });
+    await tab("Редагування");
     const text = (await screen.findByRole("textbox", { name: "Опис" })) as HTMLTextAreaElement;
     expect(text.value).toBe("Customer orders");
     const domain = screen.getByRole("combobox", { name: "тег domain" }) as HTMLSelectElement;
@@ -482,6 +582,7 @@ describe("Editing a description and tags", () => {
 
   it("saves the description and tags and says that a version was added", async () => {
     const routes = openOrders({ [ORDERS]: { status: 200, body: owned }, "/v1/objects/edit": { status: 200, body: { changed: true } } });
+    await tab("Редагування");
     fireEvent.change(await screen.findByRole("textbox", { name: "Опис" }), { target: { value: "Orders of customers" } });
     fireEvent.change(screen.getByRole("combobox", { name: "тег domain" }), { target: { value: "" } });
     fireEvent.change(screen.getByRole("combobox", { name: "тег tier" }), { target: { value: "gold" } });
@@ -492,17 +593,21 @@ describe("Editing a description and tags", () => {
     expect(call?.headers["X-Ostrog-CSRF"]).toBe("c-1");
     expect(JSON.parse(call?.body ?? "{}")).toEqual({ object: "tpch.tiny.orders", description: "Orders of customers", tags: { tier: "gold" } });
     await waitFor(() => expect((screen.getByRole("textbox", { name: "Опис" }) as HTMLTextAreaElement).value).toBe("Orders of customers"));
-    await waitFor(() => expect(calls.filter((c) => c.path === ORDERS + "/versions").length).toBeGreaterThan(1));
+    // The history is read when its tab opens, so it shows the version this save added.
+    await tab("Історія версій");
+    await waitFor(() => expect(calls.filter((c) => c.path === ORDERS + "/versions").length).toBeGreaterThan(0));
   });
 
   it("Scenario: Nothing changed - says that there is no new version", async () => {
     openOrders({ [ORDERS]: { status: 200, body: owned }, "/v1/objects/edit": { status: 200, body: { changed: false } } });
+    await tab("Редагування");
     fireEvent.click(await screen.findByRole("button", { name: "Зберегти" }));
     expect(await screen.findByText("Нічого не змінилося, тож нової версії немає.")).toBeTruthy();
   });
 
   it("Scenario: No MODIFY - a reader gets no form, and a stale page is told so", async () => {
     const routes = openOrders({ [ORDERS]: { status: 200, body: owned }, "/v1/objects/edit": { status: 403, body: {} } });
+    await tab("Редагування");
     const save = await screen.findByRole("button", { name: "Зберегти" });
     routes[ORDERS] = { status: 200, body: reader };
     fireEvent.click(save);
@@ -512,12 +617,14 @@ describe("Editing a description and tags", () => {
 
   it("Scenario: Tag outside the dictionary - a save the service does not accept says so", async () => {
     openOrders({ [ORDERS]: { status: 200, body: owned }, "/v1/objects/edit": { status: 400, body: {} } });
+    await tab("Редагування");
     fireEvent.click(await screen.findByRole("button", { name: "Зберегти" }));
     expect((await screen.findByText("Сервіс не прийняв ці зміни.")).getAttribute("role")).toBe("alert");
   });
 
   it("shows a save that failed as an error", async () => {
     openOrders({ [ORDERS]: { status: 200, body: owned }, "/v1/objects/edit": { status: 503, body: {} } });
+    await tab("Редагування");
     fireEvent.click(await screen.findByRole("button", { name: "Зберегти" }));
     expect((await screen.findByRole("alert")).textContent).toContain("503");
   });
@@ -526,11 +633,13 @@ describe("Editing a description and tags", () => {
 describe("Version history of an object", () => {
   it("says so when nothing was changed yet", async () => {
     openOrders({ [ORDERS]: { status: 200, body: reader } });
+    await tab("Історія версій");
     expect(await screen.findByText("Змін ще не було: діє початковий стан, версія 1.0.")).toBeTruthy();
   });
 
   it("lists the versions, newest first, with who changed what", async () => {
     openOrders({ [ORDERS]: { status: 200, body: reader }, [ORDERS + "/versions"]: { status: 200, body: history } });
+    await tab("Історія версій");
     const first = await screen.findByRole("row", { name: /^2\.0/ });
     expect(first.textContent).toContain("user:dave");
     expect(first.textContent).toContain("клас даних: «public» → «internal»");
@@ -547,6 +656,7 @@ describe("Version history of an object", () => {
       [ORDERS + "/versions"]: { status: 200, body: history },
       [ORDERS + "/versions/compare"]: { status: 200, body: { changes: [{ field: "tag:domain", old: "sales" }, { field: "data_class", old: "public", new: "internal" }] } },
     });
+    await tab("Історія версій");
     const from = (await screen.findByRole("combobox", { name: "Від версії" })) as HTMLSelectElement;
     expect(from.value).toBe("1.0");
     expect((screen.getByRole("combobox", { name: "До версії" }) as HTMLSelectElement).value).toBe("2.0");
@@ -558,18 +668,21 @@ describe("Version history of an object", () => {
 
   it("says so when two versions do not differ", async () => {
     openOrders({ [ORDERS]: { status: 200, body: reader }, [ORDERS + "/versions"]: { status: 200, body: history }, [ORDERS + "/versions/compare"]: { status: 200, body: { changes: [] } } });
+    await tab("Історія версій");
     fireEvent.click(await screen.findByRole("button", { name: "Показати відмінності" }));
     expect(await screen.findByText("Ці версії не відрізняються.")).toBeTruthy();
   });
 
   it("shows a history that cannot be read as an error, not as an empty history", async () => {
     openOrders({ [ORDERS]: { status: 200, body: reader }, [ORDERS + "/versions"]: { status: 503, body: {} } });
+    await tab("Історія версій");
     expect((await screen.findByRole("alert")).textContent).toContain("503");
     expect(screen.queryByText(/Змін ще не було/)).toBeNull();
   });
 
   it("has no way to change or remove a version", async () => {
     openOrders({ [ORDERS]: { status: 200, body: owned }, [ORDERS + "/versions"]: { status: 200, body: history } });
+    await tab("Історія версій");
     const section = (await screen.findByRole("heading", { name: "Історія версій" })).closest("section") as HTMLElement;
     await screen.findByRole("row", { name: /^2\.0/ });
     expect(Array.from(section.querySelectorAll("button")).map((b) => b.textContent)).toEqual(["Показати відмінності"]);
@@ -584,6 +697,7 @@ const REQUESTS = ORDERS + "/requests";
 describe("Change requests", () => {
   it("Scenario: Reader requests a change - sends the field, the value and the reason", async () => {
     const routes = openOrders({ [ORDERS]: { status: 200, body: asker }, "/v1/requests": { status: 201, body: mine } });
+    await tab("Запити на зміни");
     const form = await screen.findByRole("form", { name: "Новий запит на зміну" });
     expect(await screen.findByText("Запитів на зміни цього об'єкта ще не було.")).toBeTruthy();
     fireEvent.change(within(form).getByRole("textbox", { name: "Нове значення" }), { target: { value: "Orders of customers" } });
@@ -604,6 +718,7 @@ describe("Change requests", () => {
 
   it("proposes a tag from the dictionary, or its removal", async () => {
     openOrders({ [ORDERS]: { status: 200, body: asker }, "/v1/requests": { status: 201, body: pending } });
+    await tab("Запити на зміни");
     const form = await screen.findByRole("form", { name: "Новий запит на зміну" });
     fireEvent.change(within(form).getByRole("combobox", { name: "Що змінити" }), { target: { value: "tag:domain" } });
     const value = within(form).getByRole("combobox", { name: "Нове значення" });
@@ -617,12 +732,14 @@ describe("Change requests", () => {
 
   it("offers no request form to someone who may edit directly", async () => {
     openOrders({ [ORDERS]: { status: 200, body: { ...owned, actions: [...owned.actions, { action: "request_change", allowed: false, reason: "edit_directly" }] } } });
+    await tab("Запити на зміни");
     expect(await screen.findByText("Запитів на зміни цього об'єкта ще не було.")).toBeTruthy();
     expect(screen.queryByRole("form", { name: "Новий запит на зміну" })).toBeNull();
   });
 
   it("says so when the service does not accept a request", async () => {
     openOrders({ [ORDERS]: { status: 200, body: asker }, "/v1/requests": { status: 400, body: {} } });
+    await tab("Запити на зміни");
     const form = await screen.findByRole("form", { name: "Новий запит на зміну" });
     fireEvent.change(within(form).getByRole("textbox", { name: "Навіщо" }), { target: { value: "x" } });
     fireEvent.click(within(form).getByRole("button", { name: "Надіслати запит" }));
@@ -631,6 +748,7 @@ describe("Change requests", () => {
 
   it("Scenario: Owner approves - applies the change and reloads the object", async () => {
     const routes = openOrders({ [ORDERS]: { status: 200, body: owned }, [REQUESTS]: { status: 200, body: { requests: [pending] } }, "/v1/requests/7/approve": { status: 200, body: { ...pending, status: "approved" } } });
+    await tab("Запити на зміни");
     const row = await screen.findByRole("row", { name: /^7/ });
     expect(within(row).queryByRole("button", { name: "Відкликати" })).toBeNull();
     routes[ORDERS] = { status: 200, body: { ...owned, comment: "Orders of customers" } };
@@ -639,12 +757,14 @@ describe("Change requests", () => {
     expect(await screen.findByText(/Запит схвалено, зміну застосовано/)).toBeTruthy();
     expect(calls.find((c) => c.path === "/v1/requests/7/approve")?.headers["X-Ostrog-CSRF"]).toBe("c-1");
     await waitFor(() => expect(screen.getByRole("row", { name: /^7/ }).textContent).toContain("Схвалено"));
-    await waitFor(() => expect(screen.getAllByText("Orders of customers").length).toBeGreaterThan(0));
     expect(within(screen.getByRole("row", { name: /^7/ })).queryByRole("button")).toBeNull();
+    await tab("Огляд");
+    expect(await screen.findByText("Orders of customers")).toBeTruthy();
   });
 
   it("Scenario: Owner rejects - needs a reason and sends it", async () => {
     const routes = openOrders({ [ORDERS]: { status: 200, body: owned }, [REQUESTS]: { status: 200, body: { requests: [pending] } }, "/v1/requests/7/reject": { status: 200, body: { ...pending, status: "rejected" } } });
+    await tab("Запити на зміни");
     const row = await screen.findByRole("row", { name: /^7/ });
     fireEvent.click(within(row).getByRole("button", { name: "Відхилити" }));
     expect((await screen.findByText("Щоб відхилити запит, вкажіть причину.")).getAttribute("role")).toBe("alert");
@@ -659,6 +779,7 @@ describe("Change requests", () => {
 
   it("Scenario: Requester withdraws their own request", async () => {
     const routes = openOrders({ [ORDERS]: { status: 200, body: asker }, [REQUESTS]: { status: 200, body: { requests: [mine] } }, "/v1/requests/7/withdraw": { status: 200, body: { ...mine, status: "withdrawn" } } });
+    await tab("Запити на зміни");
     const row = await screen.findByRole("row", { name: /^7/ });
     routes[REQUESTS] = { status: 200, body: { requests: [{ ...mine, status: "withdrawn" }] } };
     fireEvent.click(within(row).getByRole("button", { name: "Відкликати" }));
@@ -668,6 +789,7 @@ describe("Change requests", () => {
 
   it("Scenario: Object changed since the request - shows the current value and does not offer to approve", async () => {
     openOrders({ [ORDERS]: { status: 200, body: { ...owned, comment: "Moved on" } }, [REQUESTS]: { status: 200, body: { requests: [{ ...pending, current: "Moved on" }] } } });
+    await tab("Запити на зміни");
     const row = await screen.findByRole("row", { name: /^7/ });
     expect(row.textContent).toContain("Тепер тут «Moved on»");
     expect((within(row).getByRole("button", { name: "Схвалити" }) as HTMLButtonElement).disabled).toBe(true);
@@ -676,6 +798,7 @@ describe("Change requests", () => {
 
   it("says that nothing was applied when the service finds the request stale", async () => {
     openOrders({ [ORDERS]: { status: 200, body: owned }, [REQUESTS]: { status: 200, body: { requests: [pending] } }, "/v1/requests/7/approve": { status: 409, body: { error: "stale", request: pending } } });
+    await tab("Запити на зміни");
     fireEvent.click(within(await screen.findByRole("row", { name: /^7/ })).getByRole("button", { name: "Схвалити" }));
     expect((await screen.findByText(/Нічого не застосовано/)).getAttribute("role")).toBe("alert");
     expect(calls.filter((c) => c.path === REQUESTS).length).toBeGreaterThan(1);
@@ -683,6 +806,7 @@ describe("Change requests", () => {
 
   it("Scenario: Stale answer - a refused decision says so and reloads the allowed actions", async () => {
     const routes = openOrders({ [ORDERS]: { status: 200, body: owned }, [REQUESTS]: { status: 200, body: { requests: [pending] } }, "/v1/requests/7/approve": { status: 403, body: {} } });
+    await tab("Запити на зміни");
     const row = await screen.findByRole("row", { name: /^7/ });
     routes[ORDERS] = { status: 200, body: reader };
     routes[REQUESTS] = { status: 200, body: { requests: [{ ...pending, may_decide: false }] } };
@@ -693,6 +817,7 @@ describe("Change requests", () => {
 
   it("shows requests that cannot be read as an error, not as an empty list", async () => {
     openOrders({ [ORDERS]: { status: 200, body: reader }, [REQUESTS]: { status: 503, body: {} } });
+    await tab("Запити на зміни");
     expect((await screen.findByRole("alert")).textContent).toContain("503");
     expect(screen.queryByText(/Запитів на зміни цього об'єкта ще не було/)).toBeNull();
   });
@@ -711,6 +836,7 @@ const waits = (who: string) => ({
 describe("One answer on every path", () => {
   it("says before a save which changes will wait, and for whom", async () => {
     openOrders({ [ORDERS]: { status: 200, body: waits("security") } });
+    await tab("Редагування");
     expect(await screen.findByText("Новий опис не застосується одразу: його має схвалити служба безпеки.")).toBeTruthy();
     expect(screen.getByText("Підвищення класу не застосується одразу: його має схвалити власник об'єкта.")).toBeTruthy();
     expect(screen.queryByText(/Зміна тегів не застосується одразу/)).toBeNull();
@@ -718,6 +844,7 @@ describe("One answer on every path", () => {
 
   it("says nothing about rules when every change applies at once", async () => {
     openOrders({ [ORDERS]: { status: 200, body: owned } });
+    await tab("Редагування");
     await screen.findByRole("button", { name: "Зберегти" });
     expect(screen.queryByText(/не застосується одразу/)).toBeNull();
     expect(screen.queryByText(/Правила змін/)).toBeNull();
@@ -726,17 +853,20 @@ describe("One answer on every path", () => {
   it("says when the rules do not allow a change at all", async () => {
     const frozen = { ...owned, actions: owned.actions.map((a) => (a.action === "change_tags" ? { ...a, outcome: "refuse" } : a)) };
     openOrders({ [ORDERS]: { status: 200, body: frozen } });
+    await tab("Редагування");
     expect(await screen.findByText("Правила змін не дозволяють змінювати теги цього об'єкта.")).toBeTruthy();
   });
 
   it("Scenario: Sensitive change - a save that waits says so and shows the request", async () => {
     const mineWaiting = { ...mine, approver: "security", assignee: "group:security", rule: "sensitive-objects" };
     const routes = openOrders({ [ORDERS]: { status: 200, body: waits("security") }, "/v1/objects/edit": { status: 202, body: { changed: false, waiting: [mineWaiting] } } });
+    await tab("Редагування");
     const text = await screen.findByRole("textbox", { name: "Опис" });
     fireEvent.change(text, { target: { value: "Orders of customers" } });
     routes[REQUESTS] = { status: 200, body: { requests: [mineWaiting] } };
     fireEvent.click(screen.getByRole("button", { name: "Зберегти" }));
     expect(await screen.findByText(/Зміну надіслано на схвалення/)).toBeTruthy();
+    await tab("Запити на зміни");
     const row = await screen.findByRole("row", { name: /^7/ });
     expect(row.textContent).toContain("Має схвалити: служба безпеки (group:security)");
     expect(within(row).getByRole("button", { name: "Відкликати" })).toBeTruthy();
@@ -744,6 +874,7 @@ describe("One answer on every path", () => {
 
   it("says when part of a save applied and the rest waits", async () => {
     openOrders({ [ORDERS]: { status: 200, body: waits("owner") }, "/v1/objects/edit": { status: 200, body: { changed: true, waiting: [mine] } } });
+    await tab("Редагування");
     fireEvent.change(await screen.findByRole("textbox", { name: "Опис" }), { target: { value: "x" } });
     fireEvent.click(screen.getByRole("button", { name: "Зберегти" }));
     expect(await screen.findByText(/Частину змін збережено/)).toBeTruthy();
@@ -751,6 +882,7 @@ describe("One answer on every path", () => {
 
   it("says when a rule refused a save, and does not call it a missing right", async () => {
     openOrders({ [ORDERS]: { status: 200, body: owned }, "/v1/objects/edit": { status: 403, body: { error: "refused", refused_by_rule: true } } });
+    await tab("Редагування");
     fireEvent.change(await screen.findByRole("textbox", { name: "Опис" }), { target: { value: "x" } });
     fireEvent.click(screen.getByRole("button", { name: "Зберегти" }));
     expect((await screen.findByText("Правила змін не дозволяють цю зміну. Нічого не змінено.")).getAttribute("role")).toBe("alert");
@@ -759,12 +891,16 @@ describe("One answer on every path", () => {
 
   it("says when raising a class waits for approval or is refused by a rule", async () => {
     const routes = openOrders({ [ORDERS]: { status: 200, body: waits("owner") }, "/v1/objects/class": { status: 202, body: { applied: false, waiting: [{ ...mine, field: "data_class" }] } } });
+    await tab("Редагування");
     const pick = await screen.findByRole("combobox", { name: "Новий клас даних" });
     fireEvent.change(pick, { target: { value: "personal" } });
     routes[REQUESTS] = { status: 200, body: { requests: [{ ...mine, field: "data_class", base: "internal", current: "internal", value: "personal" }] } };
     fireEvent.click(screen.getByRole("button", { name: "Змінити клас" }));
     expect(await screen.findByText(/Зміну надіслано на схвалення/)).toBeTruthy();
+    await tab("Запити на зміни");
     expect((await screen.findByRole("row", { name: /^7/ })).textContent).toContain("клас даних: «internal» → «personal»");
+    await tab("Редагування");
+    fireEvent.change(await screen.findByRole("combobox", { name: "Новий клас даних" }), { target: { value: "personal" } });
     routes["/v1/objects/class"] = { status: 403, body: { refused_by_rule: true } };
     fireEvent.click(screen.getByRole("button", { name: "Змінити клас" }));
     expect(await screen.findByText("Правила змін не дозволяють цю зміну. Нічого не змінено.")).toBeTruthy();
@@ -772,6 +908,7 @@ describe("One answer on every path", () => {
 
   it("says when an approval is passed on to security or refused by a rule", async () => {
     const routes = openOrders({ [ORDERS]: { status: 200, body: owned }, [REQUESTS]: { status: 200, body: { requests: [pending] } }, "/v1/requests/7/approve": { status: 202, body: { ...pending, approver: "security" } } });
+    await tab("Запити на зміни");
     fireEvent.click(within(await screen.findByRole("row", { name: /^7/ })).getByRole("button", { name: "Схвалити" }));
     expect(await screen.findByText(/його ще має схвалити служба безпеки/)).toBeTruthy();
     routes["/v1/requests/7/approve"] = { status: 403, body: { refused_by_rule: true } };
@@ -891,6 +1028,7 @@ describe("Column descriptions", () => {
   it("shows a column's description and lets a reader request a change to it", async () => {
     openOrders({ [ORDERS]: { status: 200, body: described }, "/v1/requests": { status: 201, body: mine } });
     expect(await screen.findByText("The key of the order")).toBeTruthy();
+    await tab("Запити на зміни");
     const form = await screen.findByRole("form", { name: "Новий запит на зміну" });
     fireEvent.change(within(form).getByRole("combobox", { name: "Що змінити" }), { target: { value: "column:orderkey" } });
     fireEvent.change(within(form).getByRole("textbox", { name: "Нове значення" }), { target: { value: "Order number" } });
@@ -906,7 +1044,9 @@ describe("Column descriptions", () => {
       [REQUESTS]: { status: 200, body: { requests: [{ ...pending, field: "column:orderkey", base: null, value: "Order number" }] } },
       [ORDERS + "/versions"]: { status: 200, body: { versions: [{ number: "1.1", time: "2026-12-01T10:01:00Z", actor: "user:alice", changes: [{ field: "column:orderkey", new: "The key of the order" }] }] } },
     });
+    await tab("Запити на зміни");
     expect((await screen.findByRole("row", { name: /^7/ })).textContent).toContain("опис колонки orderkey: порожньо → «Order number»");
+    await tab("Історія версій");
     expect((await screen.findByRole("row", { name: /^1\.1/ })).textContent).toContain("опис колонки orderkey: додано «The key of the order»");
   });
 });

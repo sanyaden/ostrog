@@ -59,9 +59,13 @@ export function DeletedPage({ csrf, lang, t, objectAddress, onOpen, onError }: {
       {note && <p role="alert">{t(`deleted.note.${note}`)}</p>}
       {error && onError(error)}
       {list === null ? (
-        !error && <p role="status">{t("deleted.loading")}</p>
+        !error && (
+        <p role="status" className="loading">
+          {t("deleted.loading")}
+        </p>
+      )
       ) : list.length === 0 ? (
-        <p>{t("deleted.empty")}</p>
+        <p className="empty">{t("deleted.empty")}</p>
       ) : (
         <table>
           <thead>
