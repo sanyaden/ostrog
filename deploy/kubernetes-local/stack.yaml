@@ -1,0 +1,195 @@
+# What ostrog needs around it in a cluster on your own machine. The Services carry the names
+# the Compose stack uses (postgres, unitycatalog, trino), so the example configuration and the
+# files under deploy/ work in both without a change. Development passwords, no TLS, and data
+# that is gone when a pod goes: not for production.
+#
+# Image tags follow deploy/.env.example; a test keeps the two in step.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  labels:
+    app.kubernetes.io/name: postgres
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+        - name: postgres
+          image: postgres:17
+          env:
+            - {name: POSTGRES_DB, value: ucdb}
+            - {name: POSTGRES_USER, value: uc}
+            # Development value, repeated in deploy/uc/etc/conf/hibernate.properties.
+            - {name: POSTGRES_PASSWORD, value: uc-dev-only}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          ports:
+            - {name: postgres, containerPort: 5432}
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "uc", "-d", "ucdb"]
+            periodSeconds: 3
+            failureThreshold: 40
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+            # Creates the database and role for ostrog's audit log on first start.
+            - {name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true}
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: init
+          configMap:
+            name: postgres-init
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  labels:
+    app.kubernetes.io/name: postgres
+spec:
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+    - {name: postgres, port: 5432, targetPort: postgres}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: unitycatalog
+  labels:
+    app.kubernetes.io/name: unitycatalog
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: unitycatalog
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: unitycatalog
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+        - name: unitycatalog
+          image: unitycatalog/unitycatalog:v0.7.0
+          ports:
+            - {name: http, containerPort: 8080}
+          # The catalog stops when PostgreSQL is not up yet; Kubernetes starts it again.
+          startupProbe:
+            httpGet: {path: /api/2.1/unity-catalog/catalogs, port: http}
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /api/2.1/unity-catalog/catalogs, port: http}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 100m, memory: 512Mi}
+          volumeMounts:
+            - name: conf
+              mountPath: /home/unitycatalog/etc/conf/hibernate.properties
+              subPath: hibernate.properties
+              readOnly: true
+      volumes:
+        - name: conf
+          configMap:
+            name: unitycatalog-conf
+---
+# Not published outside the cluster: clients reach the catalog through ostrog's guard on 8082.
+apiVersion: v1
+kind: Service
+metadata:
+  name: unitycatalog
+  labels:
+    app.kubernetes.io/name: unitycatalog
+spec:
+  selector:
+    app.kubernetes.io/name: unitycatalog
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trino
+  labels:
+    app.kubernetes.io/name: trino
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: trino
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: trino
+    spec:
+      automountServiceAccountToken: false
+      # Without this, the Service named "trino" would put TRINO_PORT and its like into the
+      # container's environment.
+      enableServiceLinks: false
+      containers:
+        - name: trino
+          image: trinodb/trino:484
+          env:
+            - name: OSTROG_OPA_PATH_KEY
+              valueFrom:
+                secretKeyRef: {name: ostrog-secrets, key: OSTROG_OPA_PATH_KEY}
+          ports:
+            - {name: http, containerPort: 8080}
+          # Trino can take a minute to start on a small machine.
+          startupProbe:
+            exec:
+              command: ["/usr/lib/trino/bin/health-check"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command: ["/usr/lib/trino/bin/health-check"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            requests: {cpu: 250m, memory: 1Gi}
+          volumeMounts:
+            - name: etc
+              mountPath: /etc/trino/access-control.properties
+              subPath: access-control.properties
+              readOnly: true
+            - name: etc
+              mountPath: /etc/trino/catalog/tpch.properties
+              subPath: tpch.properties
+              readOnly: true
+            - name: etc
+              mountPath: /etc/trino/catalog/lake.properties
+              subPath: lake.properties
+              readOnly: true
+      volumes:
+        - name: etc
+          configMap:
+            name: trino-etc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: trino
+  labels:
+    app.kubernetes.io/name: trino
+spec:
+  selector:
+    app.kubernetes.io/name: trino
+  ports:
+    - {name: http, port: 8080, targetPort: http}

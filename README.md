@@ -23,6 +23,8 @@ Open-source Unity Catalog gives you the catalog core: catalogs, schemas, Delta a
 
 **Status: early.** The MVP below is implemented and tested, including against real Unity Catalog and Trino, and it has not run in production yet. [Roadmap to production](#roadmap-to-production) says what is in place and what is still ahead.
 
+**Deployment: ready for Docker on one machine and for Kubernetes.** [Deployment](#deployment) has the commands for both.
+
 ## How it works
 
 ```mermaid
@@ -157,6 +159,103 @@ curl -s -X POST "$UC/temporary-table-credentials" -d "{\"table_id\": \"$ID\", \"
 ```
 
 `make down` stops the stack and deletes its data.
+
+## Deployment
+
+The repository is ready to deploy two ways, from the same image and the same configuration files: with Docker Compose on one machine, and on Kubernetes. Nothing is published by this project: you build the image from the [`Dockerfile`](Dockerfile) (`docker build -t ostrog:local .`; it runs as a non-root user and carries its own health check).
+
+| | Docker Compose | Kubernetes |
+| --- | --- | --- |
+| Files | [`deploy/compose.yaml`](deploy/compose.yaml) | [`deploy/kubernetes/`](deploy/kubernetes) for your cluster, [`deploy/kubernetes-local/`](deploy/kubernetes-local) for a cluster on your machine |
+| Start | `make up` | `make k8s-up`, then `make k8s-forward` |
+| What runs | PostgreSQL, Unity Catalog, Trino, two ostrog processes | The same, as Deployments and Services in the namespace `ostrog` |
+| Check | `make seed && make smoke` | `make seed && make smoke` |
+| Stop | `make down` | `make k8s-down` |
+
+Both stacks answer on the same local addresses, so everything in the [Quickstart](#quickstart) works against either:
+
+| Address | What |
+| --- | --- |
+| `127.0.0.1:8181` | Admin API, web interface at `/ui/`, `/healthz`, `/readyz`, `/metrics`, and Trino's access-control endpoints. Keep it on a private network |
+| `127.0.0.1:8082` | Credential guard in front of Unity Catalog |
+| `127.0.0.1:8090` | MCP for agents |
+| `127.0.0.1:8081` | Trino |
+
+**Configuration and secrets** are the same in both. The configuration is one directory with `ostrog.yaml` and the files it names: [`examples/`](examples) by default, or your own when `OSTROG_CONFIG_DIR` holds its absolute path (in `deploy/.env` or in the environment). Secrets are never in a file of the repository: `make env` writes `deploy/.env` with random keys, Compose passes them as environment variables, and on Kubernetes they go into the Secret `ostrog-secrets`.
+
+### Docker on one machine
+
+You need Docker with Compose, `make`, `curl` and Python 3.
+
+```bash
+make up                 # builds the image, writes deploy/.env, starts everything, waits until healthy
+make seed && make smoke # sample catalog, then 13 end-to-end checks
+make logs               # follow the logs
+make down               # stop and delete the data
+```
+
+Every port is published on `127.0.0.1` only. A service in another Compose project reaches Ostrog by joining the network `ostrog_default` and calling `http://ostrog:8090` (MCP) or `http://ostrog:8181`.
+
+### A Kubernetes cluster on your machine
+
+You need `kubectl`, Docker and a local cluster: [kind](https://kind.sigs.k8s.io), minikube or the one in Docker Desktop.
+
+```bash
+kind create cluster --name ostrog   # or use the local cluster you have
+make k8s-up                         # builds ostrog:local, loads it into the cluster, applies, waits until ready
+make k8s-forward                    # in a second terminal: the ports above on 127.0.0.1
+make seed && make smoke
+make k8s-status                     # what runs
+make k8s-down                       # deletes the namespace
+```
+
+`make k8s-up` creates the ConfigMaps from the same files the Compose stack mounts and the Secret from `deploy/.env`, then applies [`deploy/kubernetes-local/`](deploy/kubernetes-local): the manifest of the next section with the local image, plus PostgreSQL, Unity Catalog and Trino. It loads the image itself into kind and minikube; Docker Desktop's cluster sees local images already. It refuses a context that does not look like a local cluster, because this stack has development passwords and keeps no data. Inside the cluster, Ostrog is at `http://ostrog.ostrog.svc:8090` (MCP), `:8181` and `:8082`.
+
+### Your own Kubernetes cluster
+
+[`deploy/kubernetes/ostrog.yaml`](deploy/kubernetes/ostrog.yaml) is Ostrog alone: two processes, a Service and a PodDisruptionBudget. It expects your Unity Catalog, Trino and PostgreSQL to exist, an image in your registry, a ConfigMap `ostrog-config` and a Secret `ostrog-secrets`. The header of the file shows the plain `kubectl` way. With an overlay of your own it is three steps:
+
+```bash
+docker build -t registry.example.com/ostrog:1.0.0 . && docker push registry.example.com/ostrog:1.0.0
+kubectl -n data-governance create secret generic ostrog-secrets --from-env-file=ostrog.env   # the variables your *_env fields name
+kubectl apply -k my-ostrog/
+```
+
+```yaml
+# my-ostrog/kustomization.yaml, next to a config/ directory with your ostrog.yaml and its files
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: data-governance
+resources:
+  - github.com/sanyaden/ostrog/deploy/kubernetes?ref=main
+images:
+  - name: REPLACE-WITH-YOUR-REGISTRY/ostrog
+    newName: registry.example.com/ostrog
+    newTag: "1.0.0"
+configMapGenerator:
+  - name: ostrog-config
+    files:
+      - config/ostrog.yaml
+      - config/tags.yaml
+      - config/directory.yaml
+      - config/grants.yaml
+      - config/objects.yaml
+      - config/policies.yaml
+      - config/change-rules.yaml
+      - config/connectors.yaml
+generatorOptions:
+  disableNameSuffixHash: true   # the ConfigMap keeps its name, so a change reaches the pods and one reload applies it
+```
+
+Your `ostrog.yaml` must keep the audit log in PostgreSQL (`audit_postgres_dsn_env: OSTROG_AUDIT_DSN`). [Running on Kubernetes](#running-on-kubernetes) says what else has to be true for several processes, and how a changed configuration is applied.
+
+### Behind an agent gateway
+
+When agents reach Ostrog through a gateway or an agent bus, only the MCP port has to be reachable from it: `http://ostrog:8090` on the Compose network, `http://ostrog.<namespace>.svc:8090` in a cluster. Port 8181 stays private, because Trino's access-control endpoints on it are protected by a key in the address and nothing else. What the gateway has to send is in the next section.
+
+### How the deployment files are tested
+
+`make deploy-check` validates the Compose file, checks every Kubernetes manifest against the API schemas with [kubeconform](https://github.com/yannh/kubeconform), and runs the tests in [`test/deploy/`](test/deploy): the image's ports match the configuration, the pods are locked down and probed, no manifest carries a secret, and the local cluster stays in step with the Compose stack. CI runs it on every pull request, and then creates a kind cluster, runs `make k8s-up`, waits for both ostrog processes, runs the seed and smoke scripts through the Service and restarts the Deployment. The Compose stack is built and tested in CI by the integration, smoke and load tests.
 
 ## Using it from an AI agent (MCP)
 
@@ -400,6 +499,7 @@ API on port 8181: `POST /v1/decisions`, `GET /v1/credentials/check`, `POST /v1/t
 | `make integration` | 18 tests against the running stack: real Unity Catalog on PostgreSQL, real Trino, MCP, audit, metrics |
 | `make smoke` | 13 quick end-to-end checks against the running stack |
 | `make load` | Load test with [Locust](https://locust.io) (`pip install -r loadtest/requirements.txt`) |
+| `make deploy-check` | The deployment files: Compose file, Kubernetes manifests against the API schemas, and the tests in `test/deploy/` (needs Docker and `kubectl`) |
 | `make check` | Everything that needs no stack; `make tools` installs the analysis tools |
 | `make web-check` | The web interface: type check, tests, and a check that everything it ships is under MIT, BSD or Apache-2.0 and listed in `NOTICE` |
 
@@ -529,7 +629,7 @@ What has to be true for more than one process:
 - **Changing the configuration** is a change of the ConfigMap, then one reload. Kubernetes brings a changed ConfigMap to the pods with a delay of up to a minute or so; the processes wait for their copies as described above. A change of `ostrog.yaml` itself, or of the grants, classes or connectors, needs a restart: `kubectl rollout restart deployment/ostrog`.
 - **Trino and the engines** point at the Service: `ostrog:8181` for access control, `ostrog:8082` for the guard.
 
-How this was tested: the pieces above are tested in this repository with two processes over one PostgreSQL, in the unit tests and in the integration stack, where a second process runs beside the first and a caller is sent to either. The manifest itself was checked for syntax only. It has not been applied to a cluster by this project, so treat it as a starting point and try it in a test namespace first.
+How this was tested: the pieces above are tested in this repository with two processes over one PostgreSQL, in the unit tests and in the integration stack, where a second process runs beside the first and a caller is sent to either. The manifest is checked against the Kubernetes API schemas and applied in CI to a kind cluster of one node with the local stack around it ([How the deployment files are tested](#how-the-deployment-files-are-tested)). It has not run on a production cluster, with an ingress, real node maintenance or your storage, so try it in a test namespace first.
 
 ## Roadmap to production
 
@@ -612,8 +712,8 @@ How sign-in works:
 | `web/` | The web interface: TypeScript and React, built with Vite |
 | `internal/webui/` | Serves the built interface from the binary |
 | `examples/` | A complete example configuration |
-| `deploy/` | Docker Compose stack: PostgreSQL, Unity Catalog, Trino, two ostrog processes; `deploy/kubernetes/` holds the Kubernetes manifest |
-| `test/integration/`, `scripts/`, `loadtest/` | Integration tests, seed and smoke scripts, Locust scenarios |
+| `deploy/` | Docker Compose stack: PostgreSQL, Unity Catalog, Trino, two ostrog processes; `deploy/kubernetes/` holds the Kubernetes manifest and `deploy/kubernetes-local/` the same stack for a local cluster |
+| `test/integration/`, `test/deploy/`, `scripts/`, `loadtest/` | Integration tests, tests of the deployment files, seed, smoke and local-cluster scripts, Locust scenarios |
 | `docs/PRD.md` | Product requirements and the feature comparison |
 | `docs/logo/` | The Ostrog logo: mark, wordmark and the coloured mark used above |
 
