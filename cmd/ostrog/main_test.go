@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -259,9 +262,31 @@ func TestServeEndToEnd(t *testing.T) {
 	}))
 	defer trino.Close()
 
+	// A stand-in for an agent bus (abus): it publishes one Ed25519 key and signs one
+	// token for the agent and the person, whom it names "oidc:<issuer>:<subject>".
+	busPub, busKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bus := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{"kty": "OKP", "crv": "Ed25519", "kid": "bus-1", "use": "sig", "alg": "EdDSA", "x": base64.RawURLEncoding.EncodeToString(busPub)}}})
+	}))
+	defer bus.Close()
+	const busAudience, busPeople = "mcp:ostrog", "oidc:https://idp.example/realms/acme:"
+	busToken := func(person, run string) string {
+		now := time.Now()
+		head, _ := json.Marshal(map[string]string{"alg": "EdDSA", "kid": "bus-1", "typ": "at+jwt"})
+		body, _ := json.Marshal(map[string]any{"iss": bus.URL, "aud": busAudience, "iat": now.Unix(), "exp": now.Add(2 * time.Minute).Unix(), "jti": run + "-" + person,
+			"sub": "research-agent", "scp": []string{}, "purpose": "upstream-call", "acting_for": map[string]string{"sub": person, "tenant": "default"}, "run_id": run})
+		signed := base64.RawURLEncoding.EncodeToString(head) + "." + base64.RawURLEncoding.EncodeToString(body)
+		return signed + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(busKey, []byte(signed)))
+	}
+
 	apiAddr = freeAddr(t)
 	guardAddr, mcpAddr := freeAddr(t), freeAddr(t)
 	cfg := testenv.Examples(t, "../..",
+		"  token_ttl: 1h\n", "  token_ttl: 1h\n  delegation:\n    issuer: "+bus.URL+"\n    audience: "+busAudience+"\n    keys_url: "+bus.URL+"/.well-known/jwks.json\n    insecure_http: true\n"+
+			"    agent_claim: sub\n    user_claim: acting_for.sub\n    required_claims: {acting_for.tenant: default}\n    user_prefix: '"+busPeople+"'\n",
 		`listen: ":8181"`, `listen: "`+apiAddr+`"`,
 		`guard_listen: ":8082"`, `guard_listen: "`+guardAddr+`"`,
 		`mcp_listen: ":8090"`, `mcp_listen: "`+mcpAddr+`"`,
@@ -361,8 +386,65 @@ func TestServeEndToEnd(t *testing.T) {
 		t.Fatalf("a tool that does not exist: %s", out)
 	}
 
+	// One token of the trusted bus instead of the two: the bus names the agent and, in
+	// its own form, the person. The run is the request id of the calls it made.
+	busSession := func(person, run string) (*mcp.ClientSession, error) {
+		tr := &mcp.StreamableClientTransport{Endpoint: "http://" + mcpAddr, MaxRetries: -1, DisableStandaloneSSE: true,
+			HTTPClient: &http.Client{Transport: headers{"Authorization": "Bearer " + busToken(person, run)}}}
+		cs, err := mcp.NewClient(&mcp.Implementation{Name: "e2e-bus", Version: "0"}, nil).Connect(context.Background(), tr, nil)
+		if err == nil {
+			t.Cleanup(func() { _ = cs.Close() })
+		}
+		return cs, err
+	}
+	viaBus, err := busSession(busPeople+"bob", "run-e2e-bus")
+	if err != nil {
+		t.Fatalf("the bus's token for bob: %v", err)
+	}
+	if out, isErr := call(viaBus, "search_assets", map[string]any{"query": "customer"}); isErr || !strings.Contains(out, "tpch.tiny.customer") || strings.Contains(out, "supplier") {
+		t.Fatalf("search through the bus as bob: %s", out)
+	}
+	if out, isErr := call(viaBus, "query", map[string]any{"sql": "select name from tpch.tiny.customer"}); isErr || !strings.Contains(out, "Customer#000000001") {
+		t.Fatalf("query through the bus as bob: %s", out)
+	}
+	daveViaBus, err := busSession(busPeople+"dave", "run-e2e-dave")
+	if err != nil {
+		t.Fatalf("the bus's token for dave: %v", err)
+	}
+	if out, isErr := call(daveViaBus, "query", map[string]any{"sql": "select name from tpch.tiny.customer"}); !isErr || !strings.Contains(out, "Access Denied") {
+		t.Fatalf("the bus does not widen what dave may read: %s", out)
+	}
+	for name, person := range map[string]string{
+		"the directory's id without the bus's prefix": "bob",
+		"another issuer":                       "oidc:https://idp.example/realms/other:bob",
+		"a person the directory does not hold": busPeople + "mallory",
+		"a subject that is not an id":          busPeople + "bob/../alice",
+	} {
+		if _, err := busSession(person, "run-e2e-refused"); err == nil {
+			t.Fatalf("%s: the bus's token must be refused", name)
+		}
+	}
+
 	// Security reads the trail of the session; nobody else does.
 	alice := token("user:alice")
+	code, busTrail := httpJSON(t, "GET", base+"/v1/audit?request_id=run-e2e-bus", alice, "")
+	if code != 200 {
+		t.Fatalf("audit of the bus's run: %d %v", code, busTrail)
+	}
+	var busActions []string
+	for _, r := range busTrail["records"].([]any) {
+		rec := r.(map[string]any)
+		if rec["actor"] != "sp:research-agent" || rec["on_behalf_of"] != "user:bob" {
+			t.Fatalf("the bus's calls are recorded for the agent and the directory's user: %v", rec)
+		}
+		busActions = append(busActions, rec["action"].(string))
+	}
+	if strings.Join(busActions, ",") != "mcp.search_assets,mcp.query" {
+		t.Fatalf("the run's calls in order: %v", busActions)
+	}
+	if _, refused := httpJSON(t, "GET", base+"/v1/audit?action=identity.delegated_token_refused", alice, ""); len(refused["records"].([]any)) < 4 {
+		t.Fatalf("every refused token of the bus is recorded: %v", refused)
+	}
 	code, out := httpJSON(t, "GET", base+"/v1/audit?request_id=e2e-session", alice, "")
 	if code != 200 {
 		t.Fatalf("audit: %d %v", code, out)
@@ -383,8 +465,15 @@ func TestServeEndToEnd(t *testing.T) {
 	// The gateway's own decision is on record too, naming agent and user.
 	_, out = httpJSON(t, "GET", base+"/v1/audit?request_id=q-e2e&action=gateway.SelectFromColumns", alice, "")
 	recs := out["records"].([]any)
-	if len(recs) != 2 || recs[0].(map[string]any)["actor"] != "sp:research-agent" || recs[0].(map[string]any)["on_behalf_of"] != "user:bob" || recs[1].(map[string]any)["decision"] != "deny" {
+	if len(recs) != 4 || recs[0].(map[string]any)["actor"] != "sp:research-agent" || recs[0].(map[string]any)["on_behalf_of"] != "user:bob" || recs[1].(map[string]any)["decision"] != "deny" {
 		t.Fatalf("gateway decisions: %v", recs)
+	}
+	// The queries that came through the bus were decided for the same agent and the same
+	// directory users: allowed for bob, denied for dave.
+	for i, want := range map[int][2]string{2: {"user:bob", "allow"}, 3: {"user:dave", "deny"}} {
+		if rec := recs[i].(map[string]any); rec["actor"] != "sp:research-agent" || rec["on_behalf_of"] != want[0] || rec["decision"] != want[1] {
+			t.Fatalf("gateway decision %d of a call through the bus: %v", i, rec)
+		}
 	}
 
 	// Metrics cover all three listeners and the audit trail, and name nobody.

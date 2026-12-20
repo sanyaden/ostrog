@@ -242,3 +242,212 @@ func TestDelegationValidation(t *testing.T) {
 		t.Fatalf("defaults: %+v", d)
 	}
 }
+
+// abusIssuerPrefix is how abus starts a person's name: "oidc:<issuer>:<subject>". Such
+// a name cannot be a user id here (ids hold no ':' or '/'), so the configuration says
+// how to read it.
+const abusIssuerPrefix = "oidc:https://idp.example/realms/acme:"
+
+const abusMapped = abusClaims + "    user_prefix: 'oidc:https://idp.example/realms/acme:'\n"
+
+func abusPerson(sub string) map[string]any {
+	return map[string]any{"sub": abusIssuerPrefix + sub, "tenant": "default"}
+}
+
+// Scenario: abus names the person "oidc:<issuer>:<subject>"; with user_prefix the
+// subject is the directory's user, and the call is decided as for that user.
+func TestDelegatedTokenWithUserPrefix(t *testing.T) {
+	rt, b := withBus(t, abusMapped)
+	d, err := rt.AuthenticateDelegated(b.token(t, map[string]any{"sub": "research-agent", "acting_for": abusPerson("bob"), "run_id": "5c2a6c88ec5c44048dc340e0d1492c0a"}))
+	if err != nil {
+		t.Fatalf("%v: %v", err, delegatedRefusals(t, rt))
+	}
+	if d.Agent.ID != "research-agent" || d.Agent.OnBehalfOf == nil || d.Agent.OnBehalfOf.ID != "bob" || d.Agent.OnBehalfOf.Kind != model.KindUser || d.Run != "5c2a6c88ec5c44048dc340e0d1492c0a" {
+		t.Fatalf("delegated: %+v", d)
+	}
+	if strings.Join(d.Agent.OnBehalfOf.Groups, ",") != "sales,staff" || d.Agent.OnBehalfOf.Attributes["segment"] != "BUILDING" {
+		t.Fatalf("the person is the directory's bob, with the directory's groups and attributes: %+v", d.Agent.OnBehalfOf)
+	}
+	// The same decision as with the directory's own id in the token.
+	plainRT, plainBus := withBus(t, abusClaims)
+	plain, err := plainRT.AuthenticateDelegated(plainBus.token(t, map[string]any{"sub": "research-agent", "acting_for": map[string]any{"sub": "bob", "tenant": "default"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, obj := range []string{"tpch.tiny.customer", "tpch.tiny.nation", "main.hr.candidates"} {
+		_, got := rt.Authz.Read(d.Agent, obj, nil)
+		_, want := plainRT.Authz.Read(plain.Agent, obj, nil)
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %+v, want %+v", obj, got, want)
+		}
+	}
+	if len(delegatedRefusals(t, rt)) != 0 {
+		t.Fatal("an accepted token is not a refusal")
+	}
+}
+
+// Scenario: with a mapping, the name in the token is never used as it stands, the
+// mapping never yields something that is not an id, and people are still never created.
+func TestDelegatedTokenUserPrefixRefusals(t *testing.T) {
+	rt, b := withBus(t, abusMapped)
+	named := func(sub string) string {
+		return b.token(t, map[string]any{"sub": "research-agent", "acting_for": map[string]any{"sub": sub, "tenant": "default"}})
+	}
+	cases := map[string]string{
+		"the directory's id without the prefix": named("bob"),
+		"another issuer":                        named("oidc:https://idp.example/realms/other:bob"),
+		"an issuer that only starts the same":   named("oidc:https://idp.example/realms/acme.evil.example:bob"),
+		"another scheme":                        named("saml:https://idp.example/realms/acme:bob"),
+		"the prefix alone":                      named(abusIssuerPrefix),
+		"the prefix twice":                      named(abusIssuerPrefix + abusIssuerPrefix + "bob"),
+		"a subject with a colon":                named(abusIssuerPrefix + "bob:admin"),
+		"a subject with a slash":                named(abusIssuerPrefix + "../alice"),
+		"a subject with a quote":                named(abusIssuerPrefix + "bob' or '1'='1"),
+		"a subject with a space":                named(abusIssuerPrefix + "bob alice"),
+		"a subject with a line break":           named(abusIssuerPrefix + "bob\nalice"),
+		"a subject that is too long":            named(abusIssuerPrefix + strings.Repeat("a", 129)),
+		"upper case prefix":                     named(strings.ToUpper(abusIssuerPrefix) + "bob"),
+		"a person the directory does not hold":  named(abusIssuerPrefix + "mallory"),
+		"a subject that is an agent":            named(abusIssuerPrefix + "conn-files"),
+		"the calling agent as the person":       named(abusIssuerPrefix + "research-agent"),
+		"a person that is not text":             b.token(t, map[string]any{"sub": "research-agent", "acting_for": map[string]any{"sub": []string{abusIssuerPrefix + "bob"}, "tenant": "default"}}),
+	}
+	for name, tok := range cases {
+		if d, err := rt.AuthenticateDelegated(tok); !errors.Is(err, errBadDelegation) {
+			t.Errorf("%s: want a refusal, got %+v %v", name, d, err)
+		}
+	}
+	got := delegatedRefusals(t, rt)
+	if len(got) != len(cases) {
+		t.Fatalf("every refusal is recorded: %d of %d: %v", len(got), len(cases), got)
+	}
+	for _, id := range []string{"mallory", abusIssuerPrefix + "bob", abusIssuerPrefix + "mallory"} {
+		if _, err := rt.Directory.User(id); err == nil {
+			t.Fatalf("%q must not be a user", id)
+		}
+	}
+	// The agent is not mapped: its claim is still the directory's id.
+	if _, err := rt.AuthenticateDelegated(b.token(t, map[string]any{"sub": abusIssuerPrefix + "research-agent", "acting_for": abusPerson("bob")})); !errors.Is(err, errBadDelegation) {
+		t.Fatal("the prefix is for people only")
+	}
+}
+
+// Scenario: a directory keyed by user name and a bus that names the provider's subject:
+// people are listed one by one. A listed name wins over the prefix; a name that is
+// neither listed nor under the prefix is refused.
+func TestDelegatedTokenWithListedUsers(t *testing.T) {
+	subject := abusIssuerPrefix + "8f14e45f-ceea-467f-a9f5-4b1c9a7d3e21"
+	listed := abusClaims + "    users:\n      '" + subject + "': bob\n      '" + abusIssuerPrefix + "carol': alice\n      'oidc:https://idp.example/realms/acme:ghost': mallory\n"
+	rt, b := withBus(t, listed)
+	who := func(sub string) (Delegated, error) {
+		return rt.AuthenticateDelegated(b.token(t, map[string]any{"sub": "research-agent", "acting_for": map[string]any{"sub": sub, "tenant": "default"}}))
+	}
+	if d, err := who(subject); err != nil || d.Agent.OnBehalfOf.ID != "bob" {
+		t.Fatalf("%+v %v", d, err)
+	}
+	for name, sub := range map[string]string{
+		"the directory's id":           "bob",
+		"under no prefix, not listed":  abusIssuerPrefix + "bob",
+		"listed for a user who is not": abusIssuerPrefix + "ghost",
+		"a listed name with a suffix":  subject + "x",
+	} {
+		if _, err := who(sub); !errors.Is(err, errBadDelegation) {
+			t.Errorf("%s: want a refusal, got %v", name, err)
+		}
+	}
+	// With both, a listed name is read first and the prefix serves everyone else.
+	both, bb := withBus(t, listed+"    user_prefix: 'oidc:https://idp.example/realms/acme:'\n")
+	for sub, want := range map[string]string{abusIssuerPrefix + "carol": "alice", abusIssuerPrefix + "bob": "bob", subject: "bob"} {
+		d, err := both.AuthenticateDelegated(bb.token(t, map[string]any{"sub": "research-agent", "acting_for": map[string]any{"sub": sub, "tenant": "default"}}))
+		if err != nil || d.Agent.OnBehalfOf.ID != want {
+			t.Errorf("%s: %+v %v, want %s", sub, d, err, want)
+		}
+	}
+}
+
+func TestDirectoryUserMapping(t *testing.T) {
+	prefix := Delegation{Issuer: "x", UserPrefix: "oidc:https://idp.example:"}
+	listed := Delegation{Issuer: "x", Users: map[string]string{"oidc:https://idp.example:u-1": "bob"}}
+	both := Delegation{Issuer: "x", UserPrefix: "oidc:https://idp.example:", Users: map[string]string{"oidc:https://idp.example:u-1": "bob", "other:carol": "carol"}}
+	cases := []struct {
+		d     Delegation
+		named string
+		want  string
+		ok    bool
+	}{
+		{Delegation{Issuer: "x"}, "bob", "bob", true},
+		{Delegation{Issuer: "x"}, "oidc:https://idp.example:bob", "oidc:https://idp.example:bob", true}, // no mapping: the directory refuses what is not its id
+		{prefix, "oidc:https://idp.example:bob", "bob", true},
+		{prefix, "oidc:https://idp.example:b.o_b@x+y-z", "b.o_b@x+y-z", true},
+		{prefix, "bob", "", false},
+		{prefix, "oidc:https://idp.example:", "", false},
+		{prefix, "oidc:https://idp.example:-bob", "", false},
+		{prefix, "oidc:https://idp.example:bob/..", "", false},
+		{prefix, "oidc:https://idp.example.evil:bob", "", false},
+		{prefix, "", "", false},
+		{listed, "oidc:https://idp.example:u-1", "bob", true},
+		{listed, "oidc:https://idp.example:u-2", "", false},
+		{listed, "bob", "", false},
+		{both, "oidc:https://idp.example:u-1", "bob", true},
+		{both, "oidc:https://idp.example:u-2", "u-2", true},
+		{both, "other:carol", "carol", true},
+		{both, "other:dave", "", false},
+	}
+	for _, c := range cases {
+		got, err := c.d.directoryUser(c.named)
+		if (err == nil) != c.ok || got != c.want {
+			t.Errorf("%q: %q %v, want %q ok=%v", c.named, got, err, c.want, c.ok)
+		}
+		if err == nil && c.d.mapsUsers() && !model.ValidID(got) {
+			t.Errorf("%q: a mapping must yield an id, got %q", c.named, got)
+		}
+	}
+}
+
+func TestDelegationUserMappingValidation(t *testing.T) {
+	at := "  token_ttl: 1h\n"
+	base := "issuer: 'https://bus.example.com', audience: ostrog, keys_url: 'https://bus.example.com/.well-known/jwks.json'"
+	bad := map[string]string{
+		"prefix without the bus":         "  delegation: {user_prefix: 'oidc:https://idp.example.com:'}\n",
+		"users without the bus":          "  delegation: {users: {'oidc:https://idp.example.com:u1': bob}}\n",
+		"prefix ends inside an issuer":   "  delegation: {" + base + ", user_prefix: 'oidc:https://idp.example'}\n",
+		"prefix ends with a dot":         "  delegation: {" + base + ", user_prefix: 'oidc:https://idp.example.'}\n",
+		"prefix ends with a hyphen":      "  delegation: {" + base + ", user_prefix: 'oidc:https://idp-'}\n",
+		"prefix with a space":            "  delegation: {" + base + ", user_prefix: 'oidc:https://idp example:'}\n",
+		"prefix too long":                "  delegation: {" + base + ", user_prefix: '" + strings.Repeat("a", 256) + ":'}\n",
+		"listed id is not an id":         "  delegation: {" + base + ", users: {'oidc:https://idp.example.com:u1': 'bob smith'}}\n",
+		"listed id in the bus's form":    "  delegation: {" + base + ", users: {'oidc:https://idp.example.com:u1': 'oidc:https://idp.example.com:u1'}}\n",
+		"listed id is empty":             "  delegation: {" + base + ", users: {'oidc:https://idp.example.com:u1': ''}}\n",
+		"listed name with a space":       "  delegation: {" + base + ", users: {'oidc:https://idp.example.com:u 1': bob}}\n",
+		"listed name is empty":           "  delegation: {" + base + ", users: {'': bob}}\n",
+		"users is not a map of strings":  "  delegation: {" + base + ", users: [bob]}\n",
+		"prefix is not a string":         "  delegation: {" + base + ", user_prefix: {a: b}}\n",
+		"unknown mapping key":            "  delegation: {" + base + ", user_suffix: ':x'}\n",
+		"prefix that is a control char":  "  delegation: {" + base + ", user_prefix: \"oidc:\\x07\"}\n",
+		"listed name with a line break":  "  delegation: {" + base + ", users: {\"oidc:a\\nb\": bob}}\n",
+		"listed name longer than a name": "  delegation: {" + base + ", users: {'" + strings.Repeat("a", 513) + "': bob}}\n",
+	}
+	for name, block := range bad {
+		if _, err := Load(testenv.Examples(t, "../..", at, at+block)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	for name, block := range map[string]string{
+		"prefix ending with a colon": "  delegation: {" + base + ", user_claim: acting_for.sub, agent_claim: sub, user_prefix: 'oidc:https://idp.example.com/realms/acme:'}\n",
+		"prefix ending with a slash": "  delegation: {" + base + ", user_prefix: 'https://idp.example.com/users/'}\n",
+		"listed people":              "  delegation: {" + base + ", users: {'oidc:https://idp.example.com:8f14e45f-ceea': bob, 'oidc:https://idp.example.com:u2': alice}}\n",
+		"both":                       "  delegation: {" + base + ", user_prefix: 'oidc:https://idp.example.com:', users: {'oidc:https://idp.example.com:u1': bob}}\n",
+	} {
+		cfg, err := Load(testenv.Examples(t, "../..", at, at+block))
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if !cfg.Identity.Delegation.mapsUsers() {
+			t.Errorf("%s: no mapping read", name)
+		}
+	}
+	if (Delegation{Issuer: "x"}).mapsUsers() {
+		t.Fatal("no mapping unless configured")
+	}
+}

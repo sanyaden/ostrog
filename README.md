@@ -216,7 +216,18 @@ identity:
     user_claim: acting_for.sub                 # ...and the person the run acts for is acting_for.sub
     run_claim: run_id                          # recorded in the audit log
     required_claims: {acting_for.tenant: default}   # optional exact values, for example a tenant
+    # abus names a person "oidc:<issuer>:<subject>", which is not an id here. Say how to read it:
+    user_prefix: "oidc:https://idp.example.com/realms/acme:"   # the name must start with this; the rest is the directory's user id
+    # users:                                                   # or name people one by one, when the directory knows them under another id
+    #   "oidc:https://idp.example.com/realms/acme:8f14e45f-ceea-467f-a9f5-4b1c9a7d3e21": alice
 ```
+
+A bus names people in its own form. abus names a person `oidc:<issuer>:<subject>`, and an id here holds letters, digits and `._@+-` only, so such a name is never an id. Two settings say which directory user it is; neither changes what an id may be, and the result is looked up in the directory like any other id:
+
+- `user_prefix`: the name must start with exactly this text, and what follows is the user id. With `oidc:<issuer>:` that is the provider's subject, so it fits a directory that knows people by it (`identity.oidc.user_claim: sub`, or SCIM with `id` or `externalId`). People of another issuer are refused. The prefix must end with a character an id cannot hold (`:` or `/`), so it cannot match the start of a longer issuer.
+- `users`: the name exactly as the token holds it, and the user id. It is read first. Use it when the directory knows people by user name and the bus names the provider's subject.
+
+Once either is set, a name that is neither listed nor under the prefix is refused, the directory's own id included: the name in the token is never used as it stands.
 
 On the abus side, the Ostrog server is registered with `auth: {type: bus_token, audience: "mcp:ostrog", forward_person: "true"}` and no scopes, so that the token Ostrog receives cannot call tools through the bus.
 

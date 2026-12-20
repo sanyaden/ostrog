@@ -54,6 +54,17 @@ type Delegation struct {
 	KeysRefreshInterval Duration `yaml:"keys_refresh_interval"`
 	// InsecureHTTP allows an http:// issuer and key set. For local development only.
 	InsecureHTTP bool `yaml:"insecure_http"`
+	// UserPrefix is what the person's name in the token must start with; what follows it
+	// is the user id the directory holds. A bus may name people in a form of its own
+	// that cannot be an id here: abus names a person "oidc:<issuer>:<subject>", so with
+	// user_prefix "oidc:<issuer>:" the subject is looked up. A name without the prefix
+	// is refused: only the people of that one issuer are accepted.
+	UserPrefix string `yaml:"user_prefix"`
+	// Users names people one by one: the person's name exactly as the token holds it,
+	// and the user id the directory holds. It is read before UserPrefix. Use it when
+	// the directory does not know people by the identifier the bus uses, for example a
+	// directory keyed by user name and a bus that names the provider's subject.
+	Users map[string]string `yaml:"users"`
 }
 
 // Enabled reports whether a trusted bus is configured.
@@ -87,6 +98,53 @@ func (d Delegation) algorithms() []string {
 	return d.Algorithms
 }
 
+// mapsUsers reports whether the person's name in a token is translated before the
+// directory is asked.
+func (d Delegation) mapsUsers() bool { return d.UserPrefix != "" || len(d.Users) > 0 }
+
+// errUserNotMapped is the refusal of a person the configured mapping does not cover.
+// The name itself is not repeated: it is whatever the token held.
+var errUserNotMapped = errors.New("the user the token names is neither listed in delegation.users nor under delegation.user_prefix")
+
+// directoryUser turns the person a bus's token names into the id of a directory user.
+// Without a mapping the name is the id. With one, the name is never used as it stands:
+// it must be listed in Users, or start with UserPrefix and be followed by a valid id.
+// Nothing here widens what an id may be: the result is looked up in the directory like
+// any other id, and the directory holds valid ids only.
+func (d Delegation) directoryUser(named string) (string, error) {
+	if !d.mapsUsers() {
+		return named, nil
+	}
+	if id, ok := d.Users[named]; ok {
+		return id, nil
+	}
+	if d.UserPrefix == "" {
+		return "", errUserNotMapped
+	}
+	rest, ok := strings.CutPrefix(named, d.UserPrefix)
+	if !ok {
+		return "", errUserNotMapped
+	}
+	if !model.ValidID(rest) {
+		return "", errors.New("what follows delegation.user_prefix in the user the token names is not a user id")
+	}
+	return rest, nil
+}
+
+// plainText reports whether s is printable text without spaces: what a name of a
+// person in a token may be.
+func plainText(s string, limit int) bool {
+	if s == "" || len(s) > limit {
+		return false
+	}
+	for _, r := range s {
+		if r <= ' ' || r == 0x7f || r == 0xfffd {
+			return false
+		}
+	}
+	return true
+}
+
 func validClaimPath(p string) bool {
 	if p == "" || len(p) > 128 {
 		return false
@@ -102,7 +160,7 @@ func validClaimPath(p string) bool {
 func (d Delegation) problems(oidcIssuer string) []string {
 	var out []string
 	if !d.Enabled() {
-		if d.Audience != "" || d.KeysURL != "" || len(d.Algorithms) > 0 || d.UserClaim != "" || d.AgentClaim != "" || d.RunClaim != "" || len(d.RequiredClaims) > 0 {
+		if d.Audience != "" || d.KeysURL != "" || len(d.Algorithms) > 0 || d.UserClaim != "" || d.AgentClaim != "" || d.RunClaim != "" || len(d.RequiredClaims) > 0 || d.mapsUsers() {
 			out = append(out, "delegation.issuer is required when any other delegation setting is given")
 		}
 		return out
@@ -149,6 +207,23 @@ func (d Delegation) problems(oidcIssuer string) []string {
 	for p, v := range d.RequiredClaims {
 		if !validClaimPath(p) || v == "" {
 			out = append(out, fmt.Sprintf("delegation.required_claims: %q must be a claim path with a value", p))
+		}
+	}
+	if d.UserPrefix != "" {
+		switch last := d.UserPrefix[len(d.UserPrefix)-1:]; {
+		case !plainText(d.UserPrefix, 256):
+			out = append(out, "delegation.user_prefix must be printable text without spaces, at most 256 bytes")
+		case model.ValidID(last) || strings.ContainsAny(last, "._@+-"):
+			// "oidc:https://idp.example" would also match "oidc:https://idp.example.evil:x".
+			out = append(out, "delegation.user_prefix must end with a character an id cannot hold, such as ':' or '/', so that it cannot match the start of a longer issuer")
+		}
+	}
+	for name, id := range d.Users {
+		if !plainText(name, 512) {
+			out = append(out, fmt.Sprintf("delegation.users: %q is not a name a token can hold (printable text without spaces, at most 512 bytes)", name))
+		}
+		if !model.ValidID(id) {
+			out = append(out, fmt.Sprintf("delegation.users: %q is not a user id", id))
 		}
 	}
 	if dur := time.Duration(d.ClockSkew); dur < 0 || dur > 5*time.Minute {
@@ -226,6 +301,13 @@ func (rt *Runtime) fromBus(tok string) (Delegated, error) {
 	}
 	if agentID == "" {
 		return Delegated{}, fmt.Errorf("the token names no agent (%s)", cfg.agentClaim())
+	}
+	if userID == agentID {
+		return Delegated{}, errors.New("the token names the same principal as user and agent")
+	}
+	// The bus's own name of the person becomes the directory's id, when configured.
+	if userID, err = cfg.directoryUser(userID); err != nil {
+		return Delegated{}, err
 	}
 	if userID == agentID {
 		return Delegated{}, errors.New("the token names the same principal as user and agent")
