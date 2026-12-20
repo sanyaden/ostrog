@@ -146,10 +146,21 @@ func TestTheImageExposesTheListenersOfTheExampleConfiguration(t *testing.T) {
 
 func TestTheImageRunsAsNonRootWithAHealthCheck(t *testing.T) {
 	dockerfile := repoFile(t, "Dockerfile")
-	for _, want := range []string{"\nUSER nonroot\n", `HEALTHCHECK`, `"/ostrog", "healthcheck"`, ":nonroot\n"} {
+	for _, want := range []string{`HEALTHCHECK`, `"/ostrog", "healthcheck"`, ":nonroot\n"} {
 		if !strings.Contains(dockerfile, want) {
 			t.Errorf("the Dockerfile lacks %q", want)
 		}
+	}
+	// The manifest sets runAsNonRoot, and the kubelet refuses to start a container whose image
+	// names its user: it can tell that a user is not root only from a number.
+	m := regexp.MustCompile(`(?m)^USER (\S+)$`).FindAllStringSubmatch(dockerfile, -1)
+	if len(m) == 0 {
+		t.Fatal("the Dockerfile sets no user")
+	}
+	user := m[len(m)-1][1]
+	uid, err := strconv.Atoi(strings.Split(user, ":")[0])
+	if err != nil || uid == 0 {
+		t.Errorf("the image runs as %q, want a numeric user other than 0", user)
 	}
 }
 

@@ -187,7 +187,7 @@ jobs:
         if: failure()
         run: |
           kubectl -n ostrog get all -o wide || true
-          kubectl -n ostrog describe pods | tail -n 200 || true
+          kubectl -n ostrog get events --sort-by=.lastTimestamp | tail -n 60 || true
           for d in postgres unitycatalog ostrog trino; do
             echo "::group::$d"; kubectl -n ostrog logs "deployment/$d" --all-containers --tail 200 || true; echo "::endgroup::"
           done
