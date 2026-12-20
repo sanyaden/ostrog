@@ -19,7 +19,6 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 # The namespace and the image are the ones deploy/kubernetes-local/kustomization.yaml names.
 namespace=ostrog
-config_dir="${OSTROG_CONFIG_DIR:-$here/examples}"
 image=ostrog:local
 wait_for="${OSTROG_WAIT:-300s}"
 overlay="$here/deploy/kubernetes-local"
@@ -81,11 +80,13 @@ up() {
   need kubectl
   local_cluster_only
   [ -f "$env_file" ] || { echo "k8s-local: $env_file is missing; run \"make env\" first" >&2; exit 1; }
-  [ -f "$config_dir/ostrog.yaml" ] || { echo "k8s-local: no ostrog.yaml in $config_dir" >&2; exit 1; }
   set -a
   # shellcheck disable=SC1090
   . "$env_file"
   set +a
+  # After deploy/.env, which may name the directory.
+  local config_dir="${OSTROG_CONFIG_DIR:-$here/examples}"
+  [ -f "$config_dir/ostrog.yaml" ] || { echo "k8s-local: no ostrog.yaml in $config_dir" >&2; exit 1; }
   : "${OSTROG_ADMIN_TOKEN:?missing in deploy/.env}" "${OSTROG_OPA_PATH_KEY:?missing in deploy/.env}"
 
   if [ "${OSTROG_SKIP_BUILD:-}" != 1 ]; then
