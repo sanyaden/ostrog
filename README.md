@@ -207,7 +207,7 @@ An agent bus such as abus already knows which agent is calling and which person 
 identity:
   delegation:
     issuer: https://bus.example.com            # exactly as in the bus's tokens' "iss"; must differ from identity.oidc.issuer
-    audience: ostrog                           # the bus must mint tokens for this audience only for calls to Ostrog
+    audience: mcp:ostrog                       # abus mints the person claim only for mcp:<server> audiences; use this audience only for Ostrog
     keys_url: https://bus.example.com/.well-known/jwks.json
     algorithms: [EdDSA]                        # default: EdDSA, RS256, ES256
     # Where the agent and the person stand in the token, as dotted claim paths.
@@ -217,6 +217,8 @@ identity:
     run_claim: run_id                          # recorded in the audit log
     required_claims: {acting_for.tenant: default}   # optional exact values, for example a tenant
 ```
+
+On the abus side, the Ostrog server is registered with `auth: {type: bus_token, audience: "mcp:ostrog", forward_person: "true"}` and no scopes, so that the token Ostrog receives cannot call tools through the bus.
 
 The ids in the token must be the ids of the directory: the agent's id is the service principal's id and the person's id is the user's id. Ostrog does not see the bus's revocation list, so keep the bus's tokens short-lived (abus issues them for 300 seconds by default).
 
