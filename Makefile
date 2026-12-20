@@ -8,8 +8,11 @@ STACK_ENV = set -a && . deploy/.env && set +a
 GOLANGCI_LINT_VERSION := v2.14.0
 GOSEC_VERSION := v2.30.0
 GOVULNCHECK_VERSION := v1.11.0
+KUBECONFORM_VERSION := v0.7.0
+# The Kubernetes version the manifests are checked against.
+KUBERNETES_VERSION := 1.32.0
 
-.PHONY: help web web-check build test cover lint sec vuln check tools env up down logs seed integration smoke load
+.PHONY: help web web-check build test cover lint sec vuln check tools env up down logs seed integration smoke load deploy-check k8s-up k8s-forward k8s-status k8s-down
 
 help: ## Show this list
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-12s %s\n", $$1, $$2}'
@@ -76,6 +79,27 @@ integration: ## Integration tests against the running stack
 
 smoke: ## A dozen quick end-to-end checks against the running stack
 	$(STACK_ENV) && ./scripts/smoke.sh
+
+deploy-check: ## Check the deployment files: Compose file, Kubernetes manifests against the API schemas (needs docker and kubectl)
+	OSTROG_ADMIN_TOKEN=validate-only-admin-token-000 OSTROG_OPA_PATH_KEY=validate-only-path-key-00000 \
+		$(COMPOSE) config --quiet
+	go test -count=1 ./test/deploy/
+	go run github.com/yannh/kubeconform/cmd/kubeconform@$(KUBECONFORM_VERSION) -strict -summary \
+		-kubernetes-version $(KUBERNETES_VERSION) deploy/kubernetes/ostrog.yaml
+	./scripts/k8s-local.sh render | go run github.com/yannh/kubeconform/cmd/kubeconform@$(KUBECONFORM_VERSION) \
+		-strict -summary -kubernetes-version $(KUBERNETES_VERSION) -
+
+k8s-up: env ## The same stack in a local Kubernetes cluster (kind, minikube, Docker Desktop): build, apply, wait
+	./scripts/k8s-local.sh up
+
+k8s-forward: ## Forward the cluster's ports to 127.0.0.1, so that seed and smoke work as with Compose
+	./scripts/k8s-local.sh forward
+
+k8s-status: ## What runs in the cluster
+	./scripts/k8s-local.sh status
+
+k8s-down: ## Delete the stack from the cluster
+	./scripts/k8s-local.sh down
 
 LOAD_USERS ?= 50
 LOAD_TIME ?= 30s

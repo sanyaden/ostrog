@@ -20,7 +20,8 @@ FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/ostrog /ostrog
 # The audit database lives here; mount a volume over it.
 COPY --from=build --chown=nonroot:nonroot /out/data /var/lib/ostrog
-USER nonroot
+# The nonroot user of the base image, by number: Kubernetes can check "runAsNonRoot" only against a number.
+USER 65532:65532
 EXPOSE 8181 8082 8090
 HEALTHCHECK --interval=5s --timeout=3s --retries=30 CMD ["/ostrog", "healthcheck"]
 ENTRYPOINT ["/ostrog"]
