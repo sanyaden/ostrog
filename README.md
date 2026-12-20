@@ -330,7 +330,7 @@ Once either is set, a name that is neither listed nor under the prefix is refuse
 
 On the abus side, the Ostrog server is registered with `auth: {type: bus_token, audience: "mcp:ostrog", forward_person: "true"}` and no scopes, so that the token Ostrog receives cannot call tools through the bus.
 
-The ids in the token must be the ids of the directory: the agent's id is the service principal's id and the person's id is the user's id. Ostrog does not see the bus's revocation list, so keep the bus's tokens short-lived (abus issues them for 300 seconds by default).
+The ids in the token must be the ids of the directory: the agent's id is the service principal's id, and the person's id is the user's id unless `user_prefix` or `users` says how to read it. Ostrog does not see the bus's revocation list, so keep the bus's tokens short-lived (abus issues them for 300 seconds by default).
 
 Which tools an agent gets is set per agent in `ostrog.yaml`. An agent that is not listed gets none, and a call to a tool that is not enabled is refused and recorded. For a local agent without a network, `ostrog mcp-stdio -config ostrog.yaml -agent research-agent -user bob` serves the same tools over stdio.
 
