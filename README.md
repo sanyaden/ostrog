@@ -673,6 +673,32 @@ What has to be true for more than one process:
 
 How this was tested: the pieces above are tested in this repository with two processes over one PostgreSQL, in the unit tests and in the integration stack, where a second process runs beside the first and a caller is sent to either. The manifest is checked against the Kubernetes API schemas and applied in CI to a kind cluster of one node with the local stack around it ([How the deployment files are tested](#how-the-deployment-files-are-tested)). It has not run on a production cluster, with an ingress, real node maintenance or your storage, so try it in a test namespace first.
 
+### The watchman's weekly report
+
+`storozhovyi` ("сторожовий", the watchman) is a second, small binary that reads the audit log and nothing else. It is the first stage of taking stock of how an organisation really uses its data before rules are switched on: one report a week on what the log already holds.
+
+```
+storozhovyi report -db ostrog-audit.db                          the last seven days, as Markdown, to standard output
+storozhovyi report -postgres-dsn-env WATCH_DSN -out report.md   the log in PostgreSQL, the report in a file only its owner reads
+storozhovyi report -db ostrog-audit.db -to 2026-12-21 -days 14 -format json -top 50
+```
+
+The report has three parts:
+
+1. **Who reaches what.** Records by way (Trino through the gateway, an agent over MCP, an engine calling the catalog through the guard, the API and the web interface), and the busiest paths: actor, the person an agent acted for, way, object, how many were allowed and refused.
+2. **Refusals and ways around.** What was refused most often, callers the service could not tie to anyone it knows, objects for which the guard refused direct storage access, and refused actions on the service itself, such as an attempt to change the audit log.
+3. **What changed since the period before.** New actors, new objects, and actors whose refusals at least doubled (ten or more).
+
+What it does and does not do:
+
+- **It only reads.** The SQLite file is opened read-only; in PostgreSQL every query runs in a `READ ONLY` transaction. Give it a role of its own that holds `USAGE` on the schema and `SELECT` on `audit`, nothing else. It is not part of the service, and the service runs the same with or without it.
+- **It reads seven columns**: the record's number, time, actor, on-behalf-of, action, object and decision. Details, policies and request ids, where query texts, paths and reasons are, stay in the log.
+- **Reading the database directly is not on record.** `GET /v1/audit` writes an `audit.query` record for every read; a role that reads the table does not. Until the service has a reader role of its own, who holds this role is the control.
+- **The report names people and objects.** Treat it like the audit log: `-out` creates the file readable by its owner only. Names in it are the log's own text and are escaped, so a caller cannot shape the report through a name.
+- **Not in this stage**, and said so at the end of every report: refusals by group or department (a record names the actor only), who is behind a direct catalog call (the guard does not know the caller), objects without an owner or a data class, queues of change requests, and systems that do not go through Unity Catalog, Trino or MCP.
+
+To run it weekly, use your scheduler; for example with cron, every Monday at 06:00 UTC: `0 6 * * 1 WATCH_DSN=... storozhovyi report -postgres-dsn-env WATCH_DSN -out /var/lib/storozhovyi/$(date -u +\%F).md`. `make build` puts the binary in `bin/` beside `ostrog`. It has been run against the logs the tests write, in SQLite and in PostgreSQL, and not yet against the log of a real installation.
+
 ## Roadmap to production
 
 In place:
@@ -750,6 +776,7 @@ How sign-in works:
 | Path | What it holds |
 | --- | --- |
 | `cmd/ostrog/` | The binary |
+| `cmd/storozhovyi/`, `internal/storozhovyi/` | The watchman: a separate binary that reads the audit log and writes the weekly report |
 | `internal/` | One package per capability: `identity`, `grants`, `tags`, `policy`, `audit`, `authz`, `gateway`, `catalog`, `connectors`, `brain`, `mcpserver`, `api`, `metrics`, `config` |
 | `web/` | The web interface: TypeScript and React, built with Vite |
 | `internal/webui/` | Serves the built interface from the binary |
