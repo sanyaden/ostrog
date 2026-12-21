@@ -23,8 +23,9 @@ web: ## Build the web interface into internal/webui/dist (needs Node 22 or newer
 web-check: ## Type check, tests and licence check of the web interface
 	cd web && npm ci --no-audit --no-fund && npm run typecheck && npm test && npm run licenses
 
-build: ## Build the ostrog binary into bin/ (run "make web" first to include the interface)
+build: ## Build the ostrog and storozhovyi binaries into bin/ (run "make web" first to include the interface)
 	CGO_ENABLED=0 go build -trimpath -o bin/ostrog ./cmd/ostrog
+	CGO_ENABLED=0 go build -trimpath -o bin/storozhovyi ./cmd/storozhovyi
 
 test: ## Unit tests with the race detector
 	go test -race -count=1 ./...
