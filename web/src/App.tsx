@@ -13,6 +13,7 @@ import { OperationsPage } from "./Operations";
 import { ObjectPageView } from "./ObjectPage";
 import { type Key, type Lang, initialLang, saveLang, translate } from "./i18n";
 import { Logo } from "./Logo";
+import { Icon, type IconName } from "./Icon";
 
 export const BASE = "/ui/";
 
@@ -58,29 +59,37 @@ function StatePage({ t }: { t: T }) {
           {t("state.refresh")}
         </button>
       </div>
-      {loading && <p role="status">{t("state.loading")}</p>}
+      {loading && (
+        <p role="status" className="loading">
+          {t("state.loading")}
+        </p>
+      )}
       {error && <ErrorBox error={error} t={t} />}
       {state && !loading && (
-        <dl className="facts">
-          <dt>{t("state.live")}</dt>
-          <dd className={state.ready ? "ok" : "warn"}>{state.ready ? t("state.ready") : t("state.notReady")}</dd>
+        <dl className="stats">
+          <div className="stat">
+            <dt>{t("state.live")}</dt>
+            <dd>
+              <span className={state.ready ? "badge ok" : "badge warn"}>{state.ready ? t("state.ready") : t("state.notReady")}</span>
+            </dd>
+          </div>
           {state.policies !== undefined && (
-            <>
+            <div className="stat">
               <dt>{t("state.policies")}</dt>
               <dd>{state.policies}</dd>
-            </>
+            </div>
           )}
           {state.objects !== undefined && (
-            <>
+            <div className="stat">
               <dt>{t("state.objects")}</dt>
               <dd>{state.objects}</dd>
-            </>
+            </div>
           )}
           {state.audit !== undefined && (
-            <>
+            <div className="stat">
               <dt>{t("state.audit")}</dt>
               <dd>{state.audit}</dd>
-            </>
+            </div>
           )}
         </dl>
       )}
@@ -107,6 +116,12 @@ function RefusedPage({ t }: { t: T }) {
   );
 }
 
+/** The letter shown in the round mark beside the name: the first one after a prefix such as "user:". */
+export function initial(user: string): string {
+  const name = user.includes(":") ? user.slice(user.indexOf(":") + 1) : user;
+  return (Array.from(name.trim())[0] ?? "?").toUpperCase();
+}
+
 type SessionState = { ses: Session | null; failed: boolean; reload: () => void };
 
 /** Who is signed in, with the way in or out. Nothing is shown when sign-in is not offered. */
@@ -117,7 +132,7 @@ function Account({ state, t }: { state: SessionState; t: T }) {
   if (!ses || !ses.signIn) return null;
   if (!ses.user || !ses.csrf) {
     return (
-      <a className="account-action" href={signInAddress(window.location.pathname + window.location.search)}>
+      <a className="button primary" href={signInAddress(window.location.pathname + window.location.search)}>
         {t("session.signIn")}
       </a>
     );
@@ -126,8 +141,13 @@ function Account({ state, t }: { state: SessionState; t: T }) {
   const groups = ses.groups.length ? t("session.groups", { groups: ses.groups.join(", ") }) : t("session.noGroups");
   return (
     <span className="account">
-      <span className="account-who">{ses.user}</span>
-      <span className="account-groups">{groups}</span>
+      <span className="avatar" aria-hidden="true">
+        {initial(ses.user)}
+      </span>
+      <span className="account-id">
+        <span className="account-who">{ses.user}</span>
+        <span className="account-groups">{groups}</span>
+      </span>
       <button
         type="button"
         onClick={() => {
@@ -208,138 +228,130 @@ export function App() {
     setPath(to);
   };
 
+  const link = (to: string, label: Key, icon: IconName) => (
+    <a href={BASE + to} aria-current={path === to ? "page" : undefined} onClick={(e) => go(e, to)}>
+      <Icon name={icon} />
+      <span>{t(label)}</span>
+    </a>
+  );
+
   return (
     <div className="shell">
-      <header className="top">
+      <aside className="side">
         <a className="wordmark" href={BASE} onClick={(e) => go(e, "")}>
           <Logo />
           <span>Ostrog</span>
         </a>
         {signedIn && (
           <nav aria-label={t("nav.label")}>
-            <a href={BASE + CATALOG} aria-current={path === CATALOG ? "page" : undefined} onClick={(e) => go(e, CATALOG)}>
-              {t("nav.catalog")}
-            </a>
-            <a href={BASE + DESCRIPTIONS} aria-current={path === DESCRIPTIONS ? "page" : undefined} onClick={(e) => go(e, DESCRIPTIONS)}>
-              {t("nav.descriptions")}
-            </a>
-            {uploads && (
-              <a href={BASE + UPLOAD} aria-current={path === UPLOAD ? "page" : undefined} onClick={(e) => go(e, UPLOAD)}>
-                {t("nav.upload")}
-              </a>
-            )}
-            {uploads && (
-              <a href={BASE + DELETED} aria-current={path === DELETED ? "page" : undefined} onClick={(e) => go(e, DELETED)}>
-                {t("nav.deleted")}
-              </a>
-            )}
-            <a href={BASE + EXPLAIN} aria-current={path === EXPLAIN ? "page" : undefined} onClick={(e) => go(e, EXPLAIN)}>
-              {t("nav.explain")}
-            </a>
-            {ses?.security && (
-              <a href={BASE + REVIEWS} aria-current={path === REVIEWS ? "page" : undefined} onClick={(e) => go(e, REVIEWS)}>
-                {t("nav.reviews")}
-              </a>
-            )}
-            {ses?.security && (
-              <a href={BASE + AUDIT} aria-current={path === AUDIT ? "page" : undefined} onClick={(e) => go(e, AUDIT)}>
-                {t("nav.audit")}
-              </a>
-            )}
-            {(ses?.operator || ses?.security) && (
-              <a href={BASE + OPS} aria-current={path === OPS ? "page" : undefined} onClick={(e) => go(e, OPS)}>
-                {t("nav.ops")}
-              </a>
-            )}
-            <a href={BASE} aria-current={path === "" ? "page" : undefined} onClick={(e) => go(e, "")}>
-              {t("nav.state")}
-            </a>
+            <div className="nav-group">
+              <span className="nav-title">{t("nav.group.data")}</span>
+              {link(CATALOG, "nav.catalog", "catalog")}
+              {link(DESCRIPTIONS, "nav.descriptions", "descriptions")}
+              {uploads && link(UPLOAD, "nav.upload", "upload")}
+              {uploads && link(DELETED, "nav.deleted", "deleted")}
+            </div>
+            <div className="nav-group">
+              <span className="nav-title">{t("nav.group.governance")}</span>
+              {link(EXPLAIN, "nav.explain", "access")}
+              {ses?.security && link(REVIEWS, "nav.reviews", "reviews")}
+              {ses?.security && link(AUDIT, "nav.audit", "audit")}
+            </div>
+            <div className="nav-group">
+              <span className="nav-title">{t("nav.group.system")}</span>
+              {(ses?.operator || ses?.security) && link(OPS, "nav.ops", "operations")}
+              {link("", "nav.state", "state")}
+            </div>
           </nav>
         )}
-        <Account state={{ ses, failed: sesFailed, reload: loadSession }} t={t} />
-        <label>
-          <span className="visually-hidden">{t("lang.label")}</span>
-          <select value={lang} onChange={(e) => setLang(e.target.value === "en" ? "en" : "uk")}>
-            <option value="uk">Українська</option>
-            <option value="en">English</option>
-          </select>
-        </label>
-      </header>
-      <main className="main">
-        {path === "" ? (
-          <StatePage t={t} />
-        ) : path === REFUSED ? (
-          <RefusedPage t={t} />
-        ) : path === CATALOG && signedIn ? (
-          <CatalogPageView
-            t={t}
-            onError={(error) => <ErrorBox error={error} t={t} />}
-            objectAddress={(name) => BASE + CATALOG + "/" + encodeURIComponent(name)}
-            onOpen={(e, name) => go(e, CATALOG + "/" + encodeURIComponent(name))}
-          />
-        ) : objectName !== null && signedIn && ses?.csrf ? (
-          <ObjectPageView
-            name={objectName}
-            csrf={ses.csrf}
-            lang={lang}
-            t={t}
-            back={BASE + CATALOG}
-            onBack={(e) => go(e, CATALOG)}
-            onError={(error) => <ErrorBox error={error} t={t} />}
-          />
-        ) : path === DESCRIPTIONS && signedIn && ses?.csrf ? (
-          <DescriptionsPage csrf={ses.csrf} t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
-        ) : path === UPLOAD && signedIn && ses?.csrf ? (
-          <UploadPage
-            csrf={ses.csrf}
-            t={t}
-            objectAddress={(name) => BASE + CATALOG + "/" + encodeURIComponent(name)}
-            onOpen={(e, name) => go(e, CATALOG + "/" + encodeURIComponent(name))}
-            onError={(error) => <ErrorBox error={error} t={t} />}
-          />
-        ) : path === DELETED && signedIn && ses?.csrf ? (
-          <DeletedPage
-            csrf={ses.csrf}
-            lang={lang}
-            t={t}
-            objectAddress={(name) => BASE + CATALOG + "/" + encodeURIComponent(name)}
-            onOpen={(e, name) => go(e, CATALOG + "/" + encodeURIComponent(name))}
-            onError={(error) => <ErrorBox error={error} t={t} />}
-          />
-        ) : path === REVIEWS && signedIn && ses?.csrf ? (
-          <ReviewsPage
-            csrf={ses.csrf}
-            lang={lang}
-            t={t}
-            objectAddress={(name) => BASE + CATALOG + "/" + encodeURIComponent(name)}
-            onOpen={(e, name) => go(e, CATALOG + "/" + encodeURIComponent(name))}
-            onError={(error) => <ErrorBox error={error} t={t} />}
-          />
-        ) : path === EXPLAIN && signedIn && ses?.csrf && ses.user ? (
-          <ExplainPage csrf={ses.csrf} me={ses.user} t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
-        ) : path === AUDIT && signedIn ? (
-          <AuditPage lang={lang} t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
-        ) : path === OPS && signedIn && ses?.csrf ? (
-          <OperationsPage csrf={ses.csrf} operator={ses.operator} t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
-        ) : (path === CATALOG || path === DESCRIPTIONS || path === UPLOAD || path === DELETED || path === REVIEWS || path === EXPLAIN || path === AUDIT || path === OPS || objectName !== null) && ses?.signIn ? (
-          <section aria-labelledby="page-title">
-            <h1 id="page-title">{t(path === DESCRIPTIONS ? "desc.title" : path === UPLOAD ? "upload.title" : path === DELETED ? "deleted.title" : path === REVIEWS ? "reviews.title" : path === EXPLAIN ? "explain.title" : path === AUDIT ? "audit.title" : path === OPS ? "ops.title" : "catalog.title")}</h1>
-            <p>{t(path === DESCRIPTIONS ? "desc.signIn" : path === UPLOAD ? "upload.signIn" : path === DELETED ? "deleted.signIn" : path === REVIEWS ? "reviews.signIn" : path === EXPLAIN ? "explain.signIn" : path === AUDIT ? "audit.signIn" : path === OPS ? "ops.signIn" : "catalog.signIn")}</p>
-            <p>
-              <a href={signInAddress(BASE + path)}>{t("session.signIn")}</a>
-            </p>
-          </section>
-        ) : (
-          <section aria-labelledby="page-title">
-            <h1 id="page-title">{t("notfound.title")}</h1>
-            <p>
-              <a href={BASE} onClick={(e) => go(e, "")}>
-                {t("notfound.back")}
-              </a>
-            </p>
-          </section>
-        )}
-      </main>
+      </aside>
+      <div className="body">
+        <header className="top">
+          <Account state={{ ses, failed: sesFailed, reload: loadSession }} t={t} />
+          <label>
+            <span className="visually-hidden">{t("lang.label")}</span>
+            <select value={lang} onChange={(e) => setLang(e.target.value === "en" ? "en" : "uk")}>
+              <option value="uk">Українська</option>
+              <option value="en">English</option>
+            </select>
+          </label>
+        </header>
+        <main className="main">
+          {path === "" ? (
+            <StatePage t={t} />
+          ) : path === REFUSED ? (
+            <RefusedPage t={t} />
+          ) : path === CATALOG && signedIn ? (
+            <CatalogPageView
+              t={t}
+              onError={(error) => <ErrorBox error={error} t={t} />}
+              objectAddress={(name) => BASE + CATALOG + "/" + encodeURIComponent(name)}
+              onOpen={(e, name) => go(e, CATALOG + "/" + encodeURIComponent(name))}
+            />
+          ) : objectName !== null && signedIn && ses?.csrf ? (
+            <ObjectPageView
+              name={objectName}
+              csrf={ses.csrf}
+              lang={lang}
+              t={t}
+              back={BASE + CATALOG}
+              onBack={(e) => go(e, CATALOG)}
+              onError={(error) => <ErrorBox error={error} t={t} />}
+            />
+          ) : path === DESCRIPTIONS && signedIn && ses?.csrf ? (
+            <DescriptionsPage csrf={ses.csrf} t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
+          ) : path === UPLOAD && signedIn && ses?.csrf ? (
+            <UploadPage
+              csrf={ses.csrf}
+              t={t}
+              objectAddress={(name) => BASE + CATALOG + "/" + encodeURIComponent(name)}
+              onOpen={(e, name) => go(e, CATALOG + "/" + encodeURIComponent(name))}
+              onError={(error) => <ErrorBox error={error} t={t} />}
+            />
+          ) : path === DELETED && signedIn && ses?.csrf ? (
+            <DeletedPage
+              csrf={ses.csrf}
+              lang={lang}
+              t={t}
+              objectAddress={(name) => BASE + CATALOG + "/" + encodeURIComponent(name)}
+              onOpen={(e, name) => go(e, CATALOG + "/" + encodeURIComponent(name))}
+              onError={(error) => <ErrorBox error={error} t={t} />}
+            />
+          ) : path === REVIEWS && signedIn && ses?.csrf ? (
+            <ReviewsPage
+              csrf={ses.csrf}
+              lang={lang}
+              t={t}
+              objectAddress={(name) => BASE + CATALOG + "/" + encodeURIComponent(name)}
+              onOpen={(e, name) => go(e, CATALOG + "/" + encodeURIComponent(name))}
+              onError={(error) => <ErrorBox error={error} t={t} />}
+            />
+          ) : path === EXPLAIN && signedIn && ses?.csrf && ses.user ? (
+            <ExplainPage csrf={ses.csrf} me={ses.user} t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
+          ) : path === AUDIT && signedIn ? (
+            <AuditPage lang={lang} t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
+          ) : path === OPS && signedIn && ses?.csrf ? (
+            <OperationsPage csrf={ses.csrf} operator={ses.operator} t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
+          ) : (path === CATALOG || path === DESCRIPTIONS || path === UPLOAD || path === DELETED || path === REVIEWS || path === EXPLAIN || path === AUDIT || path === OPS || objectName !== null) && ses?.signIn ? (
+            <section aria-labelledby="page-title">
+              <h1 id="page-title">{t(path === DESCRIPTIONS ? "desc.title" : path === UPLOAD ? "upload.title" : path === DELETED ? "deleted.title" : path === REVIEWS ? "reviews.title" : path === EXPLAIN ? "explain.title" : path === AUDIT ? "audit.title" : path === OPS ? "ops.title" : "catalog.title")}</h1>
+              <p>{t(path === DESCRIPTIONS ? "desc.signIn" : path === UPLOAD ? "upload.signIn" : path === DELETED ? "deleted.signIn" : path === REVIEWS ? "reviews.signIn" : path === EXPLAIN ? "explain.signIn" : path === AUDIT ? "audit.signIn" : path === OPS ? "ops.signIn" : "catalog.signIn")}</p>
+              <p>
+                <a href={signInAddress(BASE + path)}>{t("session.signIn")}</a>
+              </p>
+            </section>
+          ) : (
+            <section aria-labelledby="page-title">
+              <h1 id="page-title">{t("notfound.title")}</h1>
+              <p>
+                <a href={BASE} onClick={(e) => go(e, "")}>
+                  {t("notfound.back")}
+                </a>
+              </p>
+            </section>
+          )}
+        </main>
+      </div>
     </div>
   );
 }

@@ -49,7 +49,11 @@ export function UploadPage({ csrf, t, objectAddress, onOpen, onError }: { csrf: 
   return (
     <section aria-labelledby="page-title">
       <h1 id="page-title">{t("upload.title")}</h1>
-      {config === null && !error && <p role="status">{t("upload.loading")}</p>}
+      {config === null && !error && (
+        <p role="status" className="loading">
+          {t("upload.loading")}
+        </p>
+      )}
       {config && !config.enabled && <p>{t("upload.off")}</p>}
       {config?.enabled && (
         <>
