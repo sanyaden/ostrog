@@ -704,6 +704,7 @@ func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
 			return nil, err
 		}
 		rt.Uploads.MaxBytes, rt.Uploads.Extensions, rt.Uploads.Grace = c.Uploads.MaxBytes, c.Uploads.Extensions, time.Duration(c.Uploads.Grace)
+		rt.Requests.Files = rt.Uploads
 		if err := rt.Uploads.Load(ctx); err != nil {
 			// A stored file that no longer fits the configuration stays closed; the
 			// service still starts.

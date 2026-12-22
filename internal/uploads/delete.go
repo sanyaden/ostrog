@@ -25,7 +25,58 @@ type Deleted struct {
 var (
 	ErrNotYours = errors.New("only the file's owner or a holder of MANAGE may do this")
 	ErrGone     = errors.New("the file can no longer be restored")
+	// ErrNeedsSecurity refuses a deletion that has to be approved by security first.
+	ErrNeedsSecurity = errors.New("deleting a file of this data class waits for approval by security")
 )
+
+// Protected reports whether deleting a file of this class has to be approved by
+// security: the two highest classes of the ladder, never its lowest.
+func (s *Service) Protected(class string) bool {
+	ladder := s.Authz.Objects.Classes()
+	rank := ladder.Rank(class)
+	return rank > 0 && rank >= len(ladder)-2
+}
+
+// classOf returns the file's class now, which may differ from the one it was uploaded with.
+func (s *Service) classOf(object, uploaded string) string {
+	if res, ok := s.Authz.Objects.Get(object); ok {
+		return res.DataClass
+	}
+	return uploaded
+}
+
+// NeedsSecurity reports whether p, who may delete the file, has to wait for security:
+// the file's class is protected and p is not in the security group. It fails when p
+// cannot see the file or may not delete it.
+func (s *Service) NeedsSecurity(ctx context.Context, p model.Principal, object string) (bool, error) {
+	f, err := s.Get(ctx, p, object)
+	if err != nil {
+		return false, err
+	}
+	if !s.mayDelete(p, object, f.Owner) {
+		if err := s.record(ctx, "upload.delete_refused", p, object, "deny", "neither the owner nor a holder of MANAGE"); err != nil {
+			return false, err
+		}
+		return false, ErrNotYours
+	}
+	return s.Protected(s.classOf(object, f.class)) && !p.InGroup(s.Authz.Objects.SecurityGroup()), nil
+}
+
+// Stored reports whether the file exists and is not deleted.
+func (s *Service) Stored(ctx context.Context, object string) bool {
+	var n int
+	err := s.db.QueryRowContext(ctx, s.q(`SELECT count(*) FROM uploads WHERE object = ? AND deleted = ''`), object).Scan(&n)
+	return err == nil && n == 1
+}
+
+// DeleteApproved deletes a file after a member of the security group approved the
+// requester's ask. The record names both; the requester is kept as the one who deleted.
+func (s *Service) DeleteApproved(ctx context.Context, approver model.Principal, requester, note, object string) (time.Time, error) {
+	if approver.Kind != model.KindUser || approver.OnBehalfOf != nil || !approver.InGroup(s.Authz.Objects.SecurityGroup()) {
+		return time.Time{}, ErrNotYours
+	}
+	return s.remove(ctx, approver, requester, "approved by security for "+requester+", "+note, object)
+}
 
 func (s *Service) grace() time.Duration {
 	if s.Grace > 0 {
@@ -49,6 +100,8 @@ func (s *Service) MayDelete(ctx context.Context, p model.Principal, object strin
 }
 
 // Delete closes an uploaded file at once: it leaves the catalog and nobody can read it.
+// A file of a protected class is deleted this way only by a person in the security
+// group; anyone else gets ErrNeedsSecurity and asks through a request.
 // Its bytes are kept until the grace period ends, and until then it can be restored.
 // The deletion is on record before it happens; when the record cannot be written,
 // nothing is deleted. It returns when the file will be removed for good.
@@ -63,13 +116,28 @@ func (s *Service) Delete(ctx context.Context, p model.Principal, object string) 
 		}
 		return time.Time{}, ErrNotYours
 	}
+	if s.Protected(s.classOf(object, f.class)) && !p.InGroup(s.Authz.Objects.SecurityGroup()) {
+		if err := s.record(ctx, "upload.delete_refused", p, object, "deny", "a file of this class is deleted after approval by security"); err != nil {
+			return time.Time{}, err
+		}
+		return time.Time{}, ErrNeedsSecurity
+	}
+	return s.remove(ctx, p, p.Ref(), "", object)
+}
+
+// remove closes the file: by is who is on record for it, deletedBy who asked.
+func (s *Service) remove(ctx context.Context, by model.Principal, deletedBy, note, object string) (time.Time, error) {
 	now := s.now().UTC()
 	until := now.Add(s.grace())
-	if err := s.record(ctx, "upload.delete", p, object, "allow", "can be restored until "+until.Format(time.RFC3339)); err != nil {
+	detail := "can be restored until " + until.Format(time.RFC3339)
+	if note != "" {
+		detail = note + "; " + detail
+	}
+	if err := s.record(ctx, "upload.delete", by, object, "allow", detail); err != nil {
 		return time.Time{}, err
 	}
 	res, err := s.db.ExecContext(ctx, s.q(`UPDATE uploads SET deleted = ?, deleted_by = ?, purge_after = ? WHERE object = ? AND deleted = ''`),
-		now.Format(tsLayout), p.Ref(), until.Format(tsLayout), object)
+		now.Format(tsLayout), deletedBy, until.Format(tsLayout), object)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("uploads: %w", err)
 	}

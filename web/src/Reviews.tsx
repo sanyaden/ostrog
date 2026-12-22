@@ -96,7 +96,7 @@ export function ReviewsPage({ csrf, lang, t, objectAddress, onOpen, onError }: {
                     </a>
                   </td>
                   <td>
-                    {fieldName(r.field, t)}: {shown(r.current)} → {shown(r.value)}
+                    {r.field === "file_delete" ? fieldName(r.field, t) : `${fieldName(r.field, t)}: ${shown(r.current)} → ${shown(r.value)}`}
                     {moved && <p className="warn">{t("requests.moved", { current: shown(r.current) })}</p>}
                     {r.reason && <p>{r.reason}</p>}
                   </td>

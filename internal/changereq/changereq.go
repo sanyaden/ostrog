@@ -40,7 +40,7 @@ const (
 type Request struct {
 	ID     int64  `json:"id"`
 	Object string `json:"object"`
-	Field  string `json:"field"` // "description", "tag:<key>" or "data_class"
+	Field  string `json:"field"` // "description", "tag:<key>", "column:<name>", "data_class" or "file_delete"
 	// Value is the proposed value; nil proposes to remove the field's value.
 	Value *string `json:"value,omitempty"`
 	// Base is the field's value when the request was filed. An approval is refused
@@ -94,6 +94,9 @@ type Service struct {
 	Rules *changerules.Store
 	// Record writes an audit record.
 	Record func(action, actor, object, decision, detail string)
+
+	// Files deletes uploaded files. Without it no deletion can be asked for here.
+	Files Files
 
 	db       *sql.DB
 	postgres bool
@@ -495,9 +498,19 @@ func actionOf(field string) string {
 	return changerules.ActionTag
 }
 
-// Decide answers what the rules in force say about one kind of change to res by p.
+// Decide answers what the rules in force say about one kind of change to res by p. A
+// change that only security decides (a class, a governed tag) is made alone and at once
+// by a person in the security group; from anyone else it waits for security, and nobody
+// approves their own.
 func (s *Service) Decide(p model.Principal, res model.Resource, action string) changerules.Decision {
-	return s.rules().For(p, s.ownerOf(res.Name) == p.Ref(), res, action)
+	d := s.rules().For(p, s.ownerOf(res.Name) == p.Ref(), res, action)
+	if changerules.Floored(action) && d.Outcome == changerules.Wait {
+		if s.reviewer(p) {
+			return changerules.Decision{Outcome: changerules.Apply, Rule: d.Rule}
+		}
+		d.Approver, d.SelfApproval = changerules.ApproverSecurity, false
+	}
+	return d
 }
 
 func (s *Service) assignee(object, approver string) string {
@@ -525,7 +538,11 @@ func (s *Service) Approve(ctx context.Context, p model.Principal, id int64) (Req
 	if r.Approver == changerules.ApproverOwner {
 		// An approval by the owner role is that person's change: the rules that would
 		// refuse it, or send it to security, do the same to the request.
-		switch d := s.Decide(p, res, actionOf(r.Field)); {
+		action := actionOf(r.Field)
+		if r.Field == tags.FieldClass && r.Value != nil && !s.Authz.Objects.Raises(r.Object, *r.Value) {
+			action = changerules.ActionClassLower
+		}
+		switch d := s.Decide(p, res, action); {
 		case d.Outcome == changerules.Refuse:
 			s.record("request.approve_refused", p, r.Object, "deny", note+": rule "+d.Rule)
 			return r, fmt.Errorf("%w (rule %s)", ErrRefused, d.Rule)
@@ -544,10 +561,12 @@ func (s *Service) Approve(ctx context.Context, p model.Principal, id int64) (Req
 	var comment *string
 	var newTags map[string]string
 	switch r.Field {
+	case FieldDelete:
+		if s.Files == nil || !s.Files.Stored(ctx, r.Object) {
+			return r, ErrStale // the file is gone already
+		}
 	case tags.FieldClass:
-		// The owner role approves only a raise; a lowering is decided by security. The
-		// base check above keeps the request what it was when it was filed.
-		if r.Value == nil || (!s.Authz.Objects.Raises(r.Object, *r.Value) && r.Approver != changerules.ApproverSecurity) {
+		if r.Value == nil {
 			return r, ErrStale
 		}
 	case tags.FieldDescription:
@@ -575,6 +594,8 @@ func (s *Service) Approve(ctx context.Context, p model.Principal, id int64) (Req
 		return r, err
 	}
 	switch {
+	case r.Field == FieldDelete:
+		_, err = s.Files.DeleteApproved(ctx, p, r.Requester, note, r.Object)
 	case r.Field == tags.FieldClass:
 		_, err = s.Authz.Objects.SetClassNoted(p, r.Requester, note, r.Object, *r.Value)
 	case strings.HasPrefix(r.Field, tags.FieldColumnPrefix):

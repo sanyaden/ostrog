@@ -125,7 +125,8 @@ func TestHTTPDelegatedTokenIsScopedAndRecordsTheRun(t *testing.T) {
 	_, _ = callTool(t, cs4, ToolSearch, map[string]any{"query": ""})
 	recs, _ = log.Query(ctx, audit.Filter{Action: "mcp.search_assets"})
 	for _, r := range recs {
-		if strings.Contains(runOf(t, r), "bad") || strings.Contains(r.RequestID, "bad") {
+		// The whole invalid id is looked for: a random request id is hex and may hold "bad".
+		if strings.Contains(runOf(t, r), "bad run") || strings.Contains(r.RequestID, "bad run") {
 			t.Fatalf("an invalid run id must be dropped: %+v", r)
 		}
 	}

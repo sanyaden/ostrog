@@ -77,14 +77,22 @@ function ClassChange({ page, csrf, t, outcome, setOutcome, onDone, onError }: { 
 }
 
 /** Deleting an uploaded file takes two presses: the second one says what will happen. */
-function DeleteFile({ name, csrf, lang, t, onDeleted, onRefused, onError }: { name: string; csrf: string; lang: string; t: T; onDeleted: (until: string) => void; onRefused: () => void; onError: (e: ApiError) => void }) {
+function DeleteFile({ name, csrf, lang, t, waits, onDeleted, onWaiting, onRefused, onError }: { name: string; csrf: string; lang: string; t: T; waits: boolean; onDeleted: (until: string) => void; onWaiting: () => void; onRefused: () => void; onError: (e: ApiError) => void }) {
   const [asked, setAsked] = useState(false);
   const [busy, setBusy] = useState(false);
   const [refused, setRefused] = useState(false);
+  const [waiting, setWaiting] = useState(false);
   const confirm = () => {
     setBusy(true);
     deleteFile(csrf, name)
-      .then((until) => onDeleted(Number.isNaN(Date.parse(until)) ? until : new Date(until).toLocaleString(lang)))
+      .then((until) => {
+        if (until === null) {
+          // The file stays: the deletion went to security as a request.
+          setWaiting(true);
+          setAsked(false);
+          onWaiting();
+        } else onDeleted(Number.isNaN(Date.parse(until)) ? until : new Date(until).toLocaleString(lang));
+      })
       .catch((e: unknown) => {
         const error = e instanceof ApiError ? e : new ApiError(null);
         if (error.status === 403 || error.status === 404) {
@@ -103,10 +111,10 @@ function DeleteFile({ name, csrf, lang, t, onDeleted, onRefused, onError }: { na
         </button>
       ) : (
         <div className="confirm">
-          <p>{t("file.deleteAsk")}</p>
+          <p>{t(waits ? "file.deleteAskWaits" : "file.deleteAsk")}</p>
           <div className="actions">
             <button type="button" className="danger solid" disabled={busy} onClick={confirm}>
-              {t("file.deleteConfirm")}
+              {t(waits ? "file.deleteConfirmWaits" : "file.deleteConfirm")}
             </button>
             <button type="button" disabled={busy} onClick={() => setAsked(false)}>
               {t("file.deleteCancel")}
@@ -115,6 +123,7 @@ function DeleteFile({ name, csrf, lang, t, onDeleted, onRefused, onError }: { na
         </div>
       )}
       {refused && <p role="alert">{t("file.deleteRefused")}</p>}
+      {waiting && <p role="status">{t("file.deleteWaiting")}</p>}
     </div>
   );
 }
@@ -254,7 +263,17 @@ export function ObjectPageView({ name, csrf, lang, t, back, onBack, onError }: {
                       <p className="hint">{t("file.noDownload")}</p>
                     )}
                     {page.actions.some((a) => a.action === "delete" && a.allowed) && (
-                      <DeleteFile name={page.name} csrf={csrf} lang={lang} t={t} onDeleted={setDeletedUntil} onRefused={load} onError={setError} />
+                      <DeleteFile
+                        name={page.name}
+                        csrf={csrf}
+                        lang={lang}
+                        t={t}
+                        waits={page.actions.some((a) => a.action === "delete" && a.outcome === "wait")}
+                        onDeleted={setDeletedUntil}
+                        onWaiting={() => setSaves((n) => n + 1)}
+                        onRefused={load}
+                        onError={setError}
+                      />
                     )}
                   </section>
                 )}

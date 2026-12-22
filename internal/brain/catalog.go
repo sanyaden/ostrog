@@ -304,10 +304,19 @@ func (s *Service) Object(ctx context.Context, c Caller, name string) (ObjectPage
 	allowed, reason := s.Authz.MayChangeClass(c.Principal, res.Name)
 	edit, why := s.Authz.MayEdit(c.Principal, res.Name)
 	// What the rules do with a change this person is allowed to make. For a class it is
-	// the answer for a raise: lowering always waits for security.
+	// the answer for a raise. A change of class or of a tag waits for security, except
+	// from a person in the security group, who makes it at once.
+	p := c.Principal
+	security := p.Kind == model.KindUser && p.OnBehalfOf == nil && p.InGroup(s.Authz.Objects.SecurityGroup())
 	ruled := func(a Action, kind string) Action {
 		if a.Allowed && s.Rules != nil {
 			d := s.Rules.For(c.Principal, page.Owner == c.Principal.Ref(), res, kind)
+			if changerules.Floored(kind) && d.Outcome == changerules.Wait {
+				d.Approver = changerules.ApproverSecurity
+				if security {
+					d.Outcome, d.Approver = changerules.Apply, ""
+				}
+			}
 			a.Outcome, a.Approver = d.Outcome, d.Approver
 		}
 		return a

@@ -152,8 +152,8 @@ func (s *Service) Edit(ctx context.Context, p model.Principal, object string, co
 }
 
 // SetClass changes an object's data class on behalf of p, who must hold MODIFY on it.
-// Lowering waits for security whatever the rules say, unless they refuse it;
-// for a raise the rules decide whether it applies at once or waits.
+// Up or down, the change waits for security unless the rules refuse it; a person in
+// the security group makes it alone and at once.
 func (s *Service) SetClass(ctx context.Context, p model.Principal, object, class string) (Saved, error) {
 	if ok, _ := s.Authz.MayChangeClass(p, object); !ok {
 		return Saved{}, authz.ErrForbidden
@@ -165,29 +165,15 @@ func (s *Service) SetClass(ctx context.Context, p model.Principal, object, class
 	if class == res.DataClass {
 		return Saved{}, nil
 	}
+	action := changerules.ActionClassRaise
 	if !s.Authz.Objects.Raises(object, class) {
-		d := s.Decide(p, res, changerules.ActionClassLower)
-		if d.Outcome == changerules.Refuse {
-			return Saved{}, s.refuse(p, object, "object.class_change_refused", tags.FieldClass, d.Rule)
-		}
-		if p.InGroup(s.Authz.Objects.SecurityGroup()) {
-			// One member of the security group lowers a class alone and at once.
-			_, err := s.Authz.Objects.SetClassNoted(p, "", "rule "+d.Rule, object, class)
-			return Saved{Changed: err == nil}, err
-		}
-		// Anyone else waits for security, whatever the rule names: the request is
-		// stored, so it survives a restart, and nobody decides their own.
-		d.Outcome, d.Approver, d.SelfApproval = changerules.Wait, changerules.ApproverSecurity, false
-		r, err := s.wait(ctx, p, res, tags.FieldClass, &class, d)
-		if err != nil {
-			return Saved{}, err
-		}
-		return Saved{Waiting: []Request{r}}, nil
+		action = changerules.ActionClassLower
 	}
-	switch d := s.Decide(p, res, changerules.ActionClassRaise); d.Outcome {
+	switch d := s.Decide(p, res, action); d.Outcome {
 	case changerules.Refuse:
 		return Saved{}, s.refuse(p, object, "object.class_change_refused", tags.FieldClass, d.Rule)
 	case changerules.Wait:
+		// The request is stored, so it survives a restart.
 		r, err := s.wait(ctx, p, res, tags.FieldClass, &class, d)
 		if err != nil {
 			return Saved{}, err
