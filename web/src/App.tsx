@@ -331,7 +331,7 @@ export function App() {
           ) : path === AUDIT && signedIn ? (
             <AuditPage lang={lang} t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
           ) : path === OPS && signedIn && ses?.csrf ? (
-            <OperationsPage csrf={ses.csrf} operator={ses.operator} t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
+            <OperationsPage csrf={ses.csrf} operator={ses.operator} lang={lang} t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
           ) : (path === CATALOG || path === DESCRIPTIONS || path === UPLOAD || path === DELETED || path === REVIEWS || path === EXPLAIN || path === AUDIT || path === OPS || objectName !== null) && ses?.signIn ? (
             <section aria-labelledby="page-title">
               <h1 id="page-title">{t(path === DESCRIPTIONS ? "desc.title" : path === UPLOAD ? "upload.title" : path === DELETED ? "deleted.title" : path === REVIEWS ? "reviews.title" : path === EXPLAIN ? "explain.title" : path === AUDIT ? "audit.title" : path === OPS ? "ops.title" : "catalog.title")}</h1>

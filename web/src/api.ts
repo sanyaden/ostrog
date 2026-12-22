@@ -749,6 +749,69 @@ export async function operatorAction(csrf: string, action: OperatorAction): Prom
   return { done: res.status === 200, error: str(b.error), active: str(b.active), facts };
 }
 
+/** How long a deleted file can be restored, and where that period comes from. */
+export interface RestorePeriod {
+  seconds: number;
+  source: "setting" | "configuration" | "default";
+  /** The stored setting in days; null when there is none. */
+  settingDays: number | null;
+  /** The period of the configuration file in seconds; 0 when it sets none. */
+  configuredSeconds: number;
+  minDays: number;
+  maxDays: number;
+  changed: string;
+  changedBy: string;
+}
+
+const RESTORE_PERIOD = "/v1/settings/uploads";
+
+function asRestorePeriod(b: Record<string, unknown>): RestorePeriod {
+  const num = (v: unknown, or: number) => (typeof v === "number" && Number.isFinite(v) ? v : or);
+  const source = b.source === "setting" || b.source === "configuration" ? b.source : "default";
+  return {
+    seconds: num(b.grace_seconds, 0),
+    source,
+    settingDays: typeof b.setting_days === "number" ? b.setting_days : null,
+    configuredSeconds: num(b.configured_seconds, 0),
+    minDays: num(b.min_days, 1),
+    maxDays: num(b.max_days, 365),
+    changed: str(b.changed),
+    changedBy: str(b.changed_by),
+  };
+}
+
+/** The restore period in force, for an operator; null when uploads are off. */
+export async function restorePeriod(): Promise<RestorePeriod | null> {
+  const { status, body } = await getJSON(RESTORE_PERIOD, [200, 404]);
+  return status === 200 && body && typeof body === "object" ? asRestorePeriod(body as Record<string, unknown>) : null;
+}
+
+async function changeRestorePeriod(method: "PUT" | "DELETE", csrf: string, body?: unknown): Promise<RestorePeriod> {
+  let res: Response;
+  try {
+    res = await fetch(RESTORE_PERIOD, {
+      method,
+      headers: { "Content-Type": "application/json", "X-Ostrog-CSRF": csrf },
+      credentials: "same-origin",
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw new ApiError(null);
+  }
+  if (res.status !== 200) throw new ApiError(res.status);
+  return asRestorePeriod(await answerBody(res));
+}
+
+/** Stores the restore period, in whole days. It applies to files deleted from now on. */
+export function setRestorePeriod(csrf: string, days: number): Promise<RestorePeriod> {
+  return changeRestorePeriod("PUT", csrf, { grace_days: days });
+}
+
+/** Removes the stored restore period: the configuration's value or the default applies again. */
+export function resetRestorePeriod(csrf: string): Promise<RestorePeriod> {
+  return changeRestorePeriod("DELETE", csrf);
+}
+
 /** Checks a policy file without applying it: its schema and its own tests. */
 export async function validatePolicies(csrf: string, source: string): Promise<{ valid: boolean; error: string; version: string; policies: number }> {
   let res: Response;
