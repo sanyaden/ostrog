@@ -68,8 +68,8 @@ func TestDeleteRestoreAndRemoval(t *testing.T) {
 	}
 	// Scenario: Owner deletes - reads are refused at once, it leaves the catalog, audited with the owner.
 	until, err := e.Delete(ctx, ann, prices)
-	if err != nil || !until.Equal(now.Add(DefaultGrace)) {
-		t.Fatalf("%v %v", until, err)
+	if err != nil || !until.Equal(now.Add(DefaultGrace)) || DefaultGrace != 30*24*time.Hour {
+		t.Fatalf("a deleted file can be restored for 30 days by default: %v %v", until, err)
 	}
 	if _, ok := e.reg.Get(prices); ok {
 		t.Fatal("a deleted file is not an object")
@@ -80,7 +80,7 @@ func TestDeleteRestoreAndRemoval(t *testing.T) {
 	if _, err := e.Delete(ctx, ann, prices); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleting twice: %v", err)
 	}
-	if last := e.records[len(e.records)-1]; !strings.HasPrefix(last, "upload.delete|user:ann|"+prices+"|allow|can be restored until 2026-03-08T12:00:00Z") {
+	if last := e.records[len(e.records)-1]; !strings.HasPrefix(last, "upload.delete|user:ann|"+prices+"|allow|can be restored until 2026-03-31T12:00:00Z") {
 		t.Fatal(last)
 	}
 	if e.files(t) != 1 {
@@ -113,7 +113,7 @@ func TestDeleteRestoreAndRemoval(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 	e.down = false
-	*now = now.Add(6 * 24 * time.Hour)
+	*now = now.Add(29 * 24 * time.Hour)
 	f, err := e.Restore(ctx, boss, prices)
 	if err != nil || f.Object != prices {
 		t.Fatalf("%+v %v", f, err)

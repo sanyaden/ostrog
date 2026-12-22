@@ -67,7 +67,7 @@ admin_token_env: OSTROG_ADMIN_TOKEN
 #   dir: /var/lib/ostrog/uploads          # the server's disk, or an S3-compatible store:
 #   s3: {endpoint: 'https://minio.example.com:9000', bucket: ostrog-uploads, access_key_env: OSTROG_S3_ACCESS_KEY, secret_key_env: OSTROG_S3_SECRET_KEY}
 #   max_bytes: 104857600
-#   grace: 168h           # how long a deleted file can be restored
+#   grace: 720h           # how long a deleted file can be restored; 30 days when left out
 # descriptions_import: {max_bytes: 1048576, max_rows: 5000}   # limits of a CSV of descriptions that a person imports
 gateway_only_class: confidential   # confidential and above: never readable through file credentials
 allow_path_credentials: false

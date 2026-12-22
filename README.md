@@ -484,7 +484,7 @@ uploads:
   dir: /var/lib/ostrog/uploads   # for store: disk; for ostrog alone, readable only by its user
   max_bytes: 104857600           # per file; 100 MiB when left out
   extensions: [csv, tsv, json, jsonl, parquet, txt, md, pdf]   # these when left out
-  grace: 168h                    # how long a deleted file can be restored; 7 days when left out
+  grace: 720h                    # how long a deleted file can be restored; 30 days when left out
 ```
 
 - **Who may add.** A person who holds CREATE_VOLUME on the schema. A refusal is recorded.
@@ -495,6 +495,7 @@ uploads:
 
 - **Deleting is soft first.** The file's owner, or a holder of MANAGE on it, deletes it. It leaves the catalog at once and nobody can read it, but the bytes are kept for the grace period, and during it the same people can restore it with the class, description and tags it had. When the grace period ends, a separate job removes the bytes for good. Each of the three steps is in the audit log before it happens; when the record cannot be written, nothing is deleted, restored or removed.
 - **A file of the two highest data classes is deleted after security approves.** The two highest classes of the ladder in `tags.yaml` are protected (never the lowest one, so a ladder of two classes protects one). When the owner or a holder of MANAGE deletes such a file, nothing is deleted: the answer is 202 with a request that waits in the review queue, and the file stays readable. A member of the security group other than the requester approves it, and the file is then deleted with the usual grace period, or rejects it with a reason. The class that counts is the one the file has when the deletion is asked for. Asking again while a request waits returns that request. A person who may delete the file and is in the security group deletes it at once; membership of the group alone gives no right to delete. The audit record of an approved deletion names the approver, the requester and the request.
+- **The grace period is 30 days unless `uploads.grace` says otherwise.** The date a file is removed for good is set when it is deleted, so a change of the period applies to later deletions only; a file deleted earlier keeps its date.
 - **A name is used once.** While a file is deleted, and after it is removed, its name is not given to another object: the history of the old object would mix with the new one's.
 
 With the `disk` store several processes need the same directory; with `s3` they share the bucket. The S3 store is tested on every pull request against an S3-compatible server that checks request signatures (Versity Gateway); MinIO, Ceph and AWS S3 speak the same protocol but are not part of the tests. Other kinds of storage (Azure Blob, Google Cloud Storage) are not supported. Engines do not read these files: Trino and the credential guard do not know them. Folders do not exist, so a deletion never covers more than one file, and rule files do not decide deletions.

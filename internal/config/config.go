@@ -157,7 +157,7 @@ type Config struct {
 		MaxBytes   int64    `yaml:"max_bytes"`  // default 100 MiB
 		Extensions []string `yaml:"extensions"` // default: csv, tsv, json, jsonl, parquet, txt, md, pdf
 		// Grace is how long a deleted file can be restored before it is removed for good.
-		Grace Duration `yaml:"grace"` // default 168h
+		Grace Duration `yaml:"grace"` // default 720h (30 days)
 	} `yaml:"uploads"`
 
 	// DescriptionsImport limits a CSV of descriptions that a person imports.

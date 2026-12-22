@@ -10,8 +10,10 @@ import (
 	"github.com/sanyaden/ostrog/internal/model"
 )
 
-// DefaultGrace is how long a deleted file can be restored when the configuration says nothing.
-const DefaultGrace = 7 * 24 * time.Hour
+// DefaultGrace is how long a deleted file can be restored when the configuration says
+// nothing: 30 days. A file keeps the date it got when it was deleted, so a change of the
+// period applies to later deletions only.
+const DefaultGrace = 30 * 24 * time.Hour
 
 // Deleted is a file that was deleted and can still be restored.
 type Deleted struct {
