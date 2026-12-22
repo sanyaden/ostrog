@@ -61,9 +61,27 @@ const (
 
 // Names of the outcomes that no rule produced.
 const (
-	RuleDefault = "(no rule matched)"                     // a change no rule matches waits for the owner
-	RuleFloor   = "(lowering a class waits for security)" // the built-in floor
+	RuleDefault = "(no rule matched)" // a change no rule matches waits for the owner
+	// The built-in floor: what security decides whatever the rules say.
+	RuleFloor      = "(lowering a class waits for security)"
+	RuleFloorRaise = "(raising a class waits for security)"
+	RuleFloorTag   = "(a governed tag waits for security)"
+	// RuleFloorDelete names the built-in rule for deleting a file of a protected class.
+	// It is applied where files are deleted; rule files do not decide deletions yet.
+	RuleFloorDelete = "(deleting a file of the two highest classes waits for security)"
 )
+
+// floor names the built-in rule for the kinds of change that only security decides.
+var floor = map[string]string{ActionClassLower: RuleFloor, ActionClassRaise: RuleFloorRaise, ActionTag: RuleFloorTag}
+
+// Floored reports whether only security decides this kind of change.
+func Floored(action string) bool { return floor[action] != "" }
+
+// relaxes reports whether an outcome is weaker than the floor allows: anything but a
+// refusal or a wait for security.
+func relaxes(outcome, approver string) bool {
+	return outcome != Refuse && (outcome != Wait || approver != ApproverSecurity)
+}
 
 // ActorMatch selects actors. Every field that is set must match.
 type ActorMatch struct {
@@ -140,12 +158,12 @@ func (s *Set) Version() string { return s.version }
 func (s *Set) Rules() []Rule { return append([]Rule(nil), s.rules...) }
 
 // BuiltIn is the set in force when no rule file is configured. It keeps a deployment
-// without rules usable: a person who holds MODIFY changes descriptions and tags and
-// raises a class at once; everything else waits for the owner.
+// without rules usable: a person who holds MODIFY changes descriptions at once. A change
+// of class or of a governed tag waits for security; everything else waits for the owner.
 func BuiltIn() *Set {
 	return &Set{version: "built-in", rules: []Rule{{
 		Name:    "built-in-direct-edits",
-		Actions: []string{ActionDescription, ActionTag, ActionClassRaise},
+		Actions: []string{ActionDescription},
 		Actor:   ActorMatch{Kinds: []string{ActorPerson}},
 		Outcome: Apply,
 	}}}
@@ -203,8 +221,9 @@ func (r Rule) matches(c Change) bool {
 }
 
 // Evaluate returns the outcome of the first rule that matches c. A change no rule
-// matches waits for the owner. Whatever the rules say, lowering a class is never
-// applied at once and never waits for anyone but security.
+// matches waits for the owner. Whatever the rules say, a change of class, up or down,
+// and a change of a governed tag are never applied at once and never wait for anyone
+// but security.
 func (s *Set) Evaluate(c Change) Decision {
 	d := Decision{Outcome: Wait, Approver: ApproverOwner, Rule: RuleDefault}
 	for _, r := range s.rules {
@@ -213,8 +232,8 @@ func (s *Set) Evaluate(c Change) Decision {
 			break
 		}
 	}
-	if c.Action == ActionClassLower && d.Outcome != Refuse && (d.Outcome != Wait || d.Approver != ApproverSecurity) {
-		return Decision{Outcome: Wait, Approver: ApproverSecurity, Rule: RuleFloor}
+	if name := floor[c.Action]; name != "" && relaxes(d.Outcome, d.Approver) {
+		return Decision{Outcome: Wait, Approver: ApproverSecurity, Rule: name}
 	}
 	return d
 }
@@ -280,9 +299,12 @@ func Parse(src []byte, classes []string) (*Set, error) {
 		default:
 			bad("%s: the outcome must be apply, wait or refuse, not %q", where, r.Outcome)
 		}
-		// The floor: a rule that names class lowering may only refuse it or leave it to security.
-		if in(r.Actions, ActionClassLower) && r.Outcome != Refuse && (r.Outcome != Wait || r.Approver != ApproverSecurity) {
-			bad("%s relaxes a built-in rule: lowering a data class always waits for security", where)
+		// The floor: a rule that names a change of class or of a tag may only refuse it
+		// or leave it to security.
+		for _, a := range r.Actions {
+			if Floored(a) && relaxes(r.Outcome, r.Approver) {
+				bad("%s relaxes a built-in rule: %s always waits for security", where, a)
+			}
 		}
 	}
 	if len(errs) > 0 {

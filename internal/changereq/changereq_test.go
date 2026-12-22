@@ -68,7 +68,7 @@ func exercise(t *testing.T, s *Service, reg *tags.Registry, records *[]string) {
 		t.Fatalf("%+v", got)
 	}
 	// An editor's own request is decided by someone else.
-	own, err := s.File(ctx, editor, "main.web.pages", "tag:domain", str("web"), "Tag it")
+	own, err := s.File(ctx, editor, "main.web.pages", "description", str("Web pages"), "Say what they are")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,6 +109,17 @@ func exercise(t *testing.T, s *Service, reg *tags.Registry, records *[]string) {
 	}
 	if len(*records) == 0 || !strings.HasPrefix((*records)[0], "request.file|user:rob|allow") {
 		t.Fatalf("%v", *records)
+	}
+	// A tag is decided by security: the owner's approval passes the request on.
+	tag, err := s.File(ctx, reader, "main.web.pages", "tag:domain", str("web"), "Tag it")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if passed, err := s.Approve(ctx, owner, tag.ID); !errors.Is(err, ErrPassedOn) || passed.Approver != "security" {
+		t.Fatalf("%+v %v", passed, err)
+	}
+	if got, _ := reg.Get("main.web.pages"); len(got.Tags) != 0 {
+		t.Fatalf("%+v", got)
 	}
 }
 

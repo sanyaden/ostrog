@@ -1143,6 +1143,20 @@ describe("Deleting data", () => {
     expect(screen.queryByRole("button", { name: "Зберегти" })).toBeNull();
   });
 
+  it("Scenario: the owner deletes a restricted file - says that security decides, and the file stays", async () => {
+    const waits = { ...filePage, actions: [...owned.actions, { action: "download", allowed: true }, { action: "delete", allowed: true, outcome: "wait", approver: "security" }] };
+    openOrders({ [ORDERS]: { status: 200, body: waits }, "/v1/files/tpch.tiny.orders": { status: 202, body: { deleted: false, waiting: { id: 7, field: "file_delete" } } } });
+    fireEvent.click(await screen.findByRole("button", { name: "Видалити файл" }));
+    expect(screen.getByText(/видаляється лише після погодження безпекою/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Так, видалити" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Надіслати на погодження" }));
+    expect((await screen.findByText("Запит на видалення чекає на погодження безпекою. Файл лишається на місці.")).getAttribute("role")).toBe("status");
+    expect(calls.find((c) => c.method === "DELETE")?.path).toBe("/v1/files/tpch.tiny.orders");
+    // The file's page stays as it was.
+    expect(screen.getByText("prices.csv")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Завантажити файл" })).toBeTruthy();
+  });
+
   it("Scenario: Not the owner - offers no deletion, and a refused one says so", async () => {
     const routes = openOrders({ [ORDERS]: { status: 200, body: { ...filePage, actions: [...owned.actions, { action: "delete", allowed: false, reason: "not_owner" }] } } });
     await screen.findByText("prices.csv");
@@ -1232,6 +1246,17 @@ describe("review queue", () => {
     expect(call?.method).toBe("POST");
     expect(call?.headers["X-Ostrog-CSRF"]).toBe("c-1");
     expect(await screen.findByText(/Черга порожня/)).toBeTruthy();
+  });
+
+  it("Scenario: security approves - a deletion of a file is named as one, without values", async () => {
+    const deletion = { ...lowering, id: 9, object: "main.hr.pages", field: "file_delete", value: null, base: null, current: null, rule: "(deleting a file of the two highest classes waits for security)" };
+    openQueue({ "/v1/reviews": { status: 200, body: { reviews: [deletion] } }, "/v1/requests/9/approve": { status: 200, body: { ...deletion, status: "approved" } } });
+    const row = await screen.findByRole("row", { name: /^9/ });
+    expect(row.textContent).toContain("main.hr.pages");
+    expect(row.textContent).toContain("Видалення файлу");
+    expect(row.textContent).not.toContain("→");
+    fireEvent.click(within(row).getByRole("button", { name: "Схвалити" }));
+    expect(await screen.findByText(/Схвалено, зміну застосовано/)).toBeTruthy();
   });
 
   it("Scenario: Reject - asks for a reason and sends it", async () => {

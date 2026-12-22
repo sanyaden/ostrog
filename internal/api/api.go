@@ -21,6 +21,7 @@ import (
 	"github.com/sanyaden/ostrog/internal/authz"
 	"github.com/sanyaden/ostrog/internal/brain"
 	"github.com/sanyaden/ostrog/internal/changereq"
+	"github.com/sanyaden/ostrog/internal/changerules"
 	"github.com/sanyaden/ostrog/internal/config"
 	"github.com/sanyaden/ostrog/internal/descio"
 	"github.com/sanyaden/ostrog/internal/gateway"
@@ -291,6 +292,12 @@ func (s *Server) object(w http.ResponseWriter, r *http.Request) {
 			del := brain.Action{Name: "delete", Allowed: s.RT.Uploads.MayDelete(r.Context(), principalFrom(r), page.Name)}
 			if !del.Allowed {
 				del.Reason = "not_owner"
+			} else if s.RT.Requests != nil {
+				// A file of the two highest classes is deleted after approval by security.
+				del.Outcome = changerules.Apply
+				if s.RT.Requests.DeleteWaits(r.Context(), principalFrom(r), page.Name) {
+					del.Outcome, del.Approver = changerules.Wait, changerules.ApproverSecurity
+				}
 			}
 			out.Actions = append(out.Actions, del)
 		}
@@ -384,14 +391,20 @@ func fileAnswer(w http.ResponseWriter, v any, err error) {
 	}
 }
 
-// deleteFile closes an uploaded file at once. It can be restored until purge_after.
+// deleteFile closes an uploaded file at once; it can be restored until purge_after. A
+// file of the two highest classes is not deleted: the answer is 202 with the request
+// that waits for security.
 func (s *Server) deleteFile(w http.ResponseWriter, r *http.Request) {
-	if s.RT.Uploads == nil {
+	if s.RT.Uploads == nil || s.RT.Requests == nil {
 		fail(w, http.StatusNotFound, uploads.ErrNotFound.Error())
 		return
 	}
-	until, err := s.RT.Uploads.Delete(r.Context(), principalFrom(r), r.PathValue("name"))
-	fileAnswer(w, map[string]any{"deleted": true, "purge_after": until}, err)
+	out, err := s.RT.Requests.DeleteFile(r.Context(), principalFrom(r), r.PathValue("name"))
+	if err == nil && out.Waiting != nil {
+		writeJSON(w, http.StatusAccepted, out)
+		return
+	}
+	fileAnswer(w, out, err)
 }
 
 // restoreFile brings a deleted file back within the grace period.

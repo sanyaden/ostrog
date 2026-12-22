@@ -44,7 +44,7 @@ const rules = `version: 1
 rules:
   - {name: personal-waits, actions: [description], classes: [personal], outcome: wait, approver: security}
   - {name: frozen, actions: [description], tags: {domain: frozen}, outcome: refuse}
-  - {name: direct, actions: [description, tag], outcome: apply}
+  - {name: direct, actions: [description], outcome: apply}
 tests:
   - change: {action: description, class: personal, actor: {kind: person}}
     expect: {outcome: wait, approver: security}

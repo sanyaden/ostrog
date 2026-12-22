@@ -11,6 +11,7 @@ const ALERTS: Note[] = ["invalid", "refused", "stale", "needsReason", "ruled"];
 
 export function fieldName(field: string, t: T): string {
   if (field === "data_class") return t("history.field.data_class");
+  if (field === "file_delete") return t("requests.field.delete");
   if (field.startsWith("column:")) return t("history.field.column", { name: field.slice(7) });
   return field.startsWith("tag:") ? t("history.field.tag", { key: field.slice(4) }) : t("history.field.description");
 }
@@ -167,7 +168,7 @@ export function Requests({ page, csrf, stamp, lang, t, onDone, onError }: { page
                 <tr key={r.id}>
                   <th scope="row">{r.id}</th>
                   <td>
-                    {fieldName(r.field, t)}: {shown(r.base)} → {shown(r.value)}
+                    {r.field === "file_delete" ? fieldName(r.field, t) : `${fieldName(r.field, t)}: ${shown(r.base)} → ${shown(r.value)}`}
                     {moved && <p className="warn">{t("requests.moved", { current: shown(r.current) })}</p>}
                   </td>
                   <td>{r.reason}</td>

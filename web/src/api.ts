@@ -554,14 +554,19 @@ export async function deletedFiles(): Promise<DeletedFile[]> {
   });
 }
 
-/** Deletes an uploaded file. It can be restored until the time returned. */
-export async function deleteFile(csrf: string, object: string): Promise<string> {
+/**
+ * Deletes an uploaded file. It can be restored until the time returned. A file of the
+ * two highest data classes is not deleted: the answer is null, and the deletion waits
+ * for approval by security.
+ */
+export async function deleteFile(csrf: string, object: string): Promise<string | null> {
   let res: Response;
   try {
     res = await fetch(fileAddress(object), { method: "DELETE", headers: { "X-Ostrog-CSRF": csrf }, credentials: "same-origin" });
   } catch {
     throw new ApiError(null);
   }
+  if (res.status === 202) return null;
   if (res.status !== 200) throw new ApiError(res.status);
   return str((await answerBody(res)).purge_after);
 }

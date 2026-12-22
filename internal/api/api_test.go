@@ -1118,9 +1118,13 @@ func TestChangeRulesDecideWhatAppliesAndWhatWaits(t *testing.T) {
 		return e.do("POST", "/v1/objects/class", tok, `{"object":"`+obj+`","class":"`+to+`"}`)
 	}
 
-	// The allowed-actions answer says what each action would do.
-	if got := outcomes(carol); got["edit_description"] != "apply <nil>" || got["change_tags"] != "apply <nil>" || got["change_class"] != "apply <nil>" || len(got) != 3 {
+	// The allowed-actions answer says what each action would do: a description applies,
+	// a tag and a class wait for security, and a member of security makes them alone.
+	if got := outcomes(carol); got["edit_description"] != "apply <nil>" || got["change_tags"] != "wait security" || got["change_class"] != "wait security" || len(got) != 3 {
 		t.Fatalf("%v", got)
+	}
+	if got := outcomes(alice); got["change_tags"] != "apply <nil>" || got["change_class"] != "apply <nil>" {
+		t.Fatalf("alice is in the security group: %v", got)
 	}
 	// Scenario: Small change by a permitted person - applies and is audited with the rule.
 	if code, out := edit(carol, `"description":"Orders of customers"`); code != 200 || out["changed"] != true || out["waiting"] != nil {
@@ -1129,31 +1133,44 @@ func TestChangeRulesDecideWhatAppliesAndWhatWaits(t *testing.T) {
 	if recs := e.audit(audit.Filter{Action: "object.edit"}); len(recs) != 1 || !strings.Contains(string(recs[0].Details), "rule direct-edits") {
 		t.Fatalf("%+v", recs)
 	}
-	if code, out := class(alice, "personal"); code != 200 || out["applied"] != true {
+	// Scenario: the owner raises a class - here a holder of MODIFY: it waits for security.
+	code, out := class(carol, "personal")
+	waiting, _ := out["waiting"].([]any)
+	if code != http.StatusAccepted || out["applied"] != false || len(waiting) != 1 || waiting[0].(map[string]any)["approver"] != "security" || waiting[0].(map[string]any)["rule"] != "(raising a class waits for security)" {
 		t.Fatalf("%d %v", code, out)
+	}
+	if res, _ := e.rt.Objects.Get(obj); res.DataClass == "personal" {
+		t.Fatalf("nothing is applied while it waits: %+v", res)
+	}
+	first := fmt.Sprint(int(waiting[0].(map[string]any)["id"].(float64)))
+	if code, _ := e.do("POST", "/v1/requests/"+first+"/approve", carol, ""); code != http.StatusForbidden {
+		t.Fatalf("%d", code)
+	}
+	if code, done := e.do("POST", "/v1/requests/"+first+"/approve", alice, ""); code != 200 || done["current"] != "personal" {
+		t.Fatalf("%d %v", code, done)
 	}
 	if code, out := class(alice, "personal"); code != 200 || out["applied"] != true {
 		t.Fatalf("the same class again is not an error: %d %v", code, out)
 	}
-	if recs := e.audit(audit.Filter{Action: "object.class_change"}); len(recs) != 1 || !strings.Contains(string(recs[0].Details), "rule direct-edits") {
+	if recs := e.audit(audit.Filter{Action: "object.class_change"}); len(recs) != 1 {
 		t.Fatalf("%+v", recs)
 	}
 
-	// Scenario: High-class object - the same change now waits, and the page says for whom.
-	if got := outcomes(carol); got["edit_description"] != "wait security" || got["change_tags"] != "wait security" || got["change_class"] != "wait owner" {
+	// Scenario: High-class object - a description now waits too, and the page says for whom.
+	if got := outcomes(carol); got["edit_description"] != "wait security" || got["change_tags"] != "wait security" || got["change_class"] != "wait security" {
 		t.Fatalf("%v", got)
 	}
-	if got := outcomes(alice); got["change_class"] != "apply <nil>" {
-		t.Fatalf("the owner raises alone: %v", got)
-	}
-	code, out := edit(carol, `"description":"Personal orders","tags":{"domain":"sales"}`)
-	waiting, _ := out["waiting"].([]any)
+	code, out = edit(carol, `"description":"Personal orders","tags":{"domain":"sales"}`)
+	waiting, _ = out["waiting"].([]any)
 	if code != http.StatusAccepted || out["changed"] != false || len(waiting) != 2 {
 		t.Fatalf("%d %v", code, out)
 	}
 	w := waiting[0].(map[string]any)
 	if w["approver"] != "security" || w["assignee"] != "group:security" || w["rule"] != "sensitive-objects" || w["requester"] != "user:carol" || w["field"] != "description" {
 		t.Fatalf("%v", w)
+	}
+	if tag := waiting[1].(map[string]any); tag["rule"] != "(a governed tag waits for security)" || tag["approver"] != "security" {
+		t.Fatalf("%v", tag)
 	}
 	if res, _ := e.rt.Objects.Get(obj); res.Comment != "Orders of customers" || len(res.Tags) != 0 {
 		t.Fatalf("nothing is applied while it waits: %+v", res)
@@ -1164,13 +1181,12 @@ func TestChangeRulesDecideWhatAppliesAndWhatWaits(t *testing.T) {
 		t.Fatalf("%d", code)
 	}
 	_, list := e.do("GET", "/v1/catalog/objects/"+obj+"/requests", alice, "")
-	if rs := list["requests"].([]any); len(rs) != 2 || rs[0].(map[string]any)["may_decide"] != true || rs[0].(map[string]any)["may_withdraw"] != nil {
+	if rs := list["requests"].([]any); len(rs) != 3 || rs[0].(map[string]any)["may_decide"] != true || rs[0].(map[string]any)["may_withdraw"] != nil {
 		t.Fatalf("%v", rs)
 	}
 	if code, done := e.do("POST", "/v1/requests/"+id+"/approve", alice, ""); code != 200 || done["status"] != "approved" {
 		t.Fatalf("%d %v", code, done)
 	}
-	// A raise by someone other than the owner waits for the owner.
 	code, out = class(carol, "restricted")
 	waiting, _ = out["waiting"].([]any)
 	if code != http.StatusAccepted || out["applied"] != false || len(waiting) != 1 || waiting[0].(map[string]any)["field"] != "data_class" {
@@ -1185,14 +1201,12 @@ func TestChangeRulesDecideWhatAppliesAndWhatWaits(t *testing.T) {
 	if last := vs[len(vs)-1].(map[string]any); last["actor"] != "user:alice" || last["requester"] != "user:carol" || last["number"] != "3.0" {
 		t.Fatalf("%v", last)
 	}
-	// Scenario: Self-approval - alice is security, but her own waiting change needs someone else.
-	code, out = edit(alice, `"tags":{"domain":"finance"}`)
-	if code != http.StatusAccepted {
+	// Scenario: a security member changes a class or a tag - alone and at once.
+	if code, out := edit(alice, `"tags":{"domain":"finance"}`); code != 200 || out["changed"] != true || out["waiting"] != nil {
 		t.Fatalf("%d %v", code, out)
 	}
-	own := fmt.Sprint(int(out["waiting"].([]any)[0].(map[string]any)["id"].(float64)))
-	if code, _ := e.do("POST", "/v1/requests/"+own+"/approve", alice, ""); code != http.StatusForbidden {
-		t.Fatalf("%d", code)
+	if res, _ := e.rt.Objects.Get(obj); res.Tags["domain"] != "finance" {
+		t.Fatalf("%+v", res)
 	}
 
 	// Scenario: Failing test - the reload is refused and the previous set stays in force.
@@ -1210,7 +1224,7 @@ func TestChangeRulesDecideWhatAppliesAndWhatWaits(t *testing.T) {
 		t.Fatalf("%d %v", code, out)
 	}
 	// Scenario: Rule tries to relax the floor - refused with a message naming the rule.
-	_ = os.WriteFile(path, []byte(strings.Replace(string(src), "actions: [description, tag, class_raise]", "actions: [description, tag, class_raise, class_lower]", 1)), 0o600)
+	_ = os.WriteFile(path, []byte(strings.Replace(string(src), "actions: [description]\n    actor: {kinds: [person]}", "actions: [description, tag]\n    actor: {kinds: [person]}", 1)), 0o600)
 	code, out = e.do("POST", "/v1/change-rules/reload", adminToken, "")
 	if code != http.StatusUnprocessableEntity || !strings.Contains(out["error"].(string), `rule "direct-edits" relaxes a built-in rule`) || e.rt.ChangeRules.Current().Version() != active {
 		t.Fatalf("%d %v", code, out)
@@ -1754,5 +1768,96 @@ func TestOperatorsRole(t *testing.T) {
 		if code, _ := e.do("POST", path, adminToken, ""); code != http.StatusServiceUnavailable {
 			t.Errorf("%s without the audit log: %d", path, code)
 		}
+	}
+}
+
+// Requirement: deleting a file of the two highest classes waits for security.
+func TestDeletingAProtectedFileWaitsForSecurity(t *testing.T) {
+	e := newEnv(t, "admin_token_env: OSTROG_ADMIN_TOKEN", "admin_token_env: OSTROG_ADMIN_TOKEN\nuploads: {dir: uploaded, grace: 1h}")
+	alice, bob, dave := e.token("user:alice"), e.token("user:bob"), e.token("user:dave")
+	if err := e.rt.Grants.Grant(model.Principal{ID: "alice", Kind: model.KindUser}, "main.hr", "user:bob", grants.CreateVolume); err != nil {
+		t.Fatal(err)
+	}
+	const obj = "main.hr.pages"
+	upload := func() {
+		t.Helper()
+		if code, f := e.do("POST", "/v1/uploads?schema=main.hr&file=pages.csv", bob, "a\n"); code != http.StatusCreated {
+			t.Fatalf("%d %v", code, f)
+		}
+	}
+	upload()
+	hint := func(tok string) string {
+		t.Helper()
+		_, page := e.do("GET", "/v1/catalog/objects/"+obj, tok, "")
+		for _, a := range page["actions"].([]any) {
+			if m := a.(map[string]any); m["action"] == "delete" {
+				return strings.TrimSpace(fmt.Sprint(m["allowed"], " ", m["outcome"], " ", m["approver"]))
+			}
+		}
+		return "no delete action"
+	}
+	// The page says what deleting would do: bob owns the file, alice owns the catalog
+	// and is in the security group.
+	if got := hint(bob); got != "true wait security" {
+		t.Fatal(got)
+	}
+	if got := hint(alice); got != "true apply <nil>" {
+		t.Fatal(got)
+	}
+	// Scenario: the owner deletes a file of the second-highest class - it stays and a request waits.
+	code, out := e.do("DELETE", "/v1/files/"+obj, bob, "")
+	w, _ := out["waiting"].(map[string]any)
+	if code != http.StatusAccepted || out["deleted"] != false || w["field"] != "file_delete" || w["approver"] != "security" || w["requester"] != "user:bob" {
+		t.Fatalf("%d %v", code, out)
+	}
+	if code, _ := e.do("GET", "/v1/catalog/objects/"+obj, bob, ""); code != 200 {
+		t.Fatalf("the file stays: %d", code)
+	}
+	if recs := e.audit(audit.Filter{Action: "upload.delete"}); len(recs) != 0 {
+		t.Fatalf("%+v", recs)
+	}
+	// Scenario: asked twice.
+	id := fmt.Sprint(int(w["id"].(float64)))
+	if code, again := e.do("DELETE", "/v1/files/"+obj, bob, ""); code != http.StatusAccepted || fmt.Sprint(int(again["waiting"].(map[string]any)["id"].(float64))) != id {
+		t.Fatalf("%d %v", code, again)
+	}
+	// The request is in the security queue; the requester and others do not decide it.
+	if code, q := e.do("GET", "/v1/reviews", alice, ""); code != 200 || len(q["reviews"].([]any)) != 1 {
+		t.Fatalf("%d %v", code, q)
+	}
+	for _, tok := range []string{bob, dave} {
+		if code, _ := e.do("POST", "/v1/requests/"+id+"/approve", tok, ""); code == 200 {
+			t.Fatal("someone outside security approved a deletion")
+		}
+	}
+	// Scenario: security rejects.
+	if code, done := e.do("POST", "/v1/requests/"+id+"/reject", alice, `{"reason":"still needed"}`); code != 200 || done["status"] != "rejected" {
+		t.Fatalf("%d %v", code, done)
+	}
+	if code, _ := e.do("GET", "/v1/catalog/objects/"+obj, bob, ""); code != 200 {
+		t.Fatal(code)
+	}
+	// Scenario: security approves.
+	_, out = e.do("DELETE", "/v1/files/"+obj, bob, "")
+	id = fmt.Sprint(int(out["waiting"].(map[string]any)["id"].(float64)))
+	if code, done := e.do("POST", "/v1/requests/"+id+"/approve", alice, ""); code != 200 || done["status"] != "approved" {
+		t.Fatalf("%d %v", code, done)
+	}
+	if code, _ := e.do("GET", "/v1/catalog/objects/"+obj, bob, ""); code != http.StatusNotFound {
+		t.Fatal(code)
+	}
+	recs := e.audit(audit.Filter{Action: "upload.delete"})
+	if len(recs) != 1 || recs[0].Actor != "user:alice" || !strings.Contains(string(recs[0].Details), "approved by security for user:bob, request "+id) {
+		t.Fatalf("%+v", recs)
+	}
+	if code, list := e.do("GET", "/v1/files/deleted", bob, ""); code != 200 || len(list["files"].([]any)) != 1 {
+		t.Fatalf("%d %v", code, list)
+	}
+	if code, _ := e.do("POST", "/v1/files/"+obj+"/restore", bob, ""); code != 200 {
+		t.Fatal(code)
+	}
+	// Scenario: a security member who may delete the file - at once.
+	if code, out := e.do("DELETE", "/v1/files/"+obj, alice, ""); code != 200 || out["deleted"] != true || out["purge_after"] == nil {
+		t.Fatalf("%d %v", code, out)
 	}
 }
