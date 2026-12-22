@@ -315,6 +315,21 @@ func TestUploadsInPostgres(t *testing.T) {
 	again := setup(t, log, true) // a second process finds the table
 	if err := again.Load(ctx); err != nil || again.reg.Len() != 2 {
 		t.Fatalf("%v", err)
+	} // Scenario: another replica - the stored restore period is read by every process.
+	if g, err := e.SetGrace(ctx, "user:op", 3); err != nil || *g.SettingDays != 3 {
+		t.Fatalf("%+v %v", g, err)
+	}
+	if g, err := e.SetGrace(ctx, "user:op", 4); err != nil || *g.SettingDays != 4 {
+		t.Fatalf("%+v %v", g, err)
+	}
+	if g, err := again.GraceSetting(ctx); err != nil || g.Source != SourceSetting || g.Seconds != 4*86400 {
+		t.Fatalf("%+v %v", g, err)
+	}
+	if g, err := again.ResetGrace(ctx, "user:op"); err != nil || g.Source != SourceDefault {
+		t.Fatalf("%+v %v", g, err)
+	}
+	if g, err := e.GraceSetting(ctx); err != nil || g.Source != SourceDefault {
+		t.Fatalf("%+v %v", g, err)
 	}
 }
 

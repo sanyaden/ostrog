@@ -1494,12 +1494,76 @@ describe("policies and operations", () => {
   const inForce = { version: "v7", change_rules: "r2", policies: [{ id: "sales-segment", description: "Sales sees its own segment", effect: "row_filter", row_filter: "mktsegment = ${principal.attr.segment}" }, { id: "mask-pii", effect: "mask", mask: "'(hidden)'" }] };
 
   function openOps(routes: Record<string, { status: number; body: unknown }>, ses = ops) {
-    const live: Record<string, { status: number; body: unknown }> = { ...up, "/v1/session": ses, "/v1/uploads/config": { status: 200, body: { enabled: false } }, "/v1/policies": { status: 200, body: inForce }, ...routes };
+    const live: Record<string, { status: number; body: unknown }> = { ...up, "/v1/session": ses, "/v1/uploads/config": { status: 200, body: { enabled: false } }, "/v1/policies": { status: 200, body: inForce }, "/v1/settings/uploads": { status: 404, body: {} }, ...routes };
     answer(live);
     window.history.replaceState(null, "", BASE + "operations");
     render(<App />);
     return live;
   }
+
+  const SETTING = "/v1/settings/uploads";
+  const byDefault = { grace_seconds: 2592000, source: "default", default_days: 30, min_days: 1, max_days: 365 };
+  const stored = { ...byDefault, grace_seconds: 1209600, source: "setting", setting_days: 14, configured_seconds: 172800, changed: "not-a-date", changed_by: "user:carol" };
+
+  it("Scenario: an operator changes the period - shows what is in force, saves whole days and can return to the configuration", async () => {
+    const routes = openOps({ [SETTING]: { status: 200, body: byDefault } });
+    expect(await screen.findByRole("heading", { name: "Строк відновлення видалених файлів" })).toBeTruthy();
+    expect(screen.getByText("30 дн. (стандартне значення)")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Повернути значення з конфігурації" })).toBeNull();
+    const field = screen.getByRole("spinbutton", { name: "Строк у днях, від 1 до 365" }) as HTMLInputElement;
+    expect(field.value).toBe("30");
+    // Scenario: out of range - nothing is sent.
+    for (const bad of ["0", "366", "1.5"]) {
+      fireEvent.change(field, { target: { value: bad } });
+      fireEvent.submit(screen.getByRole("form", { name: "Строк відновлення видалених файлів" }));
+      expect((await screen.findByText("Вкажіть ціле число днів від 1 до 365. Нічого не змінено.")).getAttribute("role")).toBe("alert");
+    }
+    expect(calls.some((c) => c.method === "PUT")).toBe(false);
+    routes[SETTING] = { status: 200, body: stored };
+    fireEvent.change(field, { target: { value: "14" } });
+    fireEvent.click(screen.getByRole("button", { name: "Зберегти строк" }));
+    expect((await screen.findByText("Строк збережено. Він діє для файлів, які видалять відтепер.")).getAttribute("role")).toBe("status");
+    const put = calls.find((c) => c.method === "PUT");
+    expect(put?.path).toBe(SETTING);
+    expect(JSON.parse(put?.body ?? "{}")).toEqual({ grace_days: 14 });
+    expect(put?.headers["X-Ostrog-CSRF"]).toBe("c-3");
+    // Scenario: the configuration file also sets a period - the page says both.
+    expect(screen.getByText("14 дн. (задано тут)")).toBeTruthy();
+    expect(screen.getByText("user:carol, not-a-date")).toBeTruthy();
+    expect(screen.getByText("2 дн.")).toBeTruthy();
+    // Scenario: the setting is removed.
+    routes[SETTING] = { status: 200, body: { ...byDefault, grace_seconds: 129600, source: "configuration", configured_seconds: 129600 } };
+    fireEvent.click(screen.getByRole("button", { name: "Повернути значення з конфігурації" }));
+    expect(await screen.findByText("Збережений строк прибрано. Діє значення з конфігурації або стандартне.")).toBeTruthy();
+    expect(calls.find((c) => c.method === "DELETE")?.headers["X-Ostrog-CSRF"]).toBe("c-3");
+    expect(screen.getByText("36 год (з файлу конфігурації)")).toBeTruthy();
+    expect((screen.getByRole("spinbutton", { name: "Строк у днях, від 1 до 365" }) as HTMLInputElement).value).toBe("2");
+  });
+
+  it("Scenario: uploads are off, not an operator, audit storage is down - no section, or an error and no change", async () => {
+    openOps({});
+    await screen.findByRole("button", { name: "Перечитати політики" });
+    expect(screen.queryByRole("heading", { name: "Строк відновлення видалених файлів" })).toBeNull();
+    cleanup();
+    openOps({ [SETTING]: { status: 503, body: {} } });
+    expect((await screen.findByText("Строк відновлення не вдалося прочитати або зберегти. Нічого не змінено.")).getAttribute("role")).toBe("alert");
+    cleanup();
+    for (const [status, text] of [[403, "Змінювати строк може лише оператор. Нічого не змінено."], [400, "Вкажіть ціле число днів від 1 до 365. Нічого не змінено."], [503, "Строк відновлення не вдалося прочитати або зберегти. Нічого не змінено."]] as const) {
+      const routes = openOps({ [SETTING]: { status: 200, body: stored } });
+      await screen.findByText("14 дн. (задано тут)");
+      routes[SETTING] = { status, body: {} };
+      fireEvent.click(screen.getByRole("button", { name: status === 400 ? "Зберегти строк" : "Повернути значення з конфігурації" }));
+      expect((await screen.findByText(text)).getAttribute("role")).toBe("alert");
+      expect(screen.getByText("14 дн. (задано тут)")).toBeTruthy();
+      cleanup();
+    }
+    // A reader of the policies who is not an operator gets no such section.
+    calls.length = 0;
+    openOps({ [SETTING]: { status: 200, body: stored } }, { status: 200, body: { ...ops.body, operator: false, security: true } });
+    await screen.findByRole("row", { name: /^sales-segment/ });
+    expect(screen.queryByRole("heading", { name: "Строк відновлення видалених файлів" })).toBeNull();
+    expect(calls.some((c) => c.path === SETTING)).toBe(false);
+  });
 
   it("Scenario: Operator reloads policies - shows the set in force and runs the reload in the person's name", async () => {
     const routes = openOps({ "/v1/policies/reload": { status: 200, body: { applied: true, version: "v8" } } });

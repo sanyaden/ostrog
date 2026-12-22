@@ -69,6 +69,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/change-rules/reload", s.operator(s.reloadChangeRules))
 	mux.HandleFunc("POST /v1/identity/sync", s.operator(s.sync))
 	mux.HandleFunc("POST /v1/catalog/discover", s.operator(s.discover))
+	mux.HandleFunc("GET /v1/settings/uploads", s.operator(s.uploadSettings))
+	mux.HandleFunc("PUT /v1/settings/uploads", s.operator(s.setUploadSettings))
+	mux.HandleFunc("DELETE /v1/settings/uploads", s.operator(s.resetUploadSettings))
 	mux.HandleFunc("GET /v1/policies", s.user(s.policiesInForce))
 	mux.HandleFunc("POST /v1/tokens", s.admin(s.issueToken))
 
@@ -415,6 +418,64 @@ func (s *Server) restoreFile(w http.ResponseWriter, r *http.Request) {
 	}
 	f, err := s.RT.Uploads.Restore(r.Context(), principalFrom(r), r.PathValue("name"))
 	fileAnswer(w, f, err)
+}
+
+// settingAnswer writes the restore period in force, or why it could not be read or changed.
+func settingAnswer(w http.ResponseWriter, g uploads.GracePeriod, err error) {
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, g)
+	case errors.Is(err, uploads.ErrGraceRange):
+		fail(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, uploads.ErrNoSettings):
+		fail(w, http.StatusServiceUnavailable, err.Error())
+	default:
+		slog.Error("the restore period could not be read or changed", "err", err)
+		fail(w, http.StatusServiceUnavailable, "nothing was changed: the setting could not be recorded or stored")
+	}
+}
+
+// uploadSettings answers an operator with how long a deleted file can be restored and
+// where that period comes from.
+func (s *Server) uploadSettings(w http.ResponseWriter, r *http.Request) {
+	if s.RT.Uploads == nil {
+		fail(w, http.StatusNotFound, uploads.ErrNotFound.Error())
+		return
+	}
+	g, err := s.RT.Uploads.GraceSetting(r.Context())
+	settingAnswer(w, g, err)
+}
+
+// setUploadSettings stores the restore period an operator chose, in whole days. It
+// applies to files deleted from now on, on every process.
+func (s *Server) setUploadSettings(w http.ResponseWriter, r *http.Request) {
+	if s.RT.Uploads == nil {
+		fail(w, http.StatusNotFound, uploads.ErrNotFound.Error())
+		return
+	}
+	var req struct {
+		GraceDays *int `json:"grace_days"`
+	}
+	if !readJSON(w, r, 1<<10, &req) {
+		return
+	}
+	if req.GraceDays == nil {
+		settingAnswer(w, uploads.GracePeriod{}, uploads.ErrGraceRange)
+		return
+	}
+	g, err := s.RT.Uploads.SetGrace(r.Context(), operatorName(r), *req.GraceDays)
+	settingAnswer(w, g, err)
+}
+
+// resetUploadSettings removes the stored restore period, so the configuration's value
+// or the default applies again.
+func (s *Server) resetUploadSettings(w http.ResponseWriter, r *http.Request) {
+	if s.RT.Uploads == nil {
+		fail(w, http.StatusNotFound, uploads.ErrNotFound.Error())
+		return
+	}
+	g, err := s.RT.Uploads.ResetGrace(r.Context(), operatorName(r))
+	settingAnswer(w, g, err)
 }
 
 // deletedFiles lists the deleted files the caller may still restore.

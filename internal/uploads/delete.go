@@ -80,11 +80,14 @@ func (s *Service) DeleteApproved(ctx context.Context, approver model.Principal, 
 	return s.remove(ctx, approver, requester, "approved by security for "+requester+", "+note, object)
 }
 
-func (s *Service) grace() time.Duration {
-	if s.Grace > 0 {
-		return s.Grace
+// grace returns the restore period in force. A stored setting that cannot be read stops
+// the deletion: the period a file gets is never a guess.
+func (s *Service) grace(ctx context.Context) (time.Duration, error) {
+	g, err := s.GraceSetting(ctx)
+	if err != nil {
+		return 0, err
 	}
-	return DefaultGrace
+	return time.Duration(g.Seconds) * time.Second, nil
 }
 
 // mayDelete reports whether p is the file's owner or holds MANAGE on it.
@@ -129,8 +132,12 @@ func (s *Service) Delete(ctx context.Context, p model.Principal, object string) 
 
 // remove closes the file: by is who is on record for it, deletedBy who asked.
 func (s *Service) remove(ctx context.Context, by model.Principal, deletedBy, note, object string) (time.Time, error) {
+	period, err := s.grace(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
 	now := s.now().UTC()
-	until := now.Add(s.grace())
+	until := now.Add(period)
 	detail := "can be restored until " + until.Format(time.RFC3339)
 	if note != "" {
 		detail = note + "; " + detail

@@ -1861,3 +1861,90 @@ func TestDeletingAProtectedFileWaitsForSecurity(t *testing.T) {
 		t.Fatalf("%d %v", code, out)
 	}
 }
+
+// Requirement: an operator sets how long a deleted file can be restored.
+func TestTheRestorePeriodSetting(t *testing.T) {
+	off := newEnv(t)
+	off.rt.Config.OperatorsGroup = "sales-leads"
+	// Scenario: uploads are off.
+	if code, _ := off.do("GET", "/v1/settings/uploads", off.token("user:carol"), ""); code != http.StatusNotFound {
+		t.Fatal(code)
+	}
+	for _, m := range []string{"PUT", "DELETE"} {
+		if code, _ := off.do(m, "/v1/settings/uploads", adminToken, `{"grace_days":3}`); code != http.StatusNotFound {
+			t.Fatal(m, code)
+		}
+	}
+
+	e := newEnv(t, "admin_token_env: OSTROG_ADMIN_TOKEN", "admin_token_env: OSTROG_ADMIN_TOKEN\nuploads: {dir: uploaded, grace: 48h}")
+	e.rt.Config.OperatorsGroup = "sales-leads" // carol
+	alice, bob, carol := e.token("user:alice"), e.token("user:bob"), e.token("user:carol")
+	const path = "/v1/settings/uploads"
+	// Scenario: not an operator - security is not one either; refused and recorded.
+	for _, tok := range []string{alice, bob} {
+		for _, m := range []string{"GET", "PUT", "DELETE"} {
+			if code, _ := e.do(m, path, tok, `{"grace_days":3}`); code != http.StatusForbidden {
+				t.Fatalf("%s: %d", m, code)
+			}
+		}
+	}
+	if code, _ := e.do("GET", path, "", ""); code != http.StatusUnauthorized {
+		t.Fatal(code)
+	}
+	if recs := e.audit(audit.Filter{Action: "operator.refused"}); len(recs) != 6 {
+		t.Fatalf("%+v", recs)
+	}
+	// The configuration's value applies until an operator stores one.
+	code, out := e.do("GET", path, carol, "")
+	if code != 200 || out["source"] != "configuration" || out["grace_seconds"] != float64(48*3600) || out["setting_days"] != nil || out["default_days"] != float64(30) || out["max_days"] != float64(365) {
+		t.Fatalf("%d %v", code, out)
+	}
+	// Scenario: out of range.
+	for _, body := range []string{`{"grace_days":0}`, `{"grace_days":366}`, `{"grace_days":1.5}`, `{}`, `{"days":3}`, `nonsense`} {
+		if code, _ := e.do("PUT", path, carol, body); code != http.StatusBadRequest {
+			t.Fatalf("%s: %d", body, code)
+		}
+	}
+	// Scenario: an operator changes the period; the configuration file also sets one.
+	code, out = e.do("PUT", path, carol, `{"grace_days":14}`)
+	if code != 200 || out["source"] != "setting" || out["setting_days"] != float64(14) || out["configured_seconds"] != float64(48*3600) || out["changed_by"] != "user:carol" {
+		t.Fatalf("%d %v", code, out)
+	}
+	recs := e.audit(audit.Filter{Action: "uploads.grace_change"})
+	if len(recs) != 1 || recs[0].Actor != "user:carol" || !strings.Contains(string(recs[0].Details), "from 2 days (configuration) to 14 days") {
+		t.Fatalf("%+v", recs)
+	}
+	// A file deleted now gets the new period.
+	if err := e.rt.Grants.Grant(model.Principal{ID: "alice", Kind: model.KindUser}, "main.web", "user:bob", grants.CreateVolume); err != nil {
+		t.Fatal(err)
+	}
+	if code, f := e.do("POST", "/v1/uploads?schema=main.web&file=pages.csv", bob, "a\n"); code != http.StatusCreated {
+		t.Fatalf("%d %v", code, f)
+	}
+	code, out = e.do("DELETE", "/v1/files/main.web.pages", bob, "")
+	until, _ := time.Parse(time.RFC3339, fmt.Sprint(out["purge_after"]))
+	if left := time.Until(until); code != 200 || left < 13*24*time.Hour || left > 14*24*time.Hour {
+		t.Fatalf("%d %v", code, out)
+	}
+	// The admin token changes it too.
+	if code, out := e.do("PUT", path, adminToken, `{"grace_days":2}`); code != 200 || out["changed_by"] != "admin" {
+		t.Fatalf("%d %v", code, out)
+	}
+	// Scenario: a file deleted before the change keeps its date.
+	_, list := e.do("GET", "/v1/files/deleted", bob, "")
+	if kept, _ := time.Parse(time.RFC3339, fmt.Sprint(list["files"].([]any)[0].(map[string]any)["purge_after"])); !kept.Equal(until) {
+		t.Fatalf("%v", list)
+	}
+	// Scenario: the setting is removed.
+	if code, out := e.do("DELETE", path, carol, ""); code != 200 || out["source"] != "configuration" || out["setting_days"] != nil {
+		t.Fatalf("%d %v", code, out)
+	}
+	if recs := e.audit(audit.Filter{Action: "uploads.grace_reset"}); len(recs) != 1 || recs[0].Actor != "user:carol" {
+		t.Fatalf("%+v", recs)
+	}
+	// Scenario: audit storage is down - nothing changes.
+	_ = e.rt.Audit.Close()
+	if code, _ := e.do("PUT", path, adminToken, `{"grace_days":9}`); code != http.StatusServiceUnavailable {
+		t.Fatal(code)
+	}
+}

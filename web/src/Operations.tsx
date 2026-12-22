@@ -3,6 +3,7 @@
 import { type FormEvent, type ReactNode, useCallback, useEffect, useState } from "react";
 import { type ActionResult, ApiError, type OperatorAction, type PoliciesInForce, operatorAction, policiesInForce, validatePolicies } from "./api";
 import type { Key } from "./i18n";
+import { RestorePeriodSetting } from "./RestorePeriod";
 
 type T = (key: Key, vars?: Record<string, string | number>) => string;
 
@@ -13,7 +14,7 @@ const ACTIONS: OperatorAction[] = ["policies", "rules", "sync", "discover"];
  * they live in files. A member of the operators group reloads them, syncs identities and
  * runs discovery under their own sign-in, and the service checks every call again.
  */
-export function OperationsPage({ csrf, operator, t, onError }: { csrf: string; operator: boolean; t: T; onError: (error: ApiError) => ReactNode }) {
+export function OperationsPage({ csrf, operator, lang, t, onError }: { csrf: string; operator: boolean; lang: string; t: T; onError: (error: ApiError) => ReactNode }) {
   const [set, setSet] = useState<PoliciesInForce | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const [forbidden, setForbidden] = useState(false);
@@ -156,6 +157,7 @@ export function OperationsPage({ csrf, operator, t, onError }: { csrf: string; o
               )}
             </div>
           )}
+          <RestorePeriodSetting csrf={csrf} lang={lang} t={t} />
           <h2>{t("ops.validate")}</h2>
           <form className="stack-form" aria-label={t("ops.validate")} onSubmit={check}>
             <label>

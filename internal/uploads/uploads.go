@@ -85,6 +85,8 @@ type Service struct {
 
 	db       *sql.DB
 	postgres bool
+	// settings says that the table of stored settings exists.
+	settings bool
 	now      func() time.Time
 
 	mu    sync.Mutex
@@ -106,6 +108,7 @@ func New(ctx context.Context, db *sql.DB, postgres bool, a *authz.Authorizer, st
 	if err := db.QueryRowContext(ctx, exists).Scan(&ready); err != nil {
 		return nil, fmt.Errorf("uploads: %w", err)
 	}
+	s.prepareSettings(ctx)
 	if ready {
 		return s, nil
 	}
