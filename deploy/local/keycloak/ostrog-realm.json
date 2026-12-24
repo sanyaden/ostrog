@@ -1,0 +1,175 @@
+{
+  "realm": "ostrog",
+  "enabled": true,
+  "accessTokenLifespan": 300,
+  "clients": [
+    {
+      "clientId": "ostrog-web",
+      "name": "Ostrog web interface",
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": [
+        "http://localhost:8181/ui/auth/callback"
+      ],
+      "webOrigins": [],
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      },
+      "protocolMappers": [
+        {
+          "name": "ostrog-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "ostrog",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "research-agent",
+      "publicClient": false,
+      "secret": "a9e50f787f8379ad88c85e4f238ffb54",
+      "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "protocolMappers": [
+        {
+          "name": "ostrog-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "ostrog",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "alice",
+      "enabled": true,
+      "email": "alice@example.test",
+      "emailVerified": true,
+      "firstName": "Alice",
+      "lastName": "Test",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "3fcdac7698ef",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "bob",
+      "enabled": true,
+      "email": "bob@example.test",
+      "emailVerified": true,
+      "firstName": "Bob",
+      "lastName": "Test",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "3fcdac7698ef",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "carol",
+      "enabled": true,
+      "email": "carol@example.test",
+      "emailVerified": true,
+      "firstName": "Carol",
+      "lastName": "Test",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "3fcdac7698ef",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "rita",
+      "enabled": true,
+      "email": "rita@example.test",
+      "emailVerified": true,
+      "firstName": "Rita",
+      "lastName": "Test",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "3fcdac7698ef",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "dave",
+      "enabled": true,
+      "email": "dave@example.test",
+      "emailVerified": true,
+      "firstName": "Dave",
+      "lastName": "Test",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "3fcdac7698ef",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "erin",
+      "enabled": true,
+      "email": "erin@example.test",
+      "emailVerified": true,
+      "firstName": "Erin",
+      "lastName": "Test",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "3fcdac7698ef",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "sofia",
+      "enabled": true,
+      "email": "sofia@example.test",
+      "emailVerified": true,
+      "firstName": "Sofia",
+      "lastName": "Test",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "3fcdac7698ef",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "oleh",
+      "enabled": true,
+      "email": "oleh@example.test",
+      "emailVerified": true,
+      "firstName": "Oleh",
+      "lastName": "Test",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "3fcdac7698ef",
+          "temporary": false
+        }
+      ]
+    }
+  ]
+}

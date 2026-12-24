@@ -196,6 +196,20 @@ make down               # stop and delete the data
 
 Every port is published on `127.0.0.1` only. A service in another Compose project reaches Ostrog by joining the network `ostrog_default` and calling `http://ostrog:8090` (MCP) or `http://ostrog:8181`.
 
+#### With Keycloak sign-in and MinIO
+
+[`deploy/local/`](deploy/local) is an overlay on the same stack for trying the web interface the way people use it: Keycloak with a ready realm `ostrog` (a browser client, a machine client and eight test people), and MinIO as the store for uploaded files, shared by both Ostrog processes.
+
+```bash
+make env
+docker compose --project-directory deploy -f deploy/compose.yaml -f deploy/local/compose.yaml up -d --build --wait
+make seed
+node deploy/local/check-login.mjs alice     # signs in through Keycloak in the installed Chrome
+node deploy/local/functional-tests.mjs      # 55 cases through the web interface and the API
+```
+
+The web interface is at `http://localhost:8181/ui/`, Keycloak at `http://keycloak.localhost:8085` and the MinIO console at `http://localhost:9001`. The two scripts need Node 22 or newer with the `playwright` package and Chrome. Keycloak reads the realm only into an empty database, so on a stack that already has data run `make down` first. Every password in this overlay, the test people's in [`ostrog-realm.json`](deploy/local/keycloak/ostrog-realm.json) included, is a development value in the repository: keep the stand on `127.0.0.1`.
+
 ### A Kubernetes cluster on your machine
 
 You need `kubectl`, Docker and a local cluster: [kind](https://kind.sigs.k8s.io), minikube or the one in Docker Desktop.
