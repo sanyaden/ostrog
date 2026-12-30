@@ -4,6 +4,10 @@
 export type Lang = "uk" | "en";
 
 const uk = {
+  "files.more": "Показати ще (лишилося {n})",
+  "files.source": "Джерело",
+  "files.sourceHint": "Файл лежить у підключеному сховищі. Ostrog лише читає його: змінити або видалити файл тут не можна.",
+  "files.changed": "Змінено",
   "nav.schemas": "Схеми",
   "nav.unsorted": "Нерозібране",
   "format.data": "Дані",
@@ -579,6 +583,10 @@ const uk = {
 export type Key = keyof typeof uk;
 
 const en: Record<Key, string> = {
+  "files.more": "Show more ({n} left)",
+  "files.source": "Source",
+  "files.sourceHint": "The file lies in a connected store. Ostrog only reads it: it cannot be changed or deleted here.",
+  "files.changed": "Changed",
   "nav.schemas": "Schemas",
   "nav.unsorted": "Unsorted",
   "format.data": "Data",

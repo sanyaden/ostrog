@@ -83,6 +83,9 @@ type Config struct {
 		KeyFile  string `yaml:"key_file"`
 	} `yaml:"tls"`
 
+	// FileSources are buckets whose files are shown where they lie, read only.
+	FileSources []FileSource `yaml:"file_sources"`
+
 	UnityCatalog struct {
 		URL      string `yaml:"url"`
 		TokenEnv string `yaml:"token_env"`
@@ -246,6 +249,7 @@ func (c *Config) validate() error {
 			fail("trino.discover_catalogs needs trino.url and trino.opa_path_key_env")
 		}
 	}
+	c.checkSources(fail)
 	for tc, uc := range c.Trino.Catalogs {
 		if !model.ValidName(tc, 1, 1) || !model.ValidName(uc, 1, 1) {
 			fail("trino.catalogs: invalid mapping %q: %q", tc, uc)
@@ -377,9 +381,10 @@ type Runtime struct {
 	// Schemas keeps what people set about schemas, beside the audit log.
 	Schemas *schemas.Store
 	seen    seen
-	// ReadTrino is set once the gateway answers: Trino asks it for permission to read the
-	// metadata views, so before that the discovery leaves Trino's catalogs alone.
-	ReadTrino atomic.Bool
+	// Serving is set once the listeners answer. Trino asks the gateway for permission to
+	// read the metadata views, and a large bucket takes a while to look through, so
+	// before that the discovery leaves both alone.
+	Serving atomic.Bool
 
 	followMu sync.Mutex
 	follows  map[string]*following
@@ -752,6 +757,9 @@ func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
 		}
 		rt.Uploads.MaxBytes, rt.Uploads.Extensions, rt.Uploads.Grace = c.Uploads.MaxBytes, c.Uploads.Extensions, time.Duration(c.Uploads.Grace)
 		rt.Requests.Files = rt.Uploads
+		if err := rt.connectSources(); err != nil {
+			return nil, err
+		}
 		if err := rt.Uploads.Load(ctx); err != nil {
 			// A stored file that no longer fits the configuration stays closed; the
 			// service still starts.
@@ -928,7 +936,8 @@ type DiscoveryResult struct {
 	Invalid      int      `json:"invalid"`                // names ostrog cannot govern
 	Schemas      int      `json:"schemas"`                // schemas seen, empty ones included
 	Conflicts    []string `json:"conflicts,omitempty"`    // the name belongs to a registered object of another type
-	Failed       []string `json:"failed,omitempty"`       // Trino catalogs that could not be read
+	Failed       []string `json:"failed,omitempty"`       // Trino catalogs and buckets that could not be read
+	Partial      []string `json:"partial,omitempty"`      // buckets that hold more files than are shown
 
 	found   map[string]Found
 	schemas map[string]string
@@ -948,7 +957,7 @@ func (rt *Runtime) Discover(ctx context.Context) (DiscoveryResult, error) {
 
 func (rt *Runtime) discover(ctx context.Context) (DiscoveryResult, error) {
 	res := DiscoveryResult{found: map[string]Found{}, schemas: map[string]string{}}
-	if rt.Catalog == nil && len(rt.Config.Trino.DiscoverCatalogs) == 0 {
+	if rt.Catalog == nil && len(rt.Config.Trino.DiscoverCatalogs)+len(rt.Config.FileSources) == 0 {
 		return res, errors.New("unity catalog is not configured")
 	}
 	if rt.Catalog != nil {
@@ -965,7 +974,7 @@ func (rt *Runtime) discover(ctx context.Context) (DiscoveryResult, error) {
 		}
 	}
 	for _, tc := range rt.Config.Trino.DiscoverCatalogs {
-		if !rt.ReadTrino.Load() {
+		if !rt.Serving.Load() {
 			rt.keepSeen(rt.Config.Trino.Catalogs[tc], &res)
 			continue
 		}
@@ -977,6 +986,7 @@ func (rt *Runtime) discover(ctx context.Context) (DiscoveryResult, error) {
 			rt.keepSeen(rt.Config.Trino.Catalogs[tc], &res)
 		}
 	}
+	rt.discoverFiles(ctx, &res)
 	sort.Strings(res.Unclassified)
 	sort.Strings(res.Conflicts)
 	res.Schemas = len(res.schemas)
@@ -1003,7 +1013,7 @@ func (rt *Runtime) discoverSchema(ctx context.Context, full string, res *Discove
 				t = one
 			}
 		}
-		rt.found(name, t.Type(), t.Comment, t.Columns, res)
+		rt.found(model.Resource{Name: name, Type: t.Type(), Comment: t.Comment}, "", t.Columns, res)
 	}
 	for _, kind := range rt.Config.UnityCatalog.DiscoverTypes {
 		var list func(context.Context, string, string) ([]catalog.Asset, error)
@@ -1025,14 +1035,15 @@ func (rt *Runtime) discoverSchema(ctx context.Context, full string, res *Discove
 			return err
 		}
 		for _, a := range assets {
-			rt.found(full+"."+a.Name, kind, a.Comment, a.Columns, res)
+			rt.found(model.Resource{Name: full + "." + a.Name, Type: kind, Comment: a.Comment}, "", a.Columns, res)
 		}
 	}
 	return nil
 }
 
 // found registers one object of the catalog, or adds to it what was not known.
-func (rt *Runtime) found(name, kind, comment string, columns []catalog.Column, res *DiscoveryResult) {
+func (rt *Runtime) found(o model.Resource, title string, columns []catalog.Column, res *DiscoveryResult) {
+	name, kind := o.Name, o.Type
 	if !model.ValidName(name, 3, 3) {
 		res.Invalid++
 		return
@@ -1042,10 +1053,10 @@ func (rt *Runtime) found(name, kind, comment string, columns []catalog.Column, r
 		cat, schema, _ := model.SplitName(name)
 		if rt.Objects.SchemaDefault(cat+"."+schema) == "" {
 			res.Unclassified = append(res.Unclassified, name)
-			res.found[name] = Found{Name: name, Type: kind, Comment: comment, Columns: len(columns)}
+			res.found[name] = Found{Name: name, Type: kind, Title: title, Format: o.Format, Comment: o.Comment, Columns: len(columns)}
 			return
 		}
-		cur = model.Resource{Name: name, Type: kind, Comment: comment}
+		cur = o
 	} else if cur.Type != "" && cur.Type != kind && (!isTabular(cur.Type) || !isTabular(kind)) {
 		// Unity Catalog lets a volume and a table share a name; Ostrog governs by name.
 		// The object that is registered stays as it is, and the clash is reported.
@@ -1056,7 +1067,11 @@ func (rt *Runtime) found(name, kind, comment string, columns []catalog.Column, r
 	if known && !changed {
 		return
 	}
-	if _, err := rt.Objects.Register(merged); err != nil {
+	register := rt.Objects.Register
+	if kind == uploads.TypeFile {
+		register = rt.Objects.RegisterQuietly
+	}
+	if _, err := register(merged); err != nil {
 		res.Invalid++
 		return
 	}

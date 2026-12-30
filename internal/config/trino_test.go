@@ -42,7 +42,7 @@ func TestDiscoverReadsTheCatalogsOfTrino(t *testing.T) {
 	if res, err := rt.Discover(ctx); err != nil || res.Schemas != 0 {
 		t.Fatalf("before the gateway answers Trino is left alone: %+v %v", res, err)
 	}
-	rt.ReadTrino.Store(true)
+	rt.Serving.Store(true)
 	res, err := rt.Discover(ctx)
 	if err != nil || len(res.Unclassified) != 3 || res.Schemas != 3 || rt.SeenSchemas()["tpch.empty"] != SourceTrino {
 		t.Fatalf("%+v %v", res, err)

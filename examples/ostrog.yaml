@@ -65,6 +65,8 @@ identity:
   #   users: {"oidc:https://idp.example.com/realms/acme:8f14e45f": alice}   # or name people one by one
 
 admin_token_env: OSTROG_ADMIN_TOKEN
+# file_sources:            # show the files of a bucket where they lie, read only; needs uploads
+#   - {name: archive, endpoint: 'https://minio.example.com:9000', bucket: company-docs, access_key_env: OSTROG_ARCHIVE_KEY, secret_key_env: OSTROG_ARCHIVE_SECRET, catalog: files, owner: 'user:alice'}
 # uploads:                 # let people add files; off until a store is configured
 #   dir: /var/lib/ostrog/uploads          # the server's disk, or an S3-compatible store:
 #   s3: {endpoint: 'https://minio.example.com:9000', bucket: ostrog-uploads, access_key_env: OSTROG_S3_ACCESS_KEY, secret_key_env: OSTROG_S3_SECRET_KEY}

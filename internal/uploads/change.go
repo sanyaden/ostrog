@@ -111,6 +111,9 @@ func (s *Service) editable(ctx context.Context, p model.Principal, object, actio
 	if err != nil {
 		return File{}, err
 	}
+	if f.Source != "" {
+		return File{}, ErrReadOnly
+	}
 	if !s.mayEdit(p, object) {
 		if err := s.record(ctx, action+"_refused", p, object, "deny", "no MODIFY on the file"); err != nil {
 			return File{}, err
@@ -234,7 +237,7 @@ func (s *Service) Contents(ctx context.Context, p model.Principal, object string
 		return nil, err
 	}
 	out := []Contents{contentsOf(f)}
-	if !s.versions {
+	if !s.versions || f.Source != "" {
 		return out, nil
 	}
 	rows, err := s.db.QueryContext(ctx, s.q(`SELECT version, file_name, size, sha256, store_key, created, created_by FROM upload_versions WHERE object = ? ORDER BY version DESC`), object)
@@ -273,7 +276,16 @@ func (s *Service) OpenVersion(ctx context.Context, p model.Principal, object str
 		if !allowed {
 			return Contents{}, nil, ErrDenied
 		}
-		body, err := s.Store.Open(ctx, c.key)
+		if !c.Current {
+			body, err := s.Store.Open(ctx, c.key)
+			return c, body, err
+		}
+		f, err := s.Get(ctx, p, object)
+		if err != nil {
+			return Contents{}, nil, err
+		}
+		body, size, err := s.open(ctx, f)
+		c.Size = size
 		return c, body, err
 	}
 	return Contents{}, nil, ErrNotFound

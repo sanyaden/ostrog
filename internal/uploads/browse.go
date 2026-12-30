@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"sort"
 
 	"github.com/sanyaden/ostrog/internal/grants"
 	"github.com/sanyaden/ostrog/internal/model"
@@ -36,6 +37,8 @@ func (s *Service) List(ctx context.Context, p model.Principal) ([]Listed, error)
 	if err != nil {
 		return nil, err
 	}
+	files = append(files, s.remoteFiles()...)
+	sort.Slice(files, func(i, j int) bool { return files[i].Object < files[j].Object })
 	out := []Listed{}
 	security := p.InGroup(s.Authz.Objects.SecurityGroup())
 	for _, f := range files {
@@ -45,6 +48,10 @@ func (s *Service) List(ctx context.Context, p model.Principal) ([]Listed, error)
 		}
 		l := Listed{File: f, DataClass: res.DataClass, Description: res.Comment, Tags: res.Tags, OwnedBy: s.ownerOf(f.Object, f.Owner), Kind: KindOf(f.FileName), MayEdit: s.mayEdit(p, f.Object),
 			Readable: s.MayRead(p, f.Object), MayDelete: s.mayDelete(p, f.Object, f.Owner)}
+		if f.Source != "" {
+			l.MayEdit, l.MayDelete = false, false // the bucket is only read
+			l.OwnedBy = s.nearestOwner(f.Object)
+		}
 		l.DeleteWaits = l.MayDelete && !security && s.Protected(res.DataClass)
 		out = append(out, l)
 	}
@@ -52,6 +59,15 @@ func (s *Service) List(ctx context.Context, p model.Principal) ([]Listed, error)
 		return nil, err
 	}
 	return out, nil
+}
+
+func (s *Service) nearestOwner(object string) string {
+	for _, a := range model.Ancestors(object) {
+		if o := s.Authz.Grants.Owner(a); o != "" {
+			return o
+		}
+	}
+	return ""
 }
 
 // Schemas lists the schemas p may add files to, from the names given.
@@ -114,7 +130,7 @@ func (s *Service) Preview(ctx context.Context, p model.Principal, object string)
 	case ext != "csv" && ext != "tsv" && ext != "xlsx" && ext != "parquet" && !contains(textExtensions, ext):
 		return Preview{Kind: "none"}, nil
 	}
-	body, err := s.Store.Open(ctx, f.key)
+	body, _, err := s.open(ctx, f)
 	if err != nil {
 		return Preview{}, err
 	}
@@ -172,10 +188,11 @@ func (s *Service) OpenInline(ctx context.Context, p model.Principal, object stri
 	if decision == "deny" {
 		return File{}, "", nil, ErrDenied
 	}
-	body, err := s.Store.Open(ctx, f.key)
+	body, size, err := s.open(ctx, f)
 	if err != nil {
 		return File{}, "", nil, err
 	}
+	f.Size = size
 	head := make([]byte, 512)
 	n, err := io.ReadFull(body, head)
 	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {

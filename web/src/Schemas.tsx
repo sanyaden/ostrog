@@ -27,6 +27,11 @@ function ClassPick({ classes, max, value, disabled, label, onChange }: { classes
   );
 }
 
+/** Where the objects come from, when it is not Unity Catalog. */
+function Source({ of }: { of: string }) {
+  return of === "trino" ? <span className="badge">Trino</span> : of === "s3" ? <span className="badge">S3</span> : null;
+}
+
 function NewSchema({ list, csrf, t, onMade }: { list: SchemaList; csrf: string; t: T; onMade: (name: string) => void }) {
   const [catalog, setCatalog] = useState(list.createIn[0] ?? "");
   const [name, setName] = useState("");
@@ -216,7 +221,7 @@ export function SchemaPage({ name, csrf, base, t, go, onError }: { name: string;
               {s.dataClass ? <ClassBadge name={s.dataClass} /> : <span className="badge warn">{t("schemas.noClass")}</span>}
               <Who name={s.owner} t={t} />
               <span className="muted">{t("catalog.total", { total: s.total })}</span>
-              {s.source === "trino" && <span className="badge">Trino</span>}
+              <Source of={s.source} />
             </div>
           )}
         </div>
@@ -362,7 +367,7 @@ export function UnsortedPage({ csrf, base, t, go, onError }: { csrf: string; bas
           <section key={g.schema} className="card" aria-label={g.schema}>
             <div className="card-head">
               <h2>
-                {g.schema} <span className="count">{g.objects.length}</span> {g.source === "trino" && <span className="badge">Trino</span>}
+                {g.schema} <span className="count">{g.objects.length}</span> <Source of={g.source} />
               </h2>
               {list.mayClassify && (
                 <form
@@ -382,7 +387,7 @@ export function UnsortedPage({ csrf, base, t, go, onError }: { csrf: string; bas
             <div className="asset-meta">
               {g.objects.slice(0, 24).map((o) => (
                 <span key={o.name} className="kind" title={o.comment || kindName(o.type, t)}>
-                  <KindTile type={o.type} size={28} /> {o.name.slice(g.schema.length + 1)}
+                  <KindTile type={o.type} format={o.format} size={28} /> {o.title || o.name.slice(g.schema.length + 1)}
                 </span>
               ))}
               {g.objects.length > 24 && <span className="muted">+{g.objects.length - 24}</span>}

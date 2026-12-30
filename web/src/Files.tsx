@@ -38,6 +38,9 @@ function foldersOf(files: ListedFile[]): [string, number][] {
   return [...m].sort((a, b) => a[0].localeCompare(b[0]));
 }
 
+/** How many files are drawn at once; the rest follow on request. */
+const STEP = 200;
+
 const GRID_KEY = "ostrog.files.grid";
 
 /** Every uploaded file the person may see: by schema and type, with what they may do to each. */
@@ -96,6 +99,9 @@ export function FilesPage({ csrf, lang, uploading, t, objectAddress, onOpen, onG
     return out;
   }, [files, schema, folder, kind, text, sort, lang]);
 
+  const [upTo, setUpTo] = useState(STEP);
+  useEffect(() => setUpTo(STEP), [schema, folder, kind, text]);
+  const drawn = list.slice(0, upTo);
   const shown = (files ?? []).find((f) => f.object === open) ?? null;
   const place = (files ?? []).filter((f) => (schema === "" || schemaOf(f.object) === schema) && inside(f.folder, folder));
   const chosen = (files ?? []).filter((f) => picked.includes(f.object) && f.mayDelete);
@@ -236,7 +242,7 @@ export function FilesPage({ csrf, lang, uploading, t, objectAddress, onOpen, onG
               <p className="empty">{t(files.length === 0 ? "files.empty" : "files.noMatch")}</p>
             ) : grid ? (
               <div className="grid">
-                {list.map((f) => (
+                {drawn.map((f) => (
                   <article key={f.object} className={open === f.object ? "file-card open" : "file-card"} aria-label={f.fileName}>
                     {tick(f)}
                     <KindTile type="file" format={f.kind} size={52} />
@@ -267,7 +273,7 @@ export function FilesPage({ csrf, lang, uploading, t, objectAddress, onOpen, onG
                   </tr>
                 </thead>
                 <tbody>
-                  {list.map((f) => (
+                  {drawn.map((f) => (
                     <tr key={f.object}>
                       <td className="narrow">{tick(f)}</td>
                       <th scope="row">
@@ -276,7 +282,8 @@ export function FilesPage({ csrf, lang, uploading, t, objectAddress, onOpen, onG
                           <span>
                             <a href={objectAddress(f.object)} onClick={(e) => onOpen(e, f.object)}>
                               {f.fileName}
-                            </a>
+                            </a>{" "}
+                            {f.source && <span className="badge">S3</span>}
                             <span className="sub">{f.description || (f.folder ? f.folder + "/" : f.object)}</span>
                           </span>
                         </span>
@@ -306,6 +313,13 @@ export function FilesPage({ csrf, lang, uploading, t, objectAddress, onOpen, onG
                 </tbody>
               </table>
             )}
+            {list.length > drawn.length && (
+              <p className="pager">
+                <button type="button" onClick={() => setUpTo(upTo + STEP)}>
+                  {t("files.more", { n: list.length - drawn.length })}
+                </button>
+              </p>
+            )}
           </div>
           {shown && (
             <aside className="look" aria-label={t("files.previewOf", { file: shown.fileName })}>
@@ -331,6 +345,15 @@ export function FilesPage({ csrf, lang, uploading, t, objectAddress, onOpen, onG
                 <dd>
                   <Who name={shown.ownedBy} t={t} />
                 </dd>
+                {shown.source && (
+                  <>
+                    <dt>{t("files.source")}</dt>
+                    <dd>
+                      <span className="badge">S3</span> {shown.source}
+                      <span className="sub">{t("files.sourceHint")}</span>
+                    </dd>
+                  </>
+                )}
               </dl>
               {shown.readable && (
                 <p>
@@ -339,7 +362,7 @@ export function FilesPage({ csrf, lang, uploading, t, objectAddress, onOpen, onG
                   </a>
                 </p>
               )}
-              <FileTools key={shown.object} object={shown.object} folder={shown.folder} version={shown.version} mayEdit={shown.mayEdit} readable={shown.readable} csrf={csrf} lang={lang} t={t} onDone={load} />
+              {!shown.source && <FileTools key={shown.object} object={shown.object} folder={shown.folder} version={shown.version} mayEdit={shown.mayEdit} readable={shown.readable} csrf={csrf} lang={lang} t={t} onDone={load} />}
             </aside>
           )}
         </div>

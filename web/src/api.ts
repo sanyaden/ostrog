@@ -520,12 +520,14 @@ export interface UploadedFile {
   created: string;
   folder: string;
   version: number;
+  /** The connected bucket the file lies in; empty for a file added here. */
+  source: string;
 }
 
 function uploaded(v: unknown): UploadedFile | null {
   const b = v as Record<string, unknown> | null;
   if (!b || typeof b.object !== "string") return null;
-  return { object: b.object, fileName: str(b.file_name), size: typeof b.size === "number" ? b.size : 0, sha256: str(b.sha256), owner: str(b.owner), created: str(b.created), folder: str(b.folder), version: typeof b.version === "number" ? b.version : 1 };
+  return { object: b.object, fileName: str(b.file_name), size: typeof b.size === "number" ? b.size : 0, sha256: str(b.sha256), owner: str(b.owner), created: str(b.created), folder: str(b.folder), version: typeof b.version === "number" ? b.version : 1, source: str(b.source) };
 }
 
 /** Sends a file into a schema. An empty name or class leaves the choice to the service. */
@@ -1141,7 +1143,7 @@ export interface UnsortedGroup {
   schema: string;
   source: string;
   maxClass: string;
-  objects: { name: string; type: string; comment: string; columns: number }[];
+  objects: { name: string; type: string; title: string; format: string; comment: string; columns: number }[];
 }
 
 /** What was found and stays closed until its schema gets a class. */
@@ -1150,7 +1152,7 @@ export async function unsorted(): Promise<{ groups: UnsortedGroup[]; classes: st
   const b = body as Record<string, unknown>;
   if (!Array.isArray(b.groups)) throw new ApiError(200);
   return {
-    groups: b.groups.map((g: Record<string, unknown>) => ({ schema: str(g.schema), source: str(g.source), maxClass: str(g.max_class), objects: (Array.isArray(g.objects) ? g.objects : []).map((o: Record<string, unknown>) => ({ name: str(o.name), type: str(o.type), comment: str(o.comment), columns: typeof o.columns === "number" ? o.columns : 0 })) })),
+    groups: b.groups.map((g: Record<string, unknown>) => ({ schema: str(g.schema), source: str(g.source), maxClass: str(g.max_class), objects: (Array.isArray(g.objects) ? g.objects : []).map((o: Record<string, unknown>) => ({ name: str(o.name), type: str(o.type), title: str(o.title), format: str(o.format), comment: str(o.comment), columns: typeof o.columns === "number" ? o.columns : 0 })) })),
     classes: strings(b.classes),
     mayClassify: b.may_classify === true,
   };

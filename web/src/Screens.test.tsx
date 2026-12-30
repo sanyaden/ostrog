@@ -327,3 +327,17 @@ describe("Schemas", () => {
     expect(screen.queryByRole("button", { name: "Відкрити" })).toBeNull();
   });
 });
+
+describe("Files of a connected bucket", () => {
+  it("offers no change to them, says where they lie, and draws a long list in parts", async () => {
+    const many = Array.from({ length: 230 }, (_, i) => file(`files.docs.f${i}`, `f${i}.csv`, i, { source: "archive", may_edit: false, may_delete: false, sha256: "" }));
+    open("files", { "/v1/files": { status: 200, body: { files: many } }, "/v1/files/files.docs.f0/preview": { status: 200, body: { kind: "none" } } });
+    expect(await screen.findAllByRole("rowheader")).toHaveLength(200);
+    fireEvent.click(screen.getByRole("button", { name: "Показати ще (лишилося 30)" }));
+    expect(screen.getAllByRole("rowheader")).toHaveLength(230);
+    fireEvent.click(screen.getByRole("button", { name: "Перегляд: f0.csv" }));
+    expect(await screen.findByText(/Ostrog лише читає його/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Перемістити" })).toBeNull();
+    expect(calls.some((c) => c.path.endsWith("/contents"))).toBe(false);
+  });
+});

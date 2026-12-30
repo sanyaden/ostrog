@@ -480,6 +480,16 @@ func schemaOf(name string) string {
 // with no default, registration is rejected. Replacing an object never lowers its class:
 // the higher of the stored and the new class is kept, because lowering needs a review.
 func (r *Registry) Register(res model.Resource) (model.Resource, error) {
+	return r.register(res, false)
+}
+
+// RegisterQuietly is Register without an event for each object, for a run that brings
+// thousands and is on record as one.
+func (r *Registry) RegisterQuietly(res model.Resource) (model.Resource, error) {
+	return r.register(res, true)
+}
+
+func (r *Registry) register(res model.Resource, quiet bool) (model.Resource, error) {
 	if !model.ValidName(res.Name, 3, 3) {
 		return model.Resource{}, fmt.Errorf("object name %q must be catalog.schema.object", res.Name)
 	}
@@ -528,6 +538,9 @@ func (r *Registry) Register(res model.Resource) (model.Resource, error) {
 	r.overlayLocked(&cp) // stored changes win over what a registration brings
 	out := cp.Clone()
 	r.mu.Unlock()
+	if quiet {
+		return out, nil
+	}
 	detail := "class " + out.DataClass
 	if kept != "" {
 		detail += " (kept; registration asked for " + kept + ", lowering needs a review)"

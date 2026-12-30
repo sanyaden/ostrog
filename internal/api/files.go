@@ -22,7 +22,7 @@ func fileFailed(w http.ResponseWriter, err error) bool {
 		return false
 	case errors.Is(err, uploads.ErrNotFound):
 		fail(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, uploads.ErrDenied), errors.Is(err, uploads.ErrNotEditor):
+	case errors.Is(err, uploads.ErrDenied), errors.Is(err, uploads.ErrNotEditor), errors.Is(err, uploads.ErrReadOnly):
 		fail(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, uploads.ErrNotShown):
 		fail(w, http.StatusUnsupportedMediaType, err.Error())
