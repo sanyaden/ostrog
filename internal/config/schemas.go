@@ -23,12 +23,15 @@ import (
 const (
 	SourceUnity = "unity_catalog"
 	SourceTrino = "trino"
+	SourceFiles = "s3"
 )
 
 // Found is an object the discovery saw and left closed, because its schema has no data class.
 type Found struct {
 	Name    string `json:"name"`
 	Type    string `json:"type"`
+	Title   string `json:"title,omitempty"`  // what people know it by, when that is not the name
+	Format  string `json:"format,omitempty"` // the kind of a file
 	Comment string `json:"comment,omitempty"`
 	Columns int    `json:"columns"`
 }
@@ -180,7 +183,7 @@ func (rt *Runtime) discoverTrino(ctx context.Context, tc string, res *DiscoveryR
 			continue
 		}
 		k := t[0] + "." + t[1]
-		rt.found(cat+"."+k, catalog.Table{TableType: t[2]}.Type(), "", byTable[k], res)
+		rt.found(model.Resource{Name: cat + "." + k, Type: catalog.Table{TableType: t[2]}.Type()}, "", byTable[k], res)
 	}
 	return nil
 }

@@ -287,13 +287,26 @@ export function ObjectPageView({ name, csrf, security, lang, t, back, onBack, on
                       <dd>{page.file.fileName}</dd>
                       <dt>{t("file.size")}</dt>
                       <dd>{t("file.bytes", { n: page.file.size })}</dd>
-                      <dt>SHA-256</dt>
+                      {page.file.sha256 && (
+                        <>
+                          <dt>SHA-256</dt>
+                          <dd>
+                            <code>{page.file.sha256}</code>
+                          </dd>
+                        </>
+                      )}
+                      {page.file.source && (
+                        <>
+                          <dt>{t("files.source")}</dt>
+                          <dd>
+                            S3, {page.file.source}
+                            {page.file.folder && ", " + page.file.folder + "/"} <span className="sub">{t("files.sourceHint")}</span>
+                          </dd>
+                        </>
+                      )}
+                      <dt>{t(page.file.source ? "files.changed" : "file.added")}</dt>
                       <dd>
-                        <code>{page.file.sha256}</code>
-                      </dd>
-                      <dt>{t("file.added")}</dt>
-                      <dd>
-                        {page.file.owner}, {Number.isNaN(Date.parse(page.file.created)) ? page.file.created : new Date(page.file.created).toLocaleString(lang)}
+                        {page.file.owner && page.file.owner + ", "}{Number.isNaN(Date.parse(page.file.created)) ? page.file.created : new Date(page.file.created).toLocaleString(lang)}
                       </dd>
                     </dl>
                     {page.actions.some((a) => a.action === "download" && a.allowed) ? (
@@ -301,7 +314,7 @@ export function ObjectPageView({ name, csrf, security, lang, t, back, onBack, on
                     ) : (
                       <p className="hint">{t("file.noDownload")}</p>
                     )}
-                    <FileTools object={page.name} folder={page.file.folder} version={page.file.version} mayEdit={page.actions.some((a) => a.action === "edit_description" && a.allowed)} readable={page.readable} csrf={csrf} lang={lang} t={t} onDone={load} />
+                    {!page.file.source && <FileTools object={page.name} folder={page.file.folder} version={page.file.version} mayEdit={page.actions.some((a) => a.action === "edit_description" && a.allowed)} readable={page.readable} csrf={csrf} lang={lang} t={t} onDone={load} />}
                     {page.actions.some((a) => a.action === "delete" && a.allowed) && (
                       <DeleteFile
                         name={page.name}

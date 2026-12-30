@@ -506,6 +506,30 @@ uploads:
 
 With the `disk` store several processes need the same directory; with `s3` they share the bucket. The S3 store is tested on every pull request against an S3-compatible server that checks request signatures (Versity Gateway); MinIO, Ceph and AWS S3 speak the same protocol but are not part of the tests. Other kinds of storage (Azure Blob, Google Cloud Storage) are not supported. Engines do not read these files: Trino and the credential guard do not know them. A deletion never covers more than one file, and rule files do not decide deletions.
 
+### Connected buckets
+
+Files that already lie in a bucket of an S3-compatible store (MinIO, Ceph, AWS S3) are shown where they lie. Ostrog lists and reads the bucket and never writes to it, so give it a key that may only list the bucket and get its objects. Uploads have to be configured.
+
+```yaml
+file_sources:
+  - name: archive                          # what people see as the source
+    endpoint: https://minio.example.com:9000
+    bucket: company-docs
+    folder: shared/                        # optional: only what is below it
+    access_key_env: OSTROG_ARCHIVE_KEY     # names of environment variables, never the keys
+    secret_key_env: OSTROG_ARCHIVE_SECRET
+    catalog: files                         # a catalog of its own, not one of Unity Catalog or Trino
+    owner: user:alice                      # owns the catalog until ownership is passed on
+    schemas: {"HR documents": files.hr}    # optional: a folder at the top into a schema of your choice
+    max_files: 10000                       # the default; the listing stops there and says so in the service log
+```
+
+- **Where files go.** A folder at the top of the bucket is a schema (`Звіти 2026` is `files.zvity_2026`), files at the top are in `files.root`, and deeper folders are folders. An object is named after its file with a mark made from the whole key, so two files never share a name. Keys with a part that begins with a dot, and the leftovers of table formats, are left out.
+- **Closed first.** What is found waits in Unsorted until security gives its schema a class. After that a file has a class, tags, a description, grants, a preview and a page like an uploaded one, and policies apply. Every read is in the audit log.
+- **Read only.** Moving, new versions and deleting are refused. Whoever has the bucket's own keys still reads it past Ostrog.
+- **Following the bucket.** It is listed again with every discovery (`unity_catalog.discover_interval`, 5 minutes by default) by every process: new files appear, removed ones are closed, changed ones are read anew. Up to 200 new or changed CSV, Excel and Parquet files in one run are opened for their columns. The files are on record as one run, not one by one. A bucket that does not answer keeps what was known about it. After a restart the files are back once the first listing is done.
+- **Renaming** a file in the bucket makes another object: its description, tags and grants of its own do not follow.
+
 ### Schemas
 
 A schema's default class decides what happens to an object found or added in it. Classes start in `tags.yaml` (`schema_defaults`, `schema_max`); the Schemas screen and the API set the rest:

@@ -55,6 +55,9 @@ func (s *Service) NeedsSecurity(ctx context.Context, p model.Principal, object s
 	if err != nil {
 		return false, err
 	}
+	if f.Source != "" {
+		return false, ErrReadOnly
+	}
 	if !s.mayDelete(p, object, f.Owner) {
 		if err := s.record(ctx, "upload.delete_refused", p, object, "deny", "neither the owner nor a holder of MANAGE"); err != nil {
 			return false, err
@@ -109,7 +112,7 @@ func (s *Service) mayDelete(p model.Principal, object, owner string) bool {
 // MayDelete reports whether p may delete the uploaded file, for the object's page.
 func (s *Service) MayDelete(ctx context.Context, p model.Principal, object string) bool {
 	f, err := s.Get(ctx, p, object)
-	return err == nil && s.mayDelete(p, object, f.Owner)
+	return err == nil && f.Source == "" && s.mayDelete(p, object, f.Owner)
 }
 
 // Delete closes an uploaded file at once: it leaves the catalog and nobody can read it.
@@ -122,6 +125,9 @@ func (s *Service) Delete(ctx context.Context, p model.Principal, object string) 
 	f, err := s.Get(ctx, p, object)
 	if err != nil {
 		return time.Time{}, err
+	}
+	if f.Source != "" {
+		return time.Time{}, ErrReadOnly
 	}
 	if !s.mayDelete(p, object, f.Owner) {
 		if err := s.record(ctx, "upload.delete_refused", p, object, "deny", "neither the owner nor a holder of MANAGE"); err != nil {

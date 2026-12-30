@@ -402,11 +402,20 @@ func clean(v string) string {
 // columnsOf returns the columns of a stored table file, fit for the catalog. A file
 // without columns, or one that cannot be read, has none.
 func (s *Service) columnsOf(ctx context.Context, fileName, key string) []model.Column {
+	return s.columnsIn(ctx, File{FileName: fileName, key: key})
+}
+
+func hasColumns(fileName string) bool {
 	ext := extOf(fileName)
-	if ext != "csv" && ext != "tsv" && ext != "xlsx" && ext != "parquet" {
+	return ext == "csv" || ext == "tsv" || ext == "xlsx" || ext == "parquet"
+}
+
+func (s *Service) columnsIn(ctx context.Context, f File) []model.Column {
+	if !hasColumns(f.FileName) {
 		return nil
 	}
-	body, err := s.Store.Open(ctx, key)
+	ext := extOf(f.FileName)
+	body, _, err := s.open(ctx, f)
 	if err != nil {
 		return nil
 	}

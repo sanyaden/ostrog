@@ -58,8 +58,12 @@ type File struct {
 	Changed   *time.Time `json:"changed,omitempty"`
 	ChangedBy string     `json:"changed_by,omitempty"`
 
+	// Source names the connected bucket the file lies in; empty for a file added here.
+	Source string `json:"source,omitempty"`
+
 	class, description, key string
 	columns                 []model.Column
+	remote                  *Source
 }
 
 // Request describes an upload.
@@ -97,6 +101,9 @@ type Service struct {
 
 	db       *sql.DB
 	postgres bool
+	// Sources are the connected buckets; remotes is what each held when it was last read.
+	Sources []*Source
+	remotes map[string]map[string]remote
 	// settings says that the table of stored settings exists.
 	settings bool
 	// versions says that the table of earlier contents exists.
@@ -420,6 +427,9 @@ func (s *Service) Get(ctx context.Context, p model.Principal, object string) (Fi
 	if _, ok := s.Authz.Browse(p, object); !ok {
 		return File{}, ErrNotFound
 	}
+	if f, ok := s.remoteFile(object); ok {
+		return f, nil
+	}
 	f, err := scan(s.db.QueryRowContext(ctx, s.q(`SELECT `+columns+` FROM uploads WHERE object = ? AND deleted = ''`), object))
 	if errors.Is(err, sql.ErrNoRows) {
 		return File{}, ErrNotFound
@@ -450,10 +460,11 @@ func (s *Service) Open(ctx context.Context, p model.Principal, object string) (F
 	if err := s.record(ctx, "upload.read", p, object, "allow", fmt.Sprintf("%d bytes", f.Size)); err != nil {
 		return File{}, nil, err
 	}
-	body, err := s.Store.Open(ctx, f.key)
+	body, size, err := s.open(ctx, f)
 	if err != nil {
 		return File{}, nil, err
 	}
+	f.Size = size
 	return f, body, nil
 }
 

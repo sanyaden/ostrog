@@ -442,7 +442,7 @@ func fileAnswer(w http.ResponseWriter, v any, err error) {
 		writeJSON(w, http.StatusOK, v)
 	case errors.Is(err, uploads.ErrNotFound):
 		fail(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, uploads.ErrNotYours):
+	case errors.Is(err, uploads.ErrNotYours), errors.Is(err, uploads.ErrReadOnly):
 		fail(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, uploads.ErrGone):
 		fail(w, http.StatusGone, err.Error())
