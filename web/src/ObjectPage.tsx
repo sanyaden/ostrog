@@ -2,10 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 import { type FormEvent, type KeyboardEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useState } from "react";
 import { ApiError, type ObjectPage, changeClass, deleteFile, fileAddress, objectPage } from "./api";
-import { Tags } from "./Bits";
+import { AccessPanel } from "./Access";
+import { ObjectAudit } from "./Audit";
+import { ClassBadge, KindTile, Tags, Who, bytes, kindName } from "./Bits";
 import { Icon } from "./Icon";
 import type { Key } from "./i18n";
 import { EditForm, History, RuleHint } from "./ObjectEdit";
+import { FileTools } from "./FileTools";
+import { Preview } from "./Preview";
 import { Requests } from "./Requests";
 
 type T = (key: Key, vars?: Record<string, string | number>) => string;
@@ -43,8 +47,8 @@ function ClassChange({ page, csrf, t, outcome, setOutcome, onDone, onError }: { 
   };
 
   return (
-    <section aria-labelledby="actions-title">
-      <h2 id="actions-title">{t("object.actions")}</h2>
+    <section aria-labelledby="actions-title" className="card">
+      <h2 id="actions-title">{t("catalog.class")}</h2>
       {action.allowed ? (
         <form className="inline-form" onSubmit={submit}>
           <label>
@@ -128,10 +132,10 @@ function DeleteFile({ name, csrf, lang, t, waits, onDeleted, onWaiting, onRefuse
   );
 }
 
-const TABS = ["overview", "edit", "requests", "history"] as const;
+const TABS = ["overview", "access", "requests", "history", "activity"] as const;
 type Tab = (typeof TABS)[number];
 
-export function ObjectPageView({ name, csrf, lang, t, back, onBack, onError }: { name: string; csrf: string; lang: string; t: T; back: string; onBack: (e: MouseEvent<HTMLAnchorElement>) => void; onError: (error: ApiError) => ReactNode }) {
+export function ObjectPageView({ name, csrf, security, lang, t, back, onBack, onError }: { name: string; csrf: string; security: boolean; lang: string; t: T; back: string; onBack: (e: MouseEvent<HTMLAnchorElement>) => void; onError: (error: ApiError) => ReactNode }) {
   const [page, setPage] = useState<ObjectPage | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const [loading, setLoading] = useState(true);
@@ -158,6 +162,7 @@ export function ObjectPageView({ name, csrf, lang, t, back, onBack, onError }: {
     setOutcome(null);
     setDeletedUntil(null);
     setTab("overview");
+    setForms(false);
     load();
   }, [load]);
   const saved = () => {
@@ -165,11 +170,15 @@ export function ObjectPageView({ name, csrf, lang, t, back, onBack, onError }: {
     load();
   };
 
-  const mayEdit = page?.actions.some((a) => a.action === "edit_description" || a.action === "change_class") ?? false;
+  const mayEdit = page?.actions.some((a) => (a.action === "edit_description" || a.action === "change_class") && a.allowed) ?? false;
+  const mayAsk = page?.actions.some((a) => a.action === "request_change" && a.allowed) ?? false;
+  const [forms, setForms] = useState(false);
   const mayHistory = page?.actions.some((a) => a.action === "see_history" && a.allowed) ?? false;
-  const tabs = TABS.filter((name) => (name === "edit" ? mayEdit : name === "history" ? mayHistory : true));
+  const tabs = TABS.filter((name) => (name === "history" ? mayHistory : name === "activity" ? security : true));
   const shown = tabs.includes(tab) ? tab : "overview";
-  const label = (name: Tab) => t(name === "overview" ? "object.tab.overview" : name === "edit" ? "object.tab.edit" : name === "requests" ? "requests.title" : "history.title");
+  // The forms are part of the overview: from another tab the button leads back to them.
+  const editing = forms && shown === "overview";
+  const label = (name: Tab) => t(name === "overview" ? "object.tab.overview" : name === "access" ? "object.tab.access" : name === "activity" ? "object.tab.activity" : name === "requests" ? "requests.title" : "history.title");
   // Arrow keys move between the tabs, as the pattern for tabs asks.
   const onKey = (event: KeyboardEvent<HTMLDivElement>) => {
     const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
@@ -182,18 +191,56 @@ export function ObjectPageView({ name, csrf, lang, t, back, onBack, onError }: {
 
   return (
     <section aria-labelledby="page-title">
-      <p className="crumbs">
+      <nav className="crumbs" aria-label={t("object.crumbs")}>
         <a href={back} onClick={onBack}>
           <Icon name="back" size={14} />
           {t("object.back")}
         </a>
-      </p>
-      <div className="object-head">
-        <span className="object-icon" aria-hidden="true">
-          <Icon name="table" size={20} />
-        </span>
-        <h1 id="page-title">{name}</h1>
-      </div>
+        <span className="muted">{name.split(".").slice(0, -1).join(" / ")}</span>
+      </nav>
+      <header className="object-head">
+        <KindTile type={page?.type ?? ""} format={page?.format} size={52} />
+        <div className="grow">
+          <h1 id="page-title">{name}</h1>
+          {page && deletedUntil === null && (
+            <div className="asset-meta">
+              <span>{kindName(page.type, t)}</span>
+              <ClassBadge name={page.dataClass} />
+              <span className={page.readable ? "badge ok wrap" : "badge warn wrap"}>{page.readable ? (page.rowFiltered ? t("object.filtered") : t("object.readable")) : t("object.notReadable")}</span>
+              {page.columns.length > 0 && <span className="muted">{t("object.columnsN", { n: page.columns.length })}</span>}
+              {page.file && <span className="muted">{bytes(page.file.size, lang)}</span>}
+            </div>
+          )}
+        </div>
+        {page && deletedUntil === null && (
+          <div className="actions">
+            {page.actions.some((a) => a.action === "download" && a.allowed) && (
+              <a className="button" href={fileAddress(page.name)} download>
+                {t("file.download")}
+              </a>
+            )}
+            {(mayEdit || editing) && (
+              <button
+                type="button"
+                className={editing ? "" : "primary"}
+                aria-expanded={editing}
+                onClick={() => {
+                  setTab("overview");
+                  setForms(!editing);
+                }}
+              >
+                <Icon name={editing ? "close" : "edit"} size={16} />
+                {t(editing ? "object.editDone" : "object.edit")}
+              </button>
+            )}
+            {!mayEdit && mayAsk && (
+              <button type="button" onClick={() => setTab("requests")}>
+                {t("object.ask")}
+              </button>
+            )}
+          </div>
+        )}
+      </header>
       {loading && (
         <p role="status" className="loading">
           {t("object.loading")}
@@ -219,25 +266,21 @@ export function ObjectPageView({ name, csrf, lang, t, back, onBack, onError }: {
           </div>
           <div role="tabpanel" id="tab-panel" aria-labelledby={"tab-" + shown}>
             {shown === "overview" && (
-              <>
-                <dl className="facts">
-                  <dt>{t("catalog.type")}</dt>
-                  <dd>{page.type || t("catalog.none")}</dd>
-                  <dt>{t("catalog.class")}</dt>
-                  <dd>{page.dataClass && <span className="badge class">{page.dataClass}</span>}</dd>
-                  <dt>{t("catalog.owner")}</dt>
-                  <dd>{page.owner || t("catalog.none")}</dd>
-                  <dt>{t("catalog.tags")}</dt>
-                  <dd>{Object.keys(page.tags).length > 0 ? <Tags tags={page.tags} /> : t("catalog.none")}</dd>
-                  <dt>{t("catalog.description")}</dt>
-                  <dd>{page.comment || t("catalog.none")}</dd>
-                  <dt>{t("object.reading")}</dt>
-                  <dd>
-                    <span className={page.readable ? "badge ok wrap" : "badge warn wrap"}>{page.readable ? (page.rowFiltered ? t("object.filtered") : t("object.readable")) : t("object.notReadable")}</span>
-                  </dd>
-                </dl>
+              <div className="two">
+                <div className="main-col">
+                  {editing ? (
+                    <>
+                      <EditForm key={page.comment + "|" + JSON.stringify(page.tags)} page={page} csrf={csrf} t={t} onDone={saved} onError={setError} />
+                      <ClassChange key={page.dataClass} page={page} csrf={csrf} t={t} outcome={outcome} setOutcome={setOutcome} onDone={saved} onError={setError} />
+                    </>
+                  ) : (
+                    <section className="card" aria-labelledby="text-title">
+                      <h2 id="text-title">{t("catalog.description")}</h2>
+                      <p className={page.comment ? "prose" : "muted"}>{page.comment || t("catalog.noText")}</p>
+                    </section>
+                  )}
                 {page.file && (
-                  <section aria-labelledby="file-title">
+                  <section aria-labelledby="file-title" className="card">
                     <h2 id="file-title">{t("file.title")}</h2>
                     <dl className="facts">
                       <dt>{t("file.name")}</dt>
@@ -254,14 +297,11 @@ export function ObjectPageView({ name, csrf, lang, t, back, onBack, onError }: {
                       </dd>
                     </dl>
                     {page.actions.some((a) => a.action === "download" && a.allowed) ? (
-                      <p>
-                        <a className="button" href={fileAddress(page.name)} download>
-                          {t("file.download")}
-                        </a>
-                      </p>
+                      <Preview key={page.file.version} object={page.name} t={t} />
                     ) : (
                       <p className="hint">{t("file.noDownload")}</p>
                     )}
+                    <FileTools object={page.name} folder={page.file.folder} version={page.file.version} mayEdit={page.actions.some((a) => a.action === "edit_description" && a.allowed)} readable={page.readable} csrf={csrf} lang={lang} t={t} onDone={load} />
                     {page.actions.some((a) => a.action === "delete" && a.allowed) && (
                       <DeleteFile
                         name={page.name}
@@ -277,8 +317,9 @@ export function ObjectPageView({ name, csrf, lang, t, back, onBack, onError }: {
                     )}
                   </section>
                 )}
-                <section aria-labelledby="columns-title" className="results">
-                  <h2 id="columns-title">{t("object.columns")}</h2>
+                {(page.type !== "file" || page.columns.length > 0) && page.type !== "volume" && page.type !== "model" && (
+                <section aria-labelledby="columns-title" className="card results">
+                  <h2 id="columns-title">{t(page.type === "function" ? "object.parameters" : "object.columns")}</h2>
                   {page.columns.length === 0 ? (
                     <p className="empty">{t("object.noColumns")}</p>
                   ) : (
@@ -306,14 +347,30 @@ export function ObjectPageView({ name, csrf, lang, t, back, onBack, onError }: {
                     </table>
                   )}
                 </section>
-              </>
+                )}
+                </div>
+                <aside className="card rail-card" aria-label={t("object.facts")}>
+                  <dl className="rail">
+                    <dt>{t("catalog.owner")}</dt>
+                    <dd>
+                      <Who name={page.owner} t={t} />
+                    </dd>
+                    <dt>{t("catalog.class")}</dt>
+                    <dd>
+                      <ClassBadge name={page.dataClass} />
+                      {page.maxClass && !editing && <span className="sub">{t("object.class.max", { max: page.maxClass })}</span>}
+                    </dd>
+                    <dt>{t("catalog.tags")}</dt>
+                    <dd>{Object.keys(page.tags).length > 0 ? <Tags tags={page.tags} /> : <span className="muted">{t("catalog.none")}</span>}</dd>
+                    <dt>{t("desc.schema")}</dt>
+                    <dd>{page.name.slice(0, page.name.lastIndexOf("."))}</dd>
+                  </dl>
+                  {!mayEdit && !editing && page.actions.some((a) => a.reason === "needs_modify") && <p className="hint">{t("object.readOnly")}</p>}
+                </aside>
+              </div>
             )}
-            {shown === "edit" && (
-              <>
-                <EditForm key={page.comment + "|" + JSON.stringify(page.tags)} page={page} csrf={csrf} t={t} onDone={saved} onError={setError} />
-                <ClassChange key={page.dataClass} page={page} csrf={csrf} t={t} outcome={outcome} setOutcome={setOutcome} onDone={saved} onError={setError} />
-              </>
-            )}
+            {shown === "access" && <AccessPanel name={page.name} csrf={csrf} t={t} onChanged={load} onError={onError} />}
+            {shown === "activity" && <ObjectAudit name={page.name} lang={lang} t={t} onError={onError} />}
             {shown === "requests" && <Requests page={page} csrf={csrf} stamp={saves} lang={lang} t={t} onDone={load} onError={setError} />}
             {shown === "history" && <History name={page.name} stamp={page.dataClass + "|" + page.comment + "|" + JSON.stringify(page.tags)} lang={lang} t={t} onError={setError} />}
           </div>

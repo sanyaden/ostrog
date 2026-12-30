@@ -78,6 +78,10 @@ type Registry struct {
 	reviews map[int]Review
 	nextID  int
 	onEvent func(Event)
+	// classMu guards classes: the default classes of schemas set at run time. They win
+	// over the configuration's.
+	classMu sync.RWMutex
+	classes map[string]string
 	// persist, when set, stores an accepted change before it takes effect. An error
 	// refuses the change.
 	persist func(Event) error
@@ -397,7 +401,61 @@ func (r *Registry) SecurityGroup() string { return r.cfg.SecurityGroup }
 func (r *Registry) SchemaMax(schema string) string { return r.cfg.SchemaMax[schema] }
 
 // SchemaDefault returns the default class of a schema, or "" if it has none.
-func (r *Registry) SchemaDefault(schema string) string { return r.cfg.SchemaDefaults[schema] }
+func (r *Registry) SchemaDefault(schema string) string {
+	r.classMu.RLock()
+	defer r.classMu.RUnlock()
+	if c := r.classes[schema]; c != "" {
+		return c
+	}
+	return r.cfg.SchemaDefaults[schema]
+}
+
+// CheckSchemaClass reports whether class may be the default of a schema.
+func (r *Registry) CheckSchemaClass(schema, class string) error {
+	return r.CheckClass(schema+".x", class)
+}
+
+// SetSchemaDefaults replaces the default classes set at run time. One the configuration
+// no longer allows is left out, so the schema's new objects stay closed or take the
+// configuration's default.
+func (r *Registry) SetSchemaDefaults(classes map[string]string) {
+	kept := map[string]string{}
+	for s, c := range classes {
+		if model.ValidName(s, 2, 2) && r.CheckSchemaClass(s, c) == nil {
+			kept[s] = c
+		}
+	}
+	r.classMu.Lock()
+	r.classes = kept
+	r.classMu.Unlock()
+}
+
+// Schemas lists every schema the registry knows of: those with a default class or a
+// limit, and those of the registered objects, sorted.
+func (r *Registry) Schemas() []string {
+	seen := map[string]bool{}
+	for _, m := range []map[string]string{r.cfg.SchemaDefaults, r.cfg.SchemaMax} {
+		for s := range m {
+			seen[s] = true
+		}
+	}
+	r.classMu.RLock()
+	for s := range r.classes {
+		seen[s] = true
+	}
+	r.classMu.RUnlock()
+	r.mu.RLock()
+	for name := range r.objects {
+		seen[schemaOf(name)] = true
+	}
+	r.mu.RUnlock()
+	out := make([]string, 0, len(seen))
+	for s := range seen {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
+}
 
 // ValidateTags checks tags against the dictionary. Keys outside the dictionary are rejected.
 func (r *Registry) ValidateTags(t map[string]string) error {
@@ -426,7 +484,7 @@ func (r *Registry) Register(res model.Resource) (model.Resource, error) {
 		return model.Resource{}, fmt.Errorf("object name %q must be catalog.schema.object", res.Name)
 	}
 	if res.DataClass == "" {
-		res.DataClass = r.cfg.SchemaDefaults[schemaOf(res.Name)]
+		res.DataClass = r.SchemaDefault(schemaOf(res.Name))
 	}
 	if res.DataClass == "" {
 		return model.Resource{}, ErrNoClass
@@ -487,6 +545,26 @@ func (r *Registry) Get(name string) (model.Resource, bool) {
 		return model.Resource{}, false
 	}
 	return o.Clone(), true
+}
+
+// SetColumns replaces the columns of an object that is read again, such as a file with new
+// contents. A column that stays keeps its tags, and stored descriptions apply again.
+func (r *Registry) SetColumns(name string, columns []model.Column) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	o, ok := r.objects[name]
+	if !ok {
+		return
+	}
+	next := make([]model.Column, 0, len(columns))
+	for _, c := range columns {
+		if old, had := o.Column(c.Name); had {
+			c.Tags = old.Tags
+		}
+		next = append(next, c)
+	}
+	o.Columns = next
+	r.overlayLocked(o)
 }
 
 // Unregister takes an object out of the registry, so that it is closed like any object

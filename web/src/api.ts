@@ -95,6 +95,8 @@ export interface Count {
 export interface CatalogItem {
   name: string;
   type: string;
+  /** The kind of a file, such as "document"; empty for anything else. */
+  format: string;
   dataClass: string;
   owner: string;
   comment: string;
@@ -110,6 +112,8 @@ export interface CatalogPage {
   classes: Count[];
   tags: Count[];
   owners: Count[];
+  schemas: Count[];
+  formats: Count[];
 }
 
 export interface CatalogQuery {
@@ -118,6 +122,8 @@ export interface CatalogQuery {
   classes: string[];
   tags: string[];
   owners: string[];
+  schemas: string[];
+  formats: string[];
   offset: number;
 }
 
@@ -131,6 +137,8 @@ export function catalogParams(query: CatalogQuery): URLSearchParams {
   for (const v of query.classes) p.append("class", v);
   for (const v of query.tags) p.append("tag", v);
   for (const v of query.owners) p.append("owner", v);
+  for (const v of query.schemas) p.append("schema", v);
+  for (const v of query.formats) p.append("format", v);
   if (query.offset > 0) p.set("offset", String(query.offset));
   return p;
 }
@@ -157,6 +165,7 @@ export async function searchCatalog(query: CatalogQuery): Promise<CatalogPage> {
     items: b.items.map((i: Record<string, unknown>) => ({
       name: str(i.name),
       type: str(i.type),
+      format: str(i.format),
       dataClass: str(i.data_class),
       owner: str(i.owner),
       comment: str(i.comment),
@@ -167,6 +176,8 @@ export async function searchCatalog(query: CatalogQuery): Promise<CatalogPage> {
     classes: countList(b.classes),
     tags: countList(b.tags),
     owners: countList(b.owners),
+    schemas: b.schemas === undefined ? [] : countList(b.schemas),
+    formats: b.formats === undefined ? [] : countList(b.formats),
   };
 }
 
@@ -213,6 +224,7 @@ export async function objectPage(name: string): Promise<ObjectPage> {
   return {
     name: b.name,
     type: str(b.type),
+    format: str(b.format),
     dataClass: str(b.data_class),
     owner: str(b.owner),
     comment: str(b.comment),
@@ -483,6 +495,8 @@ export interface UploadConfig {
   maxBytes: number;
   extensions: string[];
   classes: string[];
+  /** The schemas this person may add files to. */
+  schemas: string[];
 }
 
 function strings(v: unknown): string[] {
@@ -493,7 +507,7 @@ function strings(v: unknown): string[] {
 export async function uploadConfig(): Promise<UploadConfig> {
   const { body } = await getJSON("/v1/uploads/config", [200]);
   const b = body as Record<string, unknown>;
-  return { enabled: b.enabled === true, maxBytes: typeof b.max_bytes === "number" ? b.max_bytes : 0, extensions: strings(b.extensions), classes: strings(b.classes) };
+  return { enabled: b.enabled === true, maxBytes: typeof b.max_bytes === "number" ? b.max_bytes : 0, extensions: strings(b.extensions), classes: strings(b.classes), schemas: strings(b.schemas) };
 }
 
 /** The stored facts of an uploaded file. */
@@ -504,20 +518,23 @@ export interface UploadedFile {
   sha256: string;
   owner: string;
   created: string;
+  folder: string;
+  version: number;
 }
 
 function uploaded(v: unknown): UploadedFile | null {
   const b = v as Record<string, unknown> | null;
   if (!b || typeof b.object !== "string") return null;
-  return { object: b.object, fileName: str(b.file_name), size: typeof b.size === "number" ? b.size : 0, sha256: str(b.sha256), owner: str(b.owner), created: str(b.created) };
+  return { object: b.object, fileName: str(b.file_name), size: typeof b.size === "number" ? b.size : 0, sha256: str(b.sha256), owner: str(b.owner), created: str(b.created), folder: str(b.folder), version: typeof b.version === "number" ? b.version : 1 };
 }
 
 /** Sends a file into a schema. An empty name or class leaves the choice to the service. */
-export async function uploadFile(csrf: string, what: { schema: string; name: string; dataClass: string; description: string }, file: File): Promise<UploadedFile> {
+export async function uploadFile(csrf: string, what: { schema: string; name: string; dataClass: string; description: string; folder: string }, file: File): Promise<UploadedFile> {
   const q = new URLSearchParams({ schema: what.schema, file: file.name });
   if (what.name) q.set("name", what.name);
   if (what.dataClass) q.set("class", what.dataClass);
   if (what.description) q.set("description", what.description);
+  if (what.folder) q.set("folder", what.folder);
   let res: Response;
   try {
     res = await fetch("/v1/uploads?" + q.toString(), { method: "POST", headers: { "Content-Type": "application/octet-stream", "X-Ostrog-CSRF": csrf }, credentials: "same-origin", body: file });
@@ -632,6 +649,8 @@ export interface AuditQuery {
   action: string;
   decision: string;
   requestId: string;
+  /** Any part of the actor, the action or the object. */
+  text: string;
   /** RFC 3339 times, or empty. */
   from: string;
   to: string;
@@ -649,35 +668,80 @@ export function auditParams(q: AuditQuery): URLSearchParams {
   put("action", q.action);
   put("decision", q.decision);
   put("request_id", q.requestId);
+  put("q", q.text);
   put("from", q.from);
   put("to", q.to);
   if (q.limit > 0) p.set("limit", String(q.limit));
   return p;
 }
 
-/** Reads audit records. Only the security role gets an answer, and the read is itself recorded. */
-export async function auditRecords(q: AuditQuery): Promise<AuditRecord[]> {
-  const { body } = await getJSON("/v1/audit?" + auditParams(q).toString(), [200]);
-  const list = (body as Record<string, unknown>).records;
-  if (!Array.isArray(list)) throw new ApiError(200);
-  return list.map((v) => {
-    const r = v as Record<string, unknown>;
-    if (!r || typeof r.seq !== "number") throw new ApiError(200);
-    return {
-      seq: r.seq,
-      time: str(r.time),
-      actor: str(r.actor),
-      onBehalfOf: str(r.on_behalf_of),
-      action: str(r.action),
-      object: str(r.object),
-      decision: str(r.decision),
-      policies: strings(r.policies),
-      requestId: str(r.request_id),
-      details: r.details === undefined || r.details === null ? "" : JSON.stringify(r.details, null, 2),
-      prevHash: str(r.prev_hash),
-      hash: str(r.hash),
-    };
-  });
+/** How many records hold a value. */
+export type Tally = Count;
+
+/** The counts of every record that matches a search, however many are shown. */
+export interface AuditSummary {
+  total: number;
+  bucket: "hour" | "day";
+  times: Tally[];
+  denied: Tally[];
+  decisions: Tally[];
+  actions: Tally[];
+  actors: Tally[];
+  objects: Tally[];
+}
+
+export interface AuditPage {
+  records: AuditRecord[];
+  summary: AuditSummary | null;
+}
+
+function auditRecord(v: unknown): AuditRecord {
+  const r = v as Record<string, unknown>;
+  if (!r || typeof r.seq !== "number") throw new ApiError(200);
+  return {
+    seq: r.seq,
+    time: str(r.time),
+    actor: str(r.actor),
+    onBehalfOf: str(r.on_behalf_of),
+    action: str(r.action),
+    object: str(r.object),
+    decision: str(r.decision),
+    policies: strings(r.policies),
+    requestId: str(r.request_id),
+    details: r.details === undefined || r.details === null ? "" : JSON.stringify(r.details, null, 2),
+    prevHash: str(r.prev_hash),
+    hash: str(r.hash),
+  };
+}
+
+/**
+ * Reads audit records, the newest first. `before` continues below a record already shown.
+ * Only the security role gets an answer, and the read is itself recorded.
+ */
+export async function auditRecords(q: AuditQuery, more: { before?: number; summary?: boolean } = {}): Promise<AuditPage> {
+  const p = auditParams(q);
+  p.set("order", "newest");
+  if (more.before) p.set("before", String(more.before));
+  if (more.summary) p.set("summary", "true");
+  const { body } = await getJSON("/v1/audit?" + p.toString(), [200]);
+  const b = body as Record<string, unknown>;
+  if (!Array.isArray(b.records)) throw new ApiError(200);
+  const s = b.summary as Record<string, unknown> | undefined;
+  return {
+    records: b.records.map(auditRecord),
+    summary: s
+      ? {
+          total: typeof s.total === "number" ? s.total : 0,
+          bucket: s.bucket === "hour" ? "hour" : "day",
+          times: countList(s.times),
+          denied: countList(s.denied),
+          decisions: countList(s.decisions),
+          actions: countList(s.actions),
+          actors: countList(s.actors),
+          objects: countList(s.objects),
+        }
+      : null,
+  };
 }
 
 /** Checks the hash chain of the audit log. firstBroken is 0 when the chain is intact. */
@@ -826,3 +890,268 @@ export async function validatePolicies(csrf: string, source: string): Promise<{ 
   return { valid: b.valid, error: str(b.error), version: str(b.version), policies: typeof b.policies === "number" ? b.policies : 0 };
 }
 
+
+/** An uploaded file in the list of files. `owner` is who added it, `ownedBy` who owns it now. */
+export interface ListedFile extends UploadedFile {
+  dataClass: string;
+  description: string;
+  ownedBy: string;
+  kind: string;
+  mayEdit: boolean;
+  readable: boolean;
+  mayDelete: boolean;
+  deleteWaits: boolean;
+}
+
+/** The uploaded files the signed-in person may see. */
+export async function listFiles(): Promise<ListedFile[]> {
+  const { body } = await getJSON("/v1/files", [200]);
+  const list = (body as Record<string, unknown>).files;
+  if (!Array.isArray(list)) throw new ApiError(200);
+  return list.flatMap((v: Record<string, unknown>) => {
+    const f = uploaded(v);
+    return f ? [{ ...f, dataClass: str(v.data_class), description: str(v.description), ownedBy: str(v.owned_by), kind: str(v.kind), mayEdit: v.may_edit === true, readable: v.readable === true, mayDelete: v.may_delete === true, deleteWaits: v.delete_waits === true }] : [];
+  });
+}
+
+/** The beginning of a file. "none" is a file whose beginning says nothing to a person. */
+export interface FilePreview {
+  kind: "table" | "text" | "image" | "pdf" | "none";
+  columns: string[];
+  rows: string[][];
+  text: string;
+  truncated: boolean;
+}
+
+/** Reads the beginning of a file. It is a read of the data, and is recorded as one. */
+export async function previewFile(object: string): Promise<FilePreview> {
+  const { body } = await getJSON(fileAddress(object) + "/preview", [200]);
+  const b = body as Record<string, unknown>;
+  return {
+    kind: b.kind === "table" || b.kind === "text" || b.kind === "image" || b.kind === "pdf" ? b.kind : "none",
+    columns: strings(b.columns),
+    rows: Array.isArray(b.rows) ? b.rows.map(strings) : [],
+    text: str(b.text),
+    truncated: b.truncated === true,
+  };
+}
+
+/** A catalog, a schema or an object whose access the person may look at. */
+export interface Securable {
+  name: string;
+  level: number;
+  type: string;
+  dataClass: string;
+  owner: string;
+  grants: number;
+  mayManage: boolean;
+}
+
+export async function listAccess(): Promise<Securable[]> {
+  const { body } = await getJSON("/v1/access", [200]);
+  const list = (body as Record<string, unknown>).securables;
+  if (!Array.isArray(list)) throw new ApiError(200);
+  return list.map((v: Record<string, unknown>) => ({ name: str(v.name), level: typeof v.level === "number" ? v.level : 3, type: str(v.type), dataClass: str(v.data_class), owner: str(v.owner), grants: typeof v.grants === "number" ? v.grants : 0, mayManage: v.may_manage === true }));
+}
+
+export interface GrantLine {
+  grantee: string;
+  privilege: string;
+  /** The securable the grant is on: this one, or one above it. */
+  from: string;
+}
+
+export interface Access {
+  name: string;
+  owner: string;
+  ownerFrom: string;
+  mayManage: boolean;
+  mayTransfer: boolean;
+  /** The privileges that can be given here. */
+  privileges: string[];
+  /** What the signed-in person holds here. */
+  mine: string[];
+  grants: GrantLine[];
+  /** False when the list of grants is not for this person; then `grants` is empty. */
+  listed: boolean;
+}
+
+function accessAnswer(v: unknown): Access {
+  const b = v as Record<string, unknown>;
+  if (!b || typeof b.name !== "string" || !Array.isArray(b.grants)) throw new ApiError(200);
+  return {
+    name: b.name,
+    owner: str(b.owner),
+    ownerFrom: str(b.owner_from),
+    mayManage: b.may_manage === true,
+    mayTransfer: b.may_transfer === true,
+    privileges: strings(b.privileges),
+    mine: strings(b.mine),
+    grants: b.grants.map((g: Record<string, unknown>) => ({ grantee: str(g.grantee), privilege: str(g.privilege), from: str(g.from) })),
+    listed: b.listed === true,
+  };
+}
+
+export async function accessTo(name: string): Promise<Access> {
+  const { body } = await getJSON("/v1/access/" + encodeURIComponent(name), [200]);
+  return accessAnswer(body);
+}
+
+/** Gives or takes privileges, or gives another owner. null: the person no longer sees the page. */
+export async function changeAccess(csrf: string, name: string, op: "grant" | "revoke" | "owner", grantee: string, privileges: string[] = []): Promise<Access | null> {
+  const res = await post("/v1/access/" + encodeURIComponent(name) + "/" + op, csrf, op === "owner" ? { grantee } : { grantee, privileges });
+  if (res.status !== 200) throw new ApiError(res.status);
+  const b = await answerBody(res);
+  return b.hidden === true ? null : accessAnswer(b);
+}
+
+export interface PrincipalEntry {
+  ref: string;
+  kind: string;
+  groups: string[];
+  members: number;
+}
+
+/** Who can receive access: active people, groups and agents. */
+export async function listPrincipals(): Promise<PrincipalEntry[]> {
+  const { body } = await getJSON("/v1/principals", [200]);
+  const list = (body as Record<string, unknown>).principals;
+  if (!Array.isArray(list)) throw new ApiError(200);
+  return list.map((v: Record<string, unknown>) => ({ ref: str(v.ref), kind: str(v.kind), groups: strings(v.groups), members: typeof v.members === "number" ? v.members : 0 }));
+}
+
+export interface HeldAccess {
+  name: string;
+  via: string;
+  owner: boolean;
+  privileges: string[];
+}
+
+/** What one principal was given, directly or through its groups. */
+export async function principalAccess(ref: string): Promise<HeldAccess[]> {
+  const { body } = await getJSON("/v1/principals/" + encodeURIComponent(ref) + "/access", [200]);
+  const list = (body as Record<string, unknown>).access;
+  if (!Array.isArray(list)) throw new ApiError(200);
+  return list.map((v: Record<string, unknown>) => ({ name: str(v.name), via: str(v.via), owner: v.owner === true, privileges: strings(v.privileges) }));
+}
+
+export interface RecentChange extends ObjectVersion {
+  object: string;
+}
+
+/** The first page: what waits for the person, and the latest changes they may see. */
+export async function homePage(): Promise<{ waiting: ChangeRequest[]; changes: RecentChange[] }> {
+  const { body } = await getJSON("/v1/home", [200]);
+  const b = body as Record<string, unknown>;
+  if (!Array.isArray(b.waiting) || !Array.isArray(b.changes)) throw new ApiError(200);
+  return {
+    waiting: b.waiting.map(request),
+    changes: b.changes.map((v: Record<string, unknown>) => ({ object: str(v.object), number: str(v.number), time: str(v.time), actor: str(v.actor), changes: changeList(v.changes) })),
+  };
+}
+
+async function send(method: "PATCH" | "PUT", path: string, csrf: string, body: BodyInit, type: string): Promise<Record<string, unknown>> {
+  let res: Response;
+  try {
+    res = await fetch(path, { method, headers: { "Content-Type": type, "X-Ostrog-CSRF": csrf }, credentials: "same-origin", body });
+  } catch {
+    throw new ApiError(null);
+  }
+  if (res.status !== 200) throw new ApiError(res.status);
+  return answerBody(res);
+}
+
+/** Puts a file into a folder; "" is the top of the schema. */
+export async function moveFile(csrf: string, object: string, folder: string): Promise<void> {
+  await send("PATCH", fileAddress(object), csrf, JSON.stringify({ folder }), "application/json");
+}
+
+/** Gives a file new contents of the same type. Returns the number of the version. */
+export async function replaceFile(csrf: string, object: string, file: File): Promise<number> {
+  const b = await send("PUT", fileAddress(object) + "/contents?" + new URLSearchParams({ file: file.name }).toString(), csrf, file, "application/octet-stream");
+  return typeof b.version === "number" ? b.version : 0;
+}
+
+export interface FileContents {
+  version: number;
+  fileName: string;
+  size: number;
+  created: string;
+  by: string;
+  current: boolean;
+}
+
+/** What a file has held, the newest first. */
+export async function fileContents(object: string): Promise<FileContents[]> {
+  const { body } = await getJSON(fileAddress(object) + "/contents", [200]);
+  const list = (body as Record<string, unknown>).contents;
+  if (!Array.isArray(list)) throw new ApiError(200);
+  return list.map((v: Record<string, unknown>) => ({ version: typeof v.version === "number" ? v.version : 0, fileName: str(v.file_name), size: typeof v.size === "number" ? v.size : 0, created: str(v.created), by: str(v.by), current: v.current === true }));
+}
+
+export interface Schema {
+  name: string;
+  description: string;
+  /** The class new objects take; empty keeps them closed. */
+  dataClass: string;
+  maxClass: string;
+  owner: string;
+  source: string;
+  objects: Record<string, number>;
+  total: number;
+  unsorted: number;
+  mayAddFiles: boolean;
+  mayDescribe: boolean;
+  mayClassify: boolean;
+}
+
+function schemaAnswer(v: unknown): Schema {
+  const b = v as Record<string, unknown>;
+  if (!b || typeof b.name !== "string") throw new ApiError(200);
+  const n = (x: unknown) => (typeof x === "number" ? x : 0);
+  return { name: b.name, description: str(b.description), dataClass: str(b.data_class), maxClass: str(b.max_class), owner: str(b.owner), source: str(b.source), objects: (b.objects ?? {}) as Record<string, number>, total: n(b.total), unsorted: n(b.unsorted), mayAddFiles: b.may_add_files === true, mayDescribe: b.may_describe === true, mayClassify: b.may_classify === true };
+}
+
+export interface SchemaList {
+  schemas: Schema[];
+  /** The catalogs this person may make a schema in. */
+  createIn: string[];
+  classes: string[];
+  seesUnsorted: boolean;
+}
+
+export async function listSchemas(): Promise<SchemaList> {
+  const { body } = await getJSON("/v1/schemas", [200]);
+  const b = body as Record<string, unknown>;
+  if (!Array.isArray(b.schemas)) throw new ApiError(200);
+  return { schemas: b.schemas.map(schemaAnswer), createIn: strings(b.create_in), classes: strings(b.classes), seesUnsorted: b.sees_unsorted === true };
+}
+
+export async function createSchema(csrf: string, what: { catalog: string; name: string; description: string; dataClass: string }): Promise<Schema> {
+  const res = await post("/v1/schemas", csrf, { catalog: what.catalog, name: what.name, description: what.description, data_class: what.dataClass });
+  if (res.status !== 201) throw new ApiError(res.status);
+  return schemaAnswer(await answerBody(res));
+}
+
+export async function changeSchema(csrf: string, name: string, change: { description?: string; dataClass?: string }): Promise<Schema> {
+  return schemaAnswer(await send("PATCH", "/v1/schemas/" + encodeURIComponent(name), csrf, JSON.stringify({ description: change.description, data_class: change.dataClass }), "application/json"));
+}
+
+export interface UnsortedGroup {
+  schema: string;
+  source: string;
+  maxClass: string;
+  objects: { name: string; type: string; comment: string; columns: number }[];
+}
+
+/** What was found and stays closed until its schema gets a class. */
+export async function unsorted(): Promise<{ groups: UnsortedGroup[]; classes: string[]; mayClassify: boolean }> {
+  const { body } = await getJSON("/v1/unsorted", [200]);
+  const b = body as Record<string, unknown>;
+  if (!Array.isArray(b.groups)) throw new ApiError(200);
+  return {
+    groups: b.groups.map((g: Record<string, unknown>) => ({ schema: str(g.schema), source: str(g.source), maxClass: str(g.max_class), objects: (Array.isArray(g.objects) ? g.objects : []).map((o: Record<string, unknown>) => ({ name: str(o.name), type: str(o.type), comment: str(o.comment), columns: typeof o.columns === "number" ? o.columns : 0 })) })),
+    classes: strings(b.classes),
+    mayClassify: b.may_classify === true,
+  };
+}

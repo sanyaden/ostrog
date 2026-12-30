@@ -63,6 +63,11 @@ type Store struct {
 	owners  map[string]string                        // securable -> owner reference
 	check   GranteeCheck
 	onEvent func(Event)
+
+	// changeMu keeps the changes of this process in one order; mu is held only while the
+	// maps are read or written, so a slow database does not hold back decisions.
+	changeMu sync.Mutex
+	changes  *changes
 }
 
 // NewStore returns an empty store. check and onEvent may be nil; a nil check
@@ -161,14 +166,7 @@ func (s *Store) Grant(by model.Principal, securable, grantee string, priv Privil
 	if err := s.check(grantee); err != nil {
 		return fmt.Errorf("grantee %q: %w", grantee, err)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.hasLocked(by, Manage, securable) {
-		return ErrForbidden
-	}
-	s.setLocked(securable, grantee, priv)
-	s.onEvent(Event{Action: "grant.create", Actor: by.Ref(), Object: securable, Detail: grantee + " " + string(priv)})
-	return nil
+	return s.change(by, change{Op: opGrant, Securable: securable, Grantee: grantee, Privilege: priv})
 }
 
 func (s *Store) setLocked(securable, grantee string, priv Privilege) {
@@ -186,19 +184,16 @@ func (s *Store) Revoke(by model.Principal, securable, grantee string, priv Privi
 	if !Valid(priv) {
 		return fmt.Errorf("unknown privilege %q", priv)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.hasLocked(by, Manage, securable) {
-		return ErrForbidden
-	}
+	return s.change(by, change{Op: opRevoke, Securable: securable, Grantee: grantee, Privilege: priv})
+}
+
+func (s *Store) unsetLocked(securable, grantee string, priv Privilege) {
 	if privs := s.grants[securable][grantee]; privs != nil {
 		delete(privs, priv)
 		if len(privs) == 0 {
 			delete(s.grants[securable], grantee)
 		}
 	}
-	s.onEvent(Event{Action: "grant.revoke", Actor: by.Ref(), Object: securable, Detail: grantee + " " + string(priv)})
-	return nil
 }
 
 // TransferOwnership moves ownership of securable to newOwner. The caller must
@@ -210,21 +205,59 @@ func (s *Store) TransferOwnership(by model.Principal, securable, newOwner string
 	if err := s.check(newOwner); err != nil {
 		return fmt.Errorf("new owner %q: %w", newOwner, err)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	old := s.owners[securable]
-	allowed := old != "" && by.Matches(old)
-	if !allowed {
-		if anc := model.Ancestors(securable); len(anc) > 1 && s.hasLocked(by, Manage, anc[1]) {
-			allowed = true
+	return s.change(by, change{Op: opOwner, Securable: securable, Grantee: newOwner})
+}
+
+// MayTransfer reports whether p may give the securable another owner: its own owner, or
+// a holder of MANAGE on its parent.
+func (s *Store) MayTransfer(p model.Principal, securable string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.mayTransferLocked(p, securable)
+}
+
+func (s *Store) mayTransferLocked(p model.Principal, securable string) bool {
+	if old := s.owners[securable]; old != "" && p.Matches(old) {
+		return true
+	}
+	anc := model.Ancestors(securable)
+	return len(anc) > 1 && s.hasLocked(p, Manage, anc[1])
+}
+
+// Securables lists every name that has an owner or a grant of its own, sorted.
+func (s *Store) Securables() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	seen := map[string]bool{}
+	for n, o := range s.owners {
+		if o != "" {
+			seen[n] = true
 		}
 	}
-	if !allowed {
-		return ErrForbidden
+	for n, g := range s.grants {
+		if len(g) > 0 {
+			seen[n] = true
+		}
 	}
-	s.owners[securable] = newOwner
-	s.onEvent(Event{Action: "ownership.transfer", Actor: by.Ref(), Object: securable, Detail: old + " -> " + newOwner})
-	return nil
+	out := make([]string, 0, len(seen))
+	for n := range seen {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// AssignOwner records and stores the owner of a securable that by has just made, such as a
+// new schema. The caller has decided that this is right: no privilege is checked here,
+// and a securable that already has an owner keeps it.
+func (s *Store) AssignOwner(by model.Principal, securable, owner string) error {
+	if err := checkSecurable(securable); err != nil {
+		return err
+	}
+	if err := s.check(owner); err != nil {
+		return fmt.Errorf("owner %q: %w", owner, err)
+	}
+	return s.change(by, change{Op: opOwner, Securable: securable, Grantee: owner, fresh: true})
 }
 
 // AdoptOwner records the owner of a securable that came into being at run time, such as

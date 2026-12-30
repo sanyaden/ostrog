@@ -84,6 +84,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/reviews", s.security(s.listReviews))
 	mux.HandleFunc("POST /v1/explain", s.user(s.explain))
 	mux.HandleFunc("POST /v1/objects/class", s.user(s.setClass))
+	mux.HandleFunc("GET /v1/home", s.user(s.home))
 	mux.HandleFunc("GET /v1/catalog/search", s.user(s.searchCatalog))
 	mux.HandleFunc("GET /v1/catalog/objects/{name}", s.user(s.object))
 	mux.HandleFunc("GET /v1/catalog/objects/{name}/versions", s.user(s.objectVersions))
@@ -99,10 +100,26 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/descriptions/import", s.user(s.importDescriptions))
 	mux.HandleFunc("GET /v1/uploads/config", s.user(s.uploadsConfig))
 	mux.HandleFunc("POST /v1/uploads", s.user(s.upload))
+	mux.HandleFunc("GET /v1/files", s.user(s.listFiles))
 	mux.HandleFunc("GET /v1/files/{name}", s.user(s.download))
+	mux.HandleFunc("GET /v1/files/{name}/preview", s.user(s.previewFile))
+	mux.HandleFunc("GET /v1/files/{name}/view", s.user(s.viewFile))
+	mux.HandleFunc("PATCH /v1/files/{name}", s.user(s.moveFile))
+	mux.HandleFunc("GET /v1/files/{name}/contents", s.user(s.fileContents))
+	mux.HandleFunc("PUT /v1/files/{name}/contents", s.user(s.replaceFile))
 	mux.HandleFunc("GET /v1/files/deleted", s.user(s.deletedFiles))
 	mux.HandleFunc("DELETE /v1/files/{name}", s.user(s.deleteFile))
 	mux.HandleFunc("POST /v1/files/{name}/restore", s.user(s.restoreFile))
+	mux.HandleFunc("GET /v1/schemas", s.user(s.listSchemas))
+	mux.HandleFunc("POST /v1/schemas", s.user(s.createSchema))
+	mux.HandleFunc("GET /v1/schemas/{name}", s.user(s.schema))
+	mux.HandleFunc("PATCH /v1/schemas/{name}", s.user(s.changeSchema))
+	mux.HandleFunc("GET /v1/unsorted", s.user(s.unsorted))
+	mux.HandleFunc("GET /v1/access", s.user(s.listAccess))
+	mux.HandleFunc("GET /v1/access/{name}", s.user(s.access))
+	mux.HandleFunc("POST /v1/access/{name}/{op}", s.user(s.changeAccess))
+	mux.HandleFunc("GET /v1/principals", s.user(s.principals))
+	mux.HandleFunc("GET /v1/principals/{ref}/access", s.user(s.principalAccess))
 	mux.HandleFunc("POST /v1/requests", s.user(s.fileRequest))
 	mux.HandleFunc("POST /v1/requests/{id}/{decision}", s.user(s.decideRequest))
 
@@ -240,12 +257,12 @@ func (s *Server) policiesInForce(w http.ResponseWriter, r *http.Request) {
 // filter. It returns metadata only, never data values.
 func (s *Server) searchCatalog(w http.ResponseWriter, r *http.Request) {
 	v := r.URL.Query()
-	q := brain.CatalogQuery{Q: v.Get("q"), Types: v["type"], Classes: v["class"], Tags: v["tag"], Owners: v["owner"]}
+	q := brain.CatalogQuery{Q: v.Get("q"), Types: v["type"], Classes: v["class"], Tags: v["tag"], Owners: v["owner"], Schemas: v["schema"], Formats: v["format"]}
 	if len(q.Q) > brain.MaxQueryBytes {
 		fail(w, http.StatusBadRequest, "the search text is too long")
 		return
 	}
-	for _, list := range [][]string{q.Types, q.Classes, q.Tags, q.Owners} {
+	for _, list := range [][]string{q.Types, q.Classes, q.Tags, q.Owners, q.Schemas, q.Formats} {
 		if len(list) > brain.MaxFilterValues {
 			fail(w, http.StatusBadRequest, "too many values in one filter")
 			return
@@ -311,13 +328,50 @@ func (s *Server) object(w http.ResponseWriter, r *http.Request) {
 }
 
 // uploadsConfig says whether uploads are on, and their limits.
-func (s *Server) uploadsConfig(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) uploadsConfig(w http.ResponseWriter, r *http.Request) {
 	if s.RT.Uploads == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"enabled": false})
 		return
 	}
 	maxBytes, ext := s.RT.Uploads.Limits()
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "max_bytes": maxBytes, "extensions": ext, "classes": s.RT.Objects.Classes()})
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "max_bytes": maxBytes, "extensions": ext, "classes": s.RT.Objects.Classes(),
+		"schemas": s.RT.Uploads.Schemas(principalFrom(r), s.RT.Objects.Schemas())})
+}
+
+// listFiles lists the uploaded files the caller may see.
+func (s *Server) listFiles(w http.ResponseWriter, r *http.Request) {
+	if s.RT.Uploads == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"files": []uploads.Listed{}})
+		return
+	}
+	files, err := s.RT.Uploads.List(r.Context(), principalFrom(r))
+	if err != nil {
+		slog.Error("listing files failed", "err", err)
+		fail(w, http.StatusServiceUnavailable, "the files could not be listed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"files": files})
+}
+
+// previewFile shows the beginning of a file to a person who may read it, as data in JSON:
+// the browser never gets the file itself to show.
+func (s *Server) previewFile(w http.ResponseWriter, r *http.Request) {
+	if s.RT.Uploads == nil {
+		fail(w, http.StatusNotFound, uploads.ErrNotFound.Error())
+		return
+	}
+	v, err := s.RT.Uploads.Preview(r.Context(), principalFrom(r), r.PathValue("name"))
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, v)
+	case errors.Is(err, uploads.ErrNotFound):
+		fail(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, uploads.ErrDenied):
+		fail(w, http.StatusForbidden, err.Error())
+	default:
+		slog.Error("preview failed", "err", err)
+		fail(w, http.StatusServiceUnavailable, "the file is unavailable")
+	}
 }
 
 // upload takes a file as the request body and registers it in a schema. What it is
@@ -331,7 +385,7 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	maxBytes, _ := s.RT.Uploads.Limits()
 	f, err := s.RT.Uploads.Upload(r.Context(), principalFrom(r), uploads.Request{Schema: q.Get("schema"), Name: q.Get("name"), Class: q.Get("class"),
-		FileName: q.Get("file"), Description: q.Get("description")}, http.MaxBytesReader(w, r.Body, maxBytes+1))
+		FileName: q.Get("file"), Description: q.Get("description"), Folder: q.Get("folder")}, http.MaxBytesReader(w, r.Body, maxBytes+1))
 	var tooLarge *http.MaxBytesError
 	switch {
 	case err == nil:
@@ -355,6 +409,10 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	if s.RT.Uploads == nil {
 		fail(w, http.StatusNotFound, uploads.ErrNotFound.Error())
+		return
+	}
+	if v := r.URL.Query().Get("version"); v != "" {
+		s.downloadVersion(w, r, v)
 		return
 	}
 	f, body, err := s.RT.Uploads.Open(r.Context(), principalFrom(r), r.PathValue("name"))
@@ -496,7 +554,7 @@ func (s *Server) deletedFiles(w http.ResponseWriter, r *http.Request) {
 // refused records a change that was not allowed. The answer to the caller is the same
 // for a missing object and for a missing privilege.
 func (s *Server) refused(r *http.Request, action, object string, extra map[string]string) {
-	if !model.ValidName(object, 3, 3) {
+	if !model.ValidName(object, 1, 3) {
 		object = "(invalid name)"
 	}
 	rec := audit.Record{Actor: principalFrom(r).Ref(), Action: action, Object: object, Decision: "deny", Details: details(extra)}
@@ -1089,7 +1147,24 @@ func (s *Server) queryAudit(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = n
 	}
-	f := audit.Filter{Actor: q.Get("actor"), OnBehalfOf: q.Get("on_behalf_of"), Object: q.Get("object"), Action: q.Get("action"),
+	var before int64
+	if v := q.Get("before"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n <= 0 {
+			fail(w, http.StatusBadRequest, "before must be the number of a record")
+			return
+		}
+		before = n
+	}
+	if o := q.Get("order"); o != "" && o != "newest" && o != "oldest" {
+		fail(w, http.StatusBadRequest, "order must be newest or oldest")
+		return
+	}
+	if len(q.Get("q")) > 200 {
+		fail(w, http.StatusBadRequest, "the search text is too long")
+		return
+	}
+	f := audit.Filter{Text: q.Get("q"), Before: before, Newest: q.Get("order") == "newest", Actor: q.Get("actor"), OnBehalfOf: q.Get("on_behalf_of"), Object: q.Get("object"), Action: q.Get("action"),
 		Decision: q.Get("decision"), RequestID: q.Get("request_id"), From: from, To: to, Limit: limit}
 	// Reading the audit log is itself on record.
 	if !s.audited(w, r, audit.Record{Actor: principalFrom(r).Ref(), Action: "audit.query", Decision: "allow", Details: details(map[string]string{"query": clip(r.URL.RawQuery, 1000)})}) {
@@ -1103,7 +1178,16 @@ func (s *Server) queryAudit(w http.ResponseWriter, r *http.Request) {
 	if recs == nil {
 		recs = []audit.Record{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"records": recs})
+	out := map[string]any{"records": recs}
+	if q.Get("summary") == "true" {
+		sum, err := s.RT.Audit.Summarize(r.Context(), f)
+		if err != nil {
+			fail(w, http.StatusInternalServerError, "audit query failed")
+			return
+		}
+		out["summary"] = sum
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func clip(v string, n int) string {
@@ -1148,6 +1232,42 @@ func (s *Server) listReviews(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"reviews": list})
+}
+
+// Limits of the first page: how many changes it shows, and how far back it looks for
+// ones the person may see.
+const (
+	homeChanges = 8
+	homeLooked  = 300
+)
+
+// home answers the first page: what waits for the caller, and the latest changes to the
+// objects they may see.
+func (s *Server) home(w http.ResponseWriter, r *http.Request) {
+	p := principalFrom(r)
+	waiting, err := s.RT.Requests.Waiting(r.Context(), p)
+	if err != nil {
+		slog.Error("reading what waits failed", "err", err)
+		fail(w, http.StatusServiceUnavailable, "the change requests are unavailable")
+		return
+	}
+	latest, err := s.RT.Versions.Latest(r.Context(), homeLooked)
+	if err != nil {
+		slog.Error("reading the latest changes failed", "err", err)
+		fail(w, http.StatusServiceUnavailable, "the latest changes are unavailable")
+		return
+	}
+	type change struct {
+		versions.Version
+		Number string `json:"number"`
+	}
+	changes := []change{}
+	for _, v := range latest {
+		if _, ok := s.RT.Authz.Browse(p, v.Object); ok && len(changes) < homeChanges {
+			changes = append(changes, change{Version: v, Number: v.Number()})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"waiting": waiting, "changes": changes})
 }
 
 func (s *Server) setClass(w http.ResponseWriter, r *http.Request) {

@@ -23,6 +23,8 @@ type CatalogQuery struct {
 	Classes []string
 	Tags    []string // "key=value"
 	Owners  []string // typed references, as in grants
+	Schemas []string // catalog.schema
+	Formats []string // kinds of file, such as "document"
 	Offset  int
 	Limit   int
 }
@@ -39,6 +41,7 @@ const (
 type CatalogItem struct {
 	Name      string            `json:"name"`
 	Type      string            `json:"type,omitempty"`
+	Format    string            `json:"format,omitempty"`
 	DataClass string            `json:"data_class"`
 	Owner     string            `json:"owner,omitempty"`
 	Comment   string            `json:"comment,omitempty"`
@@ -62,6 +65,8 @@ type CatalogPage struct {
 	Classes []Count       `json:"classes"`
 	Tags    []Count       `json:"tags"`
 	Owners  []Count       `json:"owners"`
+	Schemas []Count       `json:"schemas"`
+	Formats []Count       `json:"formats"`
 }
 
 // OwnerOf returns who answers for the object: its own owner, or else the owner of its
@@ -139,7 +144,7 @@ func (s *Service) Catalog(ctx context.Context, c Caller, q CatalogQuery) (Catalo
 	}
 	text := strings.ToLower(strings.TrimSpace(q.Q))
 	page := CatalogPage{Offset: q.Offset, Items: []CatalogItem{}}
-	types, classes, tags, owners := map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
+	types, classes, tags, owners, schemas, formats := map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
 
 	for _, res := range s.Authz.Objects.List() { // sorted by name
 		if _, ok := s.Authz.Browse(c.Principal, res.Name); !ok {
@@ -151,7 +156,22 @@ func (s *Service) Catalog(ctx context.Context, c Caller, q CatalogQuery) (Catalo
 		owner := s.OwnerOf(res.Name)
 		okType, okClass := oneOf(q.Types, res.Type), oneOf(q.Classes, res.DataClass)
 		okOwner, okTags := oneOf(q.Owners, owner), hasTags(res.Tags, q.Tags)
+		cat, sch, _ := model.SplitName(res.Name)
+		schema := cat + "." + sch
 		// A value's count is what picking it would leave: every other filter applies.
+		okFormat := oneOf(q.Formats, res.Format)
+		if okType && okClass && okOwner && okTags && okFormat {
+			schemas[schema]++
+		}
+		if !oneOf(q.Schemas, schema) {
+			continue
+		}
+		if okType && okClass && okOwner && okTags && res.Format != "" {
+			formats[res.Format]++
+		}
+		if !okFormat {
+			continue
+		}
 		if okClass && okOwner && okTags {
 			types[res.Type]++
 		}
@@ -167,7 +187,7 @@ func (s *Service) Catalog(ctx context.Context, c Caller, q CatalogQuery) (Catalo
 			}
 			if page.Total >= q.Offset && len(page.Items) < q.Limit {
 				_, d := s.Authz.Read(c.Principal, res.Name, nil)
-				item := CatalogItem{Name: res.Name, Type: res.Type, DataClass: res.DataClass, Owner: owner, Comment: res.Comment, Readable: d.Allow}
+				item := CatalogItem{Name: res.Name, Type: res.Type, Format: res.Format, DataClass: res.DataClass, Owner: owner, Comment: res.Comment, Readable: d.Allow}
 				if len(res.Tags) > 0 {
 					item.Tags = map[string]string{}
 					for k, v := range res.Tags {
@@ -180,9 +200,10 @@ func (s *Service) Catalog(ctx context.Context, c Caller, q CatalogQuery) (Catalo
 		}
 	}
 	page.Types, page.Classes, page.Tags, page.Owners = counts(types), counts(classes), counts(tags), counts(owners)
+	page.Schemas, page.Formats = counts(schemas), counts(formats)
 
 	if s.Audit != nil {
-		b, _ := json.Marshal(map[string]any{"query": clip(text, MaxQueryBytes), "filters": len(q.Types) + len(q.Classes) + len(q.Tags) + len(q.Owners),
+		b, _ := json.Marshal(map[string]any{"query": clip(text, MaxQueryBytes), "filters": len(q.Types) + len(q.Classes) + len(q.Tags) + len(q.Owners) + len(q.Schemas) + len(q.Formats),
 			"results": page.Total, "duration_ms": time.Since(start).Milliseconds()})
 		rec := audit.Record{Actor: c.Principal.Ref(), Action: "catalog.search", Decision: "allow", RequestID: c.Session, Details: b}
 		if err := s.Audit.Write(ctx, rec); err != nil {
@@ -270,7 +291,7 @@ func (s *Service) Object(ctx context.Context, c Caller, name string) (ObjectPage
 	}
 	_, d := s.Authz.Read(c.Principal, res.Name, nil)
 	page := ObjectPage{
-		CatalogItem: CatalogItem{Name: res.Name, Type: res.Type, DataClass: res.DataClass, Owner: s.OwnerOf(res.Name), Comment: res.Comment, Readable: d.Allow},
+		CatalogItem: CatalogItem{Name: res.Name, Type: res.Type, Format: res.Format, DataClass: res.DataClass, Owner: s.OwnerOf(res.Name), Comment: res.Comment, Readable: d.Allow},
 		RowFiltered: len(d.RowFilters) > 0,
 		Columns:     []ObjectColumn{},
 		Classes:     append([]string(nil), s.Authz.Objects.Classes()...),

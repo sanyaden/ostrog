@@ -1369,7 +1369,7 @@ func TestUploadAndDownload(t *testing.T) {
 	}
 	// Scenario: Upload into an allowed space.
 	code, f := e.do("POST", "/v1/uploads?schema=main.web&file=Top%20pages.csv&description=Most%20read", bob, "page,views\n/,10\n")
-	if code != http.StatusCreated || f["object"] != "main.web.Top_pages" || f["owner"] != "user:bob" || f["size"] != float64(16) || len(f) != 6 {
+	if code != http.StatusCreated || f["object"] != "main.web.Top_pages" || f["owner"] != "user:bob" || f["size"] != float64(16) || f["version"] != float64(1) || len(f) != 7 {
 		t.Fatalf("%d %v", code, f)
 	}
 	if recs := e.audit(audit.Filter{Action: "upload.create"}); len(recs) != 1 || recs[0].Actor != "user:bob" || !strings.Contains(string(recs[0].Details), "web-upload") {

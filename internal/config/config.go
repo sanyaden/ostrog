@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -32,6 +33,7 @@ import (
 	"github.com/sanyaden/ostrog/internal/model"
 	"github.com/sanyaden/ostrog/internal/oidctoken"
 	"github.com/sanyaden/ostrog/internal/policy"
+	"github.com/sanyaden/ostrog/internal/schemas"
 	"github.com/sanyaden/ostrog/internal/shared"
 	"github.com/sanyaden/ostrog/internal/tags"
 	"github.com/sanyaden/ostrog/internal/uploads"
@@ -86,12 +88,20 @@ type Config struct {
 		TokenEnv string `yaml:"token_env"`
 		// DiscoverCatalogs lists the catalogs whose tables are registered automatically.
 		DiscoverCatalogs []string `yaml:"discover_catalogs"`
+		// DiscoverTypes adds volumes, functions and models to the tables and views that are
+		// registered automatically. A registered volume or model follows the same credential
+		// rule as a table, so each type is switched on by name.
+		DiscoverTypes    []string `yaml:"discover_types"`
 		DiscoverInterval Duration `yaml:"discover_interval"`
 	} `yaml:"unity_catalog"`
 
 	Trino struct {
 		URL      string            `yaml:"url"`
 		Catalogs map[string]string `yaml:"catalogs"`
+		// DiscoverCatalogs lists the Trino catalogs whose tables ostrog finds by itself,
+		// through Trino's metadata views: databases connected to Trino that Unity Catalog
+		// does not know. It needs opa_path_key_env.
+		DiscoverCatalogs []string `yaml:"discover_catalogs"`
 		// ServiceUser is the identity ostrog uses towards Trino; Trino must authenticate it
 		// and ostrog lets only this identity run queries as a user.
 		ServiceUser string `yaml:"service_user"`
@@ -223,6 +233,19 @@ func (c *Config) validate() error {
 			fail("unity_catalog.discover_catalogs: invalid catalog %q", cat)
 		}
 	}
+	for _, kind := range c.UnityCatalog.DiscoverTypes {
+		if kind != catalog.TypeVolume && kind != catalog.TypeFunction && kind != catalog.TypeModel {
+			fail("unity_catalog.discover_types: %q is not one of volume, function, model", kind)
+		}
+	}
+	for _, tc := range c.Trino.DiscoverCatalogs {
+		if c.Trino.Catalogs[tc] == "" {
+			fail("trino.discover_catalogs: %q is not in trino.catalogs", tc)
+		}
+		if c.Trino.OPAPathKeyEnv == "" || c.Trino.URL == "" {
+			fail("trino.discover_catalogs needs trino.url and trino.opa_path_key_env")
+		}
+	}
 	for tc, uc := range c.Trino.Catalogs {
 		if !model.ValidName(tc, 1, 1) || !model.ValidName(uc, 1, 1) {
 			fail("trino.catalogs: invalid mapping %q: %q", tc, uc)
@@ -351,6 +374,12 @@ type Runtime struct {
 	// and sessions of the web interface.
 	Shared *shared.Store
 	syncMu sync.Mutex
+	// Schemas keeps what people set about schemas, beside the audit log.
+	Schemas *schemas.Store
+	seen    seen
+	// ReadTrino is set once the gateway answers: Trino asks it for permission to read the
+	// metadata views, so before that the discovery leaves Trino's catalogs alone.
+	ReadTrino atomic.Bool
 
 	followMu sync.Mutex
 	follows  map[string]*following
@@ -416,6 +445,14 @@ func (rt *Runtime) RefreshStored(ctx context.Context) error {
 		}
 		rt.Objects.ApplyStored(v.Object, changes)
 		rt.lastVersion = v.ID
+	}
+	if err := rt.refreshSchemas(ctx); err != nil {
+		return err
+	}
+	if rt.Grants != nil {
+		if err := rt.Grants.Refresh(ctx); err != nil {
+			return err
+		}
 	}
 	if rt.Uploads != nil {
 		// Files other processes took. One that cannot be registered here is reported
@@ -588,6 +625,9 @@ func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
 	if rt.Versions, err = versions.Open(ctx, rt.Audit.DB(), rt.Audit.Backend() == "postgres"); err != nil {
 		return nil, err
 	}
+	if rt.Schemas, err = schemas.Open(ctx, rt.Audit.DB(), rt.Audit.Backend() == "postgres"); err != nil {
+		return nil, err
+	}
 	// What every process of the deployment has to see lives beside the audit log.
 	if rt.Shared, err = shared.Open(ctx, rt.Audit.DB(), rt.Audit.Backend() == "postgres"); err != nil {
 		return nil, err
@@ -642,6 +682,13 @@ func (c *Config) Build(ctx context.Context) (rt *Runtime, err error) {
 		if err := rt.Grants.Load(seed); err != nil {
 			return nil, fmt.Errorf("grants: %w", err)
 		}
+	}
+	// Grants and owners changed at run time win over the file, like any stored change.
+	if err := rt.Grants.StoreIn(ctx, rt.Audit.DB(), rt.Audit.Backend() == "postgres", func(ctx context.Context, e grants.Event) error {
+		d, _ := json.Marshal(map[string]string{"detail": e.Detail})
+		return rt.Audit.Write(ctx, audit.Record{Actor: e.Actor, Action: e.Action, Object: e.Object, Decision: "allow", Details: d})
+	}); err != nil {
+		return nil, fmt.Errorf("stored grants: %w", err)
 	}
 
 	if c.Files.Objects != "" {
@@ -879,10 +926,17 @@ type DiscoveryResult struct {
 	Updated      int      `json:"updated"`
 	Unclassified []string `json:"unclassified,omitempty"` // found, but the schema has no default class: still denied
 	Invalid      int      `json:"invalid"`                // names ostrog cannot govern
+	Schemas      int      `json:"schemas"`                // schemas seen, empty ones included
+	Conflicts    []string `json:"conflicts,omitempty"`    // the name belongs to a registered object of another type
+	Failed       []string `json:"failed,omitempty"`       // Trino catalogs that could not be read
+
+	found   map[string]Found
+	schemas map[string]string
 }
 
-// Discover registers the tables of the configured catalogs that Unity Catalog knows.
-// A new table takes the default class of its schema; with no default it stays
+// Discover registers the tables and views of the configured catalogs that Unity Catalog
+// knows, and the volumes, functions and models when discover_types names them.
+// A new object takes the default class of its schema; with no default it stays
 // unregistered, which means denied and gateway-only, and is reported. For a table that
 // is registered already, discovery only adds columns that were not known and fills in
 // types; classes, tags and owners are never changed by discovery.
@@ -893,58 +947,127 @@ func (rt *Runtime) Discover(ctx context.Context) (DiscoveryResult, error) {
 }
 
 func (rt *Runtime) discover(ctx context.Context) (DiscoveryResult, error) {
-	var res DiscoveryResult
-	if rt.Catalog == nil {
+	res := DiscoveryResult{found: map[string]Found{}, schemas: map[string]string{}}
+	if rt.Catalog == nil && len(rt.Config.Trino.DiscoverCatalogs) == 0 {
 		return res, errors.New("unity catalog is not configured")
 	}
-	for _, cat := range rt.Config.UnityCatalog.DiscoverCatalogs {
-		schemas, err := rt.Catalog.ListSchemas(ctx, cat)
-		if err != nil {
-			return res, err
-		}
-		for _, schema := range schemas {
-			tables, err := rt.Catalog.ListTables(ctx, cat, schema)
+	if rt.Catalog != nil {
+		for _, cat := range rt.Config.UnityCatalog.DiscoverCatalogs {
+			names, err := rt.Catalog.ListSchemas(ctx, cat)
 			if err != nil {
 				return res, err
 			}
-			for _, t := range tables {
-				name := cat + "." + schema + "." + t.Name
-				if !model.ValidName(name, 3, 3) {
-					res.Invalid++
-					continue
-				}
-				// The listing may omit columns; ask for the table itself.
-				if full, err := rt.Catalog.GetTable(ctx, name); err == nil {
-					t = full
-				}
-				cur, known := rt.Objects.Get(name)
-				if !known {
-					if rt.Objects.SchemaDefault(cat+"."+schema) == "" {
-						res.Unclassified = append(res.Unclassified, name)
-						continue
-					}
-					cur = model.Resource{Name: name, Type: "table", Comment: t.Comment}
-				}
-				merged, changed := mergeColumns(cur, t.Columns)
-				if known && !changed {
-					continue
-				}
-				if _, err := rt.Objects.Register(merged); err != nil {
-					res.Invalid++
-					continue
-				}
-				if known {
-					res.Updated++
-				} else {
-					res.Registered++
+			for _, schema := range names {
+				if err := rt.discoverSchema(ctx, cat+"."+schema, &res); err != nil {
+					return res, err
 				}
 			}
 		}
 	}
+	for _, tc := range rt.Config.Trino.DiscoverCatalogs {
+		if !rt.ReadTrino.Load() {
+			rt.keepSeen(rt.Config.Trino.Catalogs[tc], &res)
+			continue
+		}
+		if err := rt.discoverTrino(ctx, tc, &res); err != nil {
+			// A database that is down does not hold back the rest; what was known about
+			// it stays.
+			slog.Warn("a catalog of Trino could not be read", "catalog", tc, "err", err)
+			res.Failed = append(res.Failed, tc)
+			rt.keepSeen(rt.Config.Trino.Catalogs[tc], &res)
+		}
+	}
 	sort.Strings(res.Unclassified)
-	rt.sys("catalog.discover", "", "", fmt.Sprintf("registered %d, updated %d, unclassified %d, invalid %d", res.Registered, res.Updated, len(res.Unclassified), res.Invalid))
+	sort.Strings(res.Conflicts)
+	res.Schemas = len(res.schemas)
+	rt.seen.set(res.schemas, res.found)
+	rt.sys("catalog.discover", "", "", fmt.Sprintf("registered %d, updated %d, unclassified %d, invalid %d, conflicts %d", res.Registered, res.Updated, len(res.Unclassified), res.Invalid, len(res.Conflicts)))
 	return res, nil
 }
+
+// discoverSchema registers what one schema (catalog.schema) holds, of the configured types.
+func (rt *Runtime) discoverSchema(ctx context.Context, full string, res *DiscoveryResult) error {
+	cat, schema, _ := model.SplitName(full)
+	if model.ValidName(full, 2, 2) {
+		res.schemas[full] = SourceUnity
+	}
+	tables, err := rt.Catalog.ListTables(ctx, cat, schema)
+	if err != nil {
+		return err
+	}
+	for _, t := range tables {
+		name := full + "." + t.Name
+		// The listing may omit columns; ask for the table itself.
+		if model.ValidName(name, 3, 3) {
+			if one, err := rt.Catalog.GetTable(ctx, name); err == nil {
+				t = one
+			}
+		}
+		rt.found(name, t.Type(), t.Comment, t.Columns, res)
+	}
+	for _, kind := range rt.Config.UnityCatalog.DiscoverTypes {
+		var list func(context.Context, string, string) ([]catalog.Asset, error)
+		switch kind {
+		case catalog.TypeVolume:
+			list = rt.Catalog.ListVolumes
+		case catalog.TypeFunction:
+			list = rt.Catalog.ListFunctions
+		case catalog.TypeModel:
+			list = rt.Catalog.ListModels
+		default:
+			continue
+		}
+		assets, err := list(ctx, cat, schema)
+		if errors.Is(err, catalog.ErrNotFound) {
+			continue // this server has no such objects at all
+		}
+		if err != nil {
+			return err
+		}
+		for _, a := range assets {
+			rt.found(full+"."+a.Name, kind, a.Comment, a.Columns, res)
+		}
+	}
+	return nil
+}
+
+// found registers one object of the catalog, or adds to it what was not known.
+func (rt *Runtime) found(name, kind, comment string, columns []catalog.Column, res *DiscoveryResult) {
+	if !model.ValidName(name, 3, 3) {
+		res.Invalid++
+		return
+	}
+	cur, known := rt.Objects.Get(name)
+	if !known {
+		cat, schema, _ := model.SplitName(name)
+		if rt.Objects.SchemaDefault(cat+"."+schema) == "" {
+			res.Unclassified = append(res.Unclassified, name)
+			res.found[name] = Found{Name: name, Type: kind, Comment: comment, Columns: len(columns)}
+			return
+		}
+		cur = model.Resource{Name: name, Type: kind, Comment: comment}
+	} else if cur.Type != "" && cur.Type != kind && (!isTabular(cur.Type) || !isTabular(kind)) {
+		// Unity Catalog lets a volume and a table share a name; Ostrog governs by name.
+		// The object that is registered stays as it is, and the clash is reported.
+		res.Conflicts = append(res.Conflicts, name+" ("+kind+")")
+		return
+	}
+	merged, changed := mergeColumns(cur, columns)
+	if known && !changed {
+		return
+	}
+	if _, err := rt.Objects.Register(merged); err != nil {
+		res.Invalid++
+		return
+	}
+	if known {
+		res.Updated++
+	} else {
+		res.Registered++
+	}
+}
+
+func isTabular(kind string) bool { return kind == catalog.TypeTable || kind == catalog.TypeView }
 
 // mergeColumns adds catalog columns that the object does not have yet and fills in
 // missing types. Existing columns keep their tags.

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/sanyaden/ostrog/internal/authz"
 	"github.com/sanyaden/ostrog/internal/grants"
@@ -37,7 +38,9 @@ const (
 )
 
 // DefaultExtensions are the kinds of file accepted when the configuration names none.
-var DefaultExtensions = []string{"csv", "tsv", "json", "jsonl", "parquet", "txt", "md", "pdf"}
+// Nothing a browser would run is here, and every file is sent as a download anyway.
+var DefaultExtensions = []string{"csv", "tsv", "json", "jsonl", "parquet", "avro", "orc", "xlsx", "xls", "ods", "txt", "md", "pdf", "docx", "odt", "pptx",
+	"yaml", "yml", "xml", "log", "sql", "py", "ipynb", "png", "jpg", "jpeg", "webp", "gif", "mp3", "wav", "m4a", "mp4", "zip", "gz"}
 
 // File is one uploaded file.
 type File struct {
@@ -47,8 +50,16 @@ type File struct {
 	SHA256   string    `json:"sha256"`
 	Owner    string    `json:"owner"`
 	Created  time.Time `json:"created"`
+	// Folder is where people put the file, such as "reports/2026"; "" is the top.
+	Folder string `json:"folder,omitempty"`
+	// Version counts the contents the file has had; the first is 1.
+	Version int `json:"version"`
+	// Changed and ChangedBy say when and by whom the contents were last replaced.
+	Changed   *time.Time `json:"changed,omitempty"`
+	ChangedBy string     `json:"changed_by,omitempty"`
 
 	class, description, key string
+	columns                 []model.Column
 }
 
 // Request describes an upload.
@@ -58,6 +69,7 @@ type Request struct {
 	Class       string // the data class; the schema's default when empty
 	FileName    string // the file's own name, with its extension
 	Description string
+	Folder      string // "a/b", or empty
 }
 
 // Errors a caller can tell apart.
@@ -87,10 +99,13 @@ type Service struct {
 	postgres bool
 	// settings says that the table of stored settings exists.
 	settings bool
+	// versions says that the table of earlier contents exists.
+	versions bool
 	now      func() time.Time
 
 	mu    sync.Mutex
 	known map[string]string // objects this process registered -> owner
+	seen  map[string]int    // the version of each file whose columns are registered
 }
 
 // New prepares the uploads table in db, the audit log's database. When the table exists
@@ -110,17 +125,19 @@ func New(ctx context.Context, db *sql.DB, postgres bool, a *authz.Authorizer, st
 	}
 	s.prepareSettings(ctx)
 	if ready {
-		return s, nil
+		return s, s.upgrade(ctx)
 	}
 	stmt := `CREATE TABLE IF NOT EXISTS uploads (` + id + `,
 		object TEXT NOT NULL UNIQUE, file_name TEXT NOT NULL, size BIGINT NOT NULL, sha256 TEXT NOT NULL,
 		data_class TEXT NOT NULL, owner TEXT NOT NULL, store_key TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
 		created TEXT NOT NULL, deleted TEXT NOT NULL DEFAULT '', deleted_by TEXT NOT NULL DEFAULT '',
-		delete_op TEXT NOT NULL DEFAULT '', purge_after TEXT NOT NULL DEFAULT '')`
+		delete_op TEXT NOT NULL DEFAULT '', purge_after TEXT NOT NULL DEFAULT '',
+		columns TEXT NOT NULL DEFAULT '', folder TEXT NOT NULL DEFAULT '', version BIGINT NOT NULL DEFAULT 1,
+		changed TEXT NOT NULL DEFAULT '', changed_by TEXT NOT NULL DEFAULT '')`
 	if _, err := db.ExecContext(ctx, stmt); err != nil {
 		return nil, fmt.Errorf("uploads: the table uploads does not exist and could not be created (%w); start ostrog once as the role that owns the audit table, then grant the service's role SELECT, INSERT, UPDATE and DELETE on uploads", err)
 	}
-	return s, nil
+	return s, s.upgrade(ctx)
 }
 
 // SetClock replaces the time source, for tests.
@@ -167,15 +184,37 @@ func (s *Service) record(ctx context.Context, action string, p model.Principal, 
 
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9_\-]+`)
 
-// nameFrom makes an object name of a file name: its stem, with anything a name cannot
-// hold turned into an underscore.
+// latin writes Cyrillic letters in Latin ones, as Ukrainian passports do, with the
+// letters of other Cyrillic alphabets added.
+var latin = strings.NewReplacer(
+	"а", "a", "б", "b", "в", "v", "г", "h", "ґ", "g", "д", "d", "е", "e", "є", "ie", "ж", "zh", "з", "z", "и", "y", "і", "i", "ї", "i", "й", "i",
+	"к", "k", "л", "l", "м", "m", "н", "n", "о", "o", "п", "p", "р", "r", "с", "s", "т", "t", "у", "u", "ф", "f", "х", "kh", "ц", "ts", "ч", "ch",
+	"ш", "sh", "щ", "shch", "ь", "", "ю", "iu", "я", "ia", "ё", "e", "ы", "y", "э", "e", "ъ", "", "'", "", "’", "", "ʼ", "")
+
+// nameFrom makes an object name of a file name: its stem in Latin letters, with anything
+// a name cannot hold turned into an underscore. A name in another script
+// becomes "file" and a random part; one without any letter or digit gives nothing.
 func nameFrom(fileName string) string {
 	stem := strings.TrimSuffix(fileName, filepath.Ext(fileName))
+	for _, r := range stem {
+		if r > unicode.MaxASCII {
+			stem = latin.Replace(strings.ToLower(norm(stem)))
+			break
+		}
+	}
 	name := strings.Trim(unsafeName.ReplaceAllString(stem, "_"), "_-")
 	if len(name) > 100 {
 		name = name[:100]
 	}
+	if name == "" && strings.ContainsFunc(stem, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) {
+		name = "file_" + newKey()[:8]
+	}
 	return name
+}
+
+// norm joins the letters that macOS writes in file names as two characters.
+func norm(s string) string {
+	return strings.NewReplacer("и\u0306", "й", "И\u0306", "Й", "і\u0308", "ї", "І\u0308", "Ї", "е\u0308", "ё", "Е\u0308", "Ё").Replace(s)
 }
 
 func newKey() string {
@@ -223,6 +262,8 @@ func (s *Service) Upload(ctx context.Context, p model.Principal, req Request, bo
 		return File{}, fmt.Errorf("%w: the name may hold letters, digits, '_' and '-'", ErrInvalid)
 	case len(req.Description) > MaxDescription:
 		return File{}, fmt.Errorf("%w: a description is at most %d characters", ErrInvalid, MaxDescription)
+	case !validFolder(req.Folder):
+		return File{}, fmt.Errorf("%w: %s", ErrInvalid, folderRule)
 	case class == "":
 		return File{}, fmt.Errorf("%w: the schema has no default data class; choose one", ErrInvalid)
 	}
@@ -232,14 +273,15 @@ func (s *Service) Upload(ctx context.Context, p model.Principal, req Request, bo
 	if _, taken := s.Authz.Objects.Get(object); taken {
 		return File{}, ErrExists
 	}
-	f := File{Object: object, FileName: fileName, Owner: p.Ref(), Created: s.now().UTC(), class: class, description: req.Description, key: newKey()}
+	f := File{Object: object, FileName: fileName, Owner: p.Ref(), Created: s.now().UTC(), Folder: req.Folder, Version: 1, class: class, description: req.Description, key: newKey()}
 	var err error
 	if f.Size, f.SHA256, err = s.Store.Put(ctx, f.key, body, maxBytes); err != nil {
 		return File{}, err
 	}
 	undo := func() { _ = s.Store.Delete(context.WithoutCancel(ctx), f.key) }
-	if _, err := s.db.ExecContext(ctx, s.q(`INSERT INTO uploads (object, file_name, size, sha256, data_class, owner, store_key, description, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
-		f.Object, f.FileName, f.Size, f.SHA256, f.class, f.Owner, f.key, f.description, f.Created.Format(tsLayout)); err != nil {
+	f.columns = s.columnsOf(ctx, f.FileName, f.key)
+	if _, err := s.db.ExecContext(ctx, s.q(`INSERT INTO uploads (object, file_name, size, sha256, data_class, owner, store_key, description, created, columns, folder, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		f.Object, f.FileName, f.Size, f.SHA256, f.class, f.Owner, f.key, f.description, f.Created.Format(tsLayout), columnText(f.columns), f.Folder, f.Version); err != nil {
 		undo()
 		if s.taken(ctx, object) {
 			return File{}, ErrExists
@@ -276,16 +318,21 @@ func (s *Service) taken(ctx context.Context, object string) bool {
 // register makes a stored upload a governed object that its uploader owns.
 func (s *Service) register(f File) error {
 	if _, known := s.Authz.Objects.Get(f.Object); !known {
-		if _, err := s.Authz.Objects.Register(model.Resource{Name: f.Object, Type: TypeFile, DataClass: f.class, Comment: f.description}); err != nil {
+		if _, err := s.Authz.Objects.Register(model.Resource{Name: f.Object, Type: TypeFile, Format: KindOf(f.FileName), DataClass: f.class, Comment: f.description, Columns: f.columns}); err != nil {
 			return fmt.Errorf("uploads: %s: %w", f.Object, err)
 		}
 	}
 	s.mu.Lock()
 	if s.known == nil {
-		s.known = map[string]string{}
+		s.known, s.seen = map[string]string{}, map[string]int{}
 	}
 	s.known[f.Object] = f.Owner
+	was := s.seen[f.Object]
+	s.seen[f.Object] = f.Version
 	s.mu.Unlock()
+	if was != 0 && was != f.Version {
+		s.Authz.Objects.SetColumns(f.Object, f.columns) // new contents, taken here or by another process
+	}
 	return s.Authz.Grants.AdoptOwner(f.Object, f.Owner)
 }
 
@@ -293,18 +340,21 @@ func (s *Service) register(f File) error {
 func (s *Service) close(object string) {
 	s.mu.Lock()
 	delete(s.known, object)
+	delete(s.seen, object)
 	s.mu.Unlock()
 	s.Authz.Objects.Unregister(object)
 }
 
-const columns = `object, file_name, size, sha256, data_class, owner, store_key, description, created`
+const columns = `object, file_name, size, sha256, data_class, owner, store_key, description, created, columns, folder, version, changed, changed_by`
 
 func scan(row interface{ Scan(...any) error }) (File, error) {
 	var f File
-	var created string
-	if err := row.Scan(&f.Object, &f.FileName, &f.Size, &f.SHA256, &f.class, &f.Owner, &f.key, &f.description, &created); err != nil {
+	var created, cols, changed string
+	if err := row.Scan(&f.Object, &f.FileName, &f.Size, &f.SHA256, &f.class, &f.Owner, &f.key, &f.description, &created, &cols, &f.Folder, &f.Version, &changed, &f.ChangedBy); err != nil {
 		return File{}, err
 	}
+	f.columns = columnsFromText(cols)
+	f.Changed = parsed(changed)
 	var err error
 	if f.Created, err = time.Parse(tsLayout, created); err != nil {
 		return File{}, fmt.Errorf("uploads: stored time of %s: %w", f.Object, err)
@@ -405,4 +455,11 @@ func (s *Service) Open(ctx context.Context, p model.Principal, object string) (F
 		return File{}, nil, err
 	}
 	return f, body, nil
+}
+
+func parsed(at string) *time.Time {
+	if t, err := time.Parse(tsLayout, at); err == nil {
+		return &t
+	}
+	return nil // never replaced
 }

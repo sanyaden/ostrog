@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sanyaden/ostrog/internal/audit"
 	"github.com/sanyaden/ostrog/internal/authz"
@@ -402,4 +403,62 @@ func TestNewOnAClosedDatabase(t *testing.T) {
 	if _, err := New(ctx, log.DB(), false, nil, nil, nil); err == nil {
 		t.Fatal("closed database")
 	}
+}
+
+func TestObjectNamesFromFileNames(t *testing.T) {
+	for in, want := range map[string]string{
+		"Top pages.csv": "Top_pages", "нові ціни.csv": "novi_tsiny", "Звіт за грудень (2026).pdf": "zvit_za_hruden_2026", "Об'єкти й ґанок.txt": "obiekty_i_ganok",
+		"и\u0306од.csv": "iod", "Ії\u0308.csv": "ii",
+	} {
+		if got := nameFrom(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+	if got := nameFrom("価格.csv"); !strings.HasPrefix(got, "file_") || len(got) != 13 {
+		t.Errorf("a name in another script: %q", got)
+	}
+}
+
+// Folders and new contents, on whichever database the service has.
+func exerciseContents(t *testing.T, e *env) {
+	ctx := context.Background()
+	ann := model.Principal{ID: "ann", Kind: model.KindUser, Groups: []string{"makers"}}
+	if _, err := e.Upload(ctx, ann, Request{Schema: "lake.docs", FileName: "v.csv", Folder: "a"}, strings.NewReader("x,y\n1,2\n")); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := e.Move(ctx, ann, "lake.docs.v", "a/b"); err != nil || f.Folder != "a/b" {
+		t.Fatalf("%+v %v", f, err)
+	}
+	if f, err := e.Replace(ctx, ann, "lake.docs.v", "v2.csv", strings.NewReader("z\n1\n")); err != nil || f.Version != 2 || f.ChangedBy != "user:ann" {
+		t.Fatalf("%+v %v", f, err)
+	}
+	before := e.files(t)
+	e.Record = func(context.Context, string, string, string, string, string) error { return errors.New("down") }
+	if _, err := e.Replace(ctx, ann, "lake.docs.v", "v3.csv", strings.NewReader("q\n")); !errors.Is(err, ErrAudit) || e.files(t) != before {
+		t.Fatalf("no record, nothing kept: %v", err)
+	}
+	e.Record = nil
+	list, err := e.Contents(ctx, ann, "lake.docs.v")
+	if err != nil || len(list) != 2 || list[1].FileName != "v.csv" || list[1].By != "user:ann" {
+		t.Fatalf("%+v %v", list, err)
+	}
+	e.SetClock(func() time.Time { return time.Now().Add(-90 * 24 * time.Hour) })
+	if _, err := e.Delete(ctx, ann, "lake.docs.v"); err != nil {
+		t.Fatal(err)
+	}
+	e.SetClock(time.Now)
+	if _, err := e.Purge(ctx); err != nil || e.files(t) != before-2 {
+		t.Fatalf("both contents are removed for good: %v, %d files", err, e.files(t))
+	}
+}
+
+func TestContentsInSQLite(t *testing.T) { exerciseContents(t, sqlite(t)) }
+
+func TestContentsInPostgres(t *testing.T) {
+	log, err := audit.OpenPostgres(context.Background(), testenv.PostgresSchema(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = log.Close() })
+	exerciseContents(t, setup(t, log, true))
 }

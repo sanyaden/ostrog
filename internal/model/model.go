@@ -119,8 +119,10 @@ type Column struct {
 
 // Resource is a governed object with the metadata policies need.
 type Resource struct {
-	Name      string            `json:"name" yaml:"name"` // catalog.schema.object
-	Type      string            `json:"type,omitempty" yaml:"type,omitempty"`
+	Name string `json:"name" yaml:"name"` // catalog.schema.object
+	Type string `json:"type,omitempty" yaml:"type,omitempty"`
+	// Format says more about a file: "data", "document", "image" and so on.
+	Format    string            `json:"format,omitempty" yaml:"format,omitempty"`
 	DataClass string            `json:"data_class" yaml:"data_class"`
 	Tags      map[string]string `json:"tags,omitempty" yaml:"tags,omitempty"`
 	Owner     string            `json:"owner,omitempty" yaml:"owner,omitempty"` // typed reference

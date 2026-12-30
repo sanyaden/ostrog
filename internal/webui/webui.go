@@ -24,7 +24,7 @@ const Prefix = "/ui/"
 // contentSecurityPolicy allows the page its own scripts, styles, images and fonts and
 // requests to its own origin, and nothing else.
 const contentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; " +
-	"font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+	"font-src 'self'; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
 const notBuilt = "The web interface is not part of this build. Build it with \"make web\" and rebuild ostrog.\n"
 

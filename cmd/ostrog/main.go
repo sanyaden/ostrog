@@ -131,6 +131,23 @@ func every(ctx context.Context, interval time.Duration, name string, fn func(con
 	}()
 }
 
+// discoverThroughTrino reads the catalogs of Trino once the gateway answers: Trino asks
+// it for permission. Trino itself may still be starting, so this is tried for a while;
+// afterwards the discovery on schedule goes on.
+func discoverThroughTrino(ctx context.Context, rt *config.Runtime) {
+	rt.ReadTrino.Store(true)
+	for i := 0; i < 10; i++ {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(20 * time.Second):
+		}
+		if res, err := rt.Discover(ctx); err == nil && len(res.Failed) == 0 {
+			return
+		}
+	}
+}
+
 func serve(args []string) error {
 	fs := flags("serve")
 	cfgPath := fs.String("config", "ostrog.yaml", "configuration file")
@@ -209,7 +226,7 @@ func serve(args []string) error {
 		servers = append(servers, newServer(cfg.MCPListen, metrics.HTTP(rt.Metrics, "mcp", mcpserver.HTTPHandlerWithDelegation(svc, rt.Authenticate, rt.Delegator(), cfg.ToolsFor)), 5*time.Minute))
 	}
 
-	if len(cfg.UnityCatalog.DiscoverCatalogs) > 0 {
+	if len(cfg.UnityCatalog.DiscoverCatalogs)+len(cfg.Trino.DiscoverCatalogs) > 0 {
 		discover := func(ctx context.Context) error {
 			res, err := rt.Discover(ctx)
 			if err == nil && len(res.Unclassified) > 0 {
@@ -269,6 +286,9 @@ func serve(args []string) error {
 			}
 			errc <- s.ListenAndServe()
 		}(s)
+	}
+	if len(cfg.Trino.DiscoverCatalogs) > 0 {
+		go discoverThroughTrino(ctx, rt)
 	}
 	var result error
 	select {

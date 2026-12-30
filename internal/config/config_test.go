@@ -187,6 +187,7 @@ func TestLoadValidation(t *testing.T) {
 		"bad uc url":         {"url: http://unitycatalog:8080", "url: unitycatalog:8080"},
 		"bad trino url":      {"url: http://trino:8080", "url: ftp://trino"},
 		"bad catalog map":    {"lake: main", "lake: 'ma in'"},
+		"bad discover type":  {"discover_types: [volume, function, model]", "discover_types: [dashboard]"},
 		"bad discover":       {"discover_catalogs: [main]", "discover_catalogs: ['a.b']"},
 		"unknown provider":   {"provider: file", "provider: ldap"},
 		"scim without url":   {"provider: file", "provider: scim"},
@@ -289,12 +290,49 @@ func fakeUC(t *testing.T, tables map[string][]map[string]any) *httptest.Server {
 				}
 			}
 			http.NotFound(w, r)
+		case r.URL.Path == api+"/volumes" && r.URL.Query().Get("schema_name") == "web":
+			_, _ = w.Write([]byte(`{"volumes":[{"name":"raw","comment":"Raw files"},{"name":"pages"}],"next_page_token":null}`))
+		case r.URL.Path == api+"/functions" && r.URL.Query().Get("schema_name") == "web":
+			_, _ = w.Write([]byte(`{"functions":[{"name":"slug","input_params":{"parameters":[{"name":"title","type_text":"string"}]}}]}`))
+		case r.URL.Path == api+"/models" && r.URL.Query().Get("schema_name") == "web":
+			_, _ = w.Write([]byte(`{"registered_models":[{"name":"ranker"}]}`))
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+func TestDiscoverRegistersOtherTypes(t *testing.T) {
+	uc := fakeUC(t, map[string][]map[string]any{"web": {{"name": "pages"}, {"name": "top", "table_type": "METRIC_VIEW"}}})
+	t.Setenv("OSTROG_UC_TOKEN", "uc-token")
+	edits := []string{"url: http://unitycatalog:8080", "url: " + uc.URL, "# token_env: OSTROG_UC_TOKEN ", "token_env: OSTROG_UC_TOKEN #"}
+	rt := build(t, edits...)
+	res, err := rt.Discover(ctx)
+	// The volume "pages" has the name of a table: the table stays, and the clash is told.
+	if err != nil || res.Registered != 5 || len(res.Conflicts) != 1 || res.Conflicts[0] != "main.web.pages (volume)" {
+		t.Fatalf("%+v %v", res, err)
+	}
+	for name, kind := range map[string]string{"pages": "table", "top": "view", "raw": "volume", "slug": "function", "ranker": "model"} {
+		if o, ok := rt.Objects.Get("main.web." + name); !ok || o.Type != kind || o.DataClass != "public" {
+			t.Errorf("%s: %+v", name, o)
+		}
+	}
+	if o, _ := rt.Objects.Get("main.web.slug"); len(o.Columns) != 1 || o.Columns[0].Type != "string" {
+		t.Fatalf("a function's parameters: %+v", o)
+	}
+	if res, err := rt.Discover(ctx); err != nil || res.Registered+res.Updated != 0 {
+		t.Fatalf("a second run: %+v %v", res, err)
+	}
+	// Without the setting only tables and views are registered, and the rest stays closed.
+	rt = build(t, append(edits, "discover_types: [volume, function, model]", "discover_types: []")...)
+	if res, err := rt.Discover(ctx); err != nil || res.Registered != 2 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if ok, _ := rt.Authz.MayVendCredentials("main.web.raw"); ok {
+		t.Fatal("an unregistered volume must stay closed")
+	}
 }
 
 func TestDiscoverRegistersCatalogTables(t *testing.T) {
@@ -322,7 +360,7 @@ func TestDiscoverRegistersCatalogTables(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Registered != 1 || res.Updated != 1 || res.Invalid != 1 || len(res.Unclassified) != 1 || res.Unclassified[0] != "main.scratch.tmp" {
+	if res.Registered != 4 || res.Updated != 1 || res.Invalid != 1 || len(res.Unclassified) != 1 || res.Unclassified[0] != "main.scratch.tmp" {
 		t.Fatalf("result %+v", res)
 	}
 	pages, ok := rt.Objects.Get("main.web.pages")
