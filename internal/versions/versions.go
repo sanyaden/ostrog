@@ -207,6 +207,18 @@ func (s *Store) After(ctx context.Context, id int64) ([]Version, error) {
 	return s.query(ctx, `WHERE id > ?`, id)
 }
 
+// Latest returns the last n versions of all objects, the newest first.
+func (s *Store) Latest(ctx context.Context, n int) ([]Version, error) {
+	out, err := s.query(ctx, `WHERE id > (SELECT coalesce(max(id), 0) FROM object_versions) - ?`, n)
+	if err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
+}
+
 // Compare lists every field that differs between two versions of one object, once, with
 // its value at the earlier and at the later version. versions is the object's full list,
 // oldest first; from and to are numbers such as "1.2", and "1.0" is the starting state.

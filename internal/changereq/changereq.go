@@ -446,6 +446,30 @@ func (s *Service) Queue(ctx context.Context, p model.Principal) ([]Request, erro
 	return out, nil
 }
 
+// Waiting returns the open requests p may decide or has made, oldest first, on objects p
+// may see.
+func (s *Service) Waiting(ctx context.Context, p model.Principal) ([]Request, error) {
+	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+columns+` FROM change_requests WHERE status = ? ORDER BY id`), Open)
+	if err != nil {
+		return nil, fmt.Errorf("change requests: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := []Request{}
+	for rows.Next() && len(out) < MaxListed {
+		r, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		r.MayDecide, r.MayWithdraw = s.mayDecide(p, r) == "", p.Ref() == r.Requester
+		res, ok := s.Authz.Browse(p, r.Object)
+		if ok && (r.MayDecide || r.MayWithdraw) {
+			r.Current = valueOf(res, r.Field)
+			out = append(out, r)
+		}
+	}
+	return out, rows.Err()
+}
+
 // mayDecide says why p may not decide the request, or "" when p may: a person in the
 // request's approver role, and not the one who asked unless the rule allowed that.
 func (s *Service) mayDecide(p model.Principal, r Request) string {

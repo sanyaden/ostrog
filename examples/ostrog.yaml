@@ -16,7 +16,8 @@ audit_db: ostrog-audit.db   # the audit log as a SQLite file: one ostrog process
 unity_catalog:
   url: http://unitycatalog:8080
   # token_env: OSTROG_UC_TOKEN       # needed when the catalog has authorization enabled
-  discover_catalogs: [main]          # register the tables of these catalogs automatically
+  discover_catalogs: [main]          # register the tables and views of these catalogs automatically
+  discover_types: [volume, function, model]   # and these; leave out to register tables and views only
   discover_interval: 5m
 
 trino:
@@ -25,6 +26,7 @@ trino:
   catalogs:
     tpch: tpch       # Trino's built-in sample data, so the example runs without storage
     lake: main       # Iceberg tables of the Unity Catalog catalog "main"
+  # discover_catalogs: [tpch]   # find the tables of these Trino catalogs too: databases Unity Catalog does not know
   # The address Trino calls ostrog at carries this key (see deploy/trino/etc/access-control.properties).
   opa_path_key_env: OSTROG_OPA_PATH_KEY
   # In production, let Trino authenticate ostrog and nothing else may run queries as a user:

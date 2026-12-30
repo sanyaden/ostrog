@@ -2,6 +2,7 @@
 package catalog
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,31 @@ type Table struct {
 	Comment     string            `json:"comment"`
 	Properties  map[string]string `json:"properties"`
 	Columns     []Column          `json:"columns"`
+}
+
+// Object types, as Ostrog names them.
+const (
+	TypeTable    = "table"
+	TypeView     = "view"
+	TypeVolume   = "volume"
+	TypeFunction = "function"
+	TypeModel    = "model"
+)
+
+// Type tells a view, of any kind, from a table.
+func (t Table) Type() string {
+	if strings.Contains(strings.ToUpper(t.TableType), "VIEW") {
+		return TypeView
+	}
+	return TypeTable
+}
+
+// Asset is an object of Unity Catalog that is not a table: a volume, a function or a
+// registered model. A function's parameters are its columns.
+type Asset struct {
+	Name    string
+	Comment string
+	Columns []Column
 }
 
 // Column is one column of a table.
@@ -134,6 +160,40 @@ func (c *Client) ListSchemas(ctx context.Context, catalog string) ([]string, err
 	return names, err
 }
 
+// ErrExists is returned when the catalog already has an object of this name.
+var ErrExists = errors.New("already exists")
+
+// CreateSchema makes a schema in a catalog.
+func (c *Client) CreateSchema(ctx context.Context, catalog, name, comment string) error {
+	body, err := json.Marshal(map[string]string{"catalog_name": catalog, "name": name, "comment": comment})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/schemas", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+	switch {
+	case resp.StatusCode/100 == 2:
+		return nil
+	case resp.StatusCode == http.StatusConflict || strings.Contains(string(b), "ALREADY_EXISTS"):
+		return ErrExists
+	case resp.StatusCode == http.StatusNotFound:
+		return ErrNotFound
+	}
+	return fmt.Errorf("unity catalog /schemas: %s: %s", resp.Status, strings.TrimSpace(string(b)))
+}
+
 // ListTables returns tables in a schema.
 func (c *Client) ListTables(ctx context.Context, catalog, schema string) ([]Table, error) {
 	var out []Table
@@ -155,6 +215,49 @@ func (c *Client) GetTable(ctx context.Context, fullName string) (Table, error) {
 	var t Table
 	err := c.get(ctx, "/tables/"+url.PathEscape(fullName), nil, &t)
 	return t, err
+}
+
+// ListVolumes returns the volumes of a schema.
+func (c *Client) ListVolumes(ctx context.Context, catalog, schema string) ([]Asset, error) {
+	return c.assets(ctx, "/volumes", "volumes", catalog, schema)
+}
+
+// ListFunctions returns the functions of a schema with their parameters.
+func (c *Client) ListFunctions(ctx context.Context, catalog, schema string) ([]Asset, error) {
+	return c.assets(ctx, "/functions", "functions", catalog, schema)
+}
+
+// ListModels returns the registered models of a schema.
+func (c *Client) ListModels(ctx context.Context, catalog, schema string) ([]Asset, error) {
+	return c.assets(ctx, "/models", "registered_models", catalog, schema)
+}
+
+func (c *Client) assets(ctx context.Context, path, key, catalog, schema string) ([]Asset, error) {
+	var out []Asset
+	err := c.paginate(ctx, path, url.Values{"catalog_name": {catalog}, "schema_name": {schema}}, func(raw json.RawMessage) error {
+		var page map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &page); err != nil {
+			return err
+		}
+		if len(page[key]) == 0 {
+			return nil // a schema without any
+		}
+		var list []struct {
+			Name        string `json:"name"`
+			Comment     string `json:"comment"`
+			InputParams struct {
+				Parameters []Column `json:"parameters"`
+			} `json:"input_params"`
+		}
+		if err := json.Unmarshal(page[key], &list); err != nil {
+			return err
+		}
+		for _, x := range list {
+			out = append(out, Asset{Name: x.Name, Comment: x.Comment, Columns: x.InputParams.Parameters})
+		}
+		return nil
+	})
+	return out, err
 }
 
 func (c *Client) paginate(ctx context.Context, path string, q url.Values, page func(json.RawMessage) error) error {

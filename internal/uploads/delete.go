@@ -90,12 +90,20 @@ func (s *Service) grace(ctx context.Context) (time.Duration, error) {
 	return time.Duration(g.Seconds) * time.Second, nil
 }
 
+// ownerOf returns the file's owner now: the uploader, until ownership is given to another.
+func (s *Service) ownerOf(object, uploader string) string {
+	if o := s.Authz.Grants.Owner(object); o != "" {
+		return o
+	}
+	return uploader
+}
+
 // mayDelete reports whether p is the file's owner or holds MANAGE on it.
 func (s *Service) mayDelete(p model.Principal, object, owner string) bool {
 	if p.Kind != model.KindUser || p.OnBehalfOf != nil {
 		return false
 	}
-	return p.Matches(owner) || s.Authz.Grants.MayManage(p, object)
+	return p.Matches(s.ownerOf(object, owner)) || s.Authz.Grants.MayManage(p, object)
 }
 
 // MayDelete reports whether p may delete the uploaded file, for the object's page.
@@ -161,10 +169,12 @@ const deletedColumns = columns + `, deleted, deleted_by, purge_after`
 
 func scanDeleted(row interface{ Scan(...any) error }) (Deleted, error) {
 	var d Deleted
-	var created, deleted, until string
-	if err := row.Scan(&d.Object, &d.FileName, &d.Size, &d.SHA256, &d.class, &d.Owner, &d.key, &d.description, &created, &deleted, &d.DeletedBy, &until); err != nil {
+	var created, deleted, until, cols, changed string
+	if err := row.Scan(&d.Object, &d.FileName, &d.Size, &d.SHA256, &d.class, &d.Owner, &d.key, &d.description, &created, &cols, &d.Folder, &d.Version, &changed, &d.ChangedBy, &deleted, &d.DeletedBy, &until); err != nil {
 		return Deleted{}, err
 	}
+	d.columns = columnsFromText(cols)
+	d.Changed = parsed(changed)
 	var err error
 	for _, t := range []struct {
 		into *time.Time
@@ -267,6 +277,9 @@ func (s *Service) Purge(ctx context.Context) (int, error) {
 			}
 		}
 		if err := s.Store.Delete(ctx, d.key); err != nil {
+			return n, err
+		}
+		if err := s.purgeVersions(ctx, d.Object); err != nil {
 			return n, err
 		}
 		if _, err := s.db.ExecContext(ctx, s.q(`UPDATE uploads SET store_key = '' WHERE object = ?`), d.Object); err != nil {

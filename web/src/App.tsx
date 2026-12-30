@@ -4,12 +4,16 @@ import { type MouseEvent, useCallback, useEffect, useState } from "react";
 import { ApiError, type ServiceState, type Session, serviceState, session, signInAddress, signOut, uploadConfig } from "./api";
 import { CatalogPageView } from "./Catalog";
 import { DescriptionsPage } from "./Descriptions";
-import { UploadPage } from "./Upload";
+import { FilesPage } from "./Files";
+import { RightsPage } from "./Access";
 import { DeletedPage } from "./Deleted";
 import { ReviewsPage } from "./Reviews";
 import { ExplainPage } from "./Explain";
 import { AuditPage } from "./Audit";
 import { OperationsPage } from "./Operations";
+import { HomePage } from "./Home";
+import { SearchBox } from "./SearchBox";
+import { SchemaPage, SchemasPage, UnsortedPage } from "./Schemas";
 import { ObjectPageView } from "./ObjectPage";
 import { type Key, type Lang, initialLang, saveLang, translate } from "./i18n";
 import { Logo } from "./Logo";
@@ -20,6 +24,10 @@ export const BASE = "/ui/";
 function currentPath(): string {
   const p = window.location.pathname;
   return p.startsWith(BASE) ? p.slice(BASE.length).replace(/\/+$/, "") : "";
+}
+
+function searchText(): string {
+  return currentPath() === "catalog" ? (new URLSearchParams(window.location.search).get("q") ?? "") : "";
 }
 
 type T = (key: Key, vars?: Record<string, string | number>) => string;
@@ -166,14 +174,35 @@ function Account({ state, t }: { state: SessionState; t: T }) {
   );
 }
 
+const STATE = "state";
 const CATALOG = "catalog";
 const DESCRIPTIONS = "descriptions";
+const FILES = "files";
+const SCHEMAS = "schemas";
+const UNSORTED = "unsorted";
 const UPLOAD = "upload";
+const RIGHTS = "permissions";
 const DELETED = "deleted";
 const REVIEWS = "reviews";
 const EXPLAIN = "access";
 const AUDIT = "audit";
 const OPS = "operations";
+
+/** The pages that need a signed-in person: the title, and what is said to anyone else. */
+const SIGN_IN: Record<string, [Key, Key]> = {
+  [CATALOG]: ["catalog.title", "catalog.signIn"],
+  [DESCRIPTIONS]: ["desc.title", "desc.signIn"],
+  [FILES]: ["files.title", "upload.signIn"],
+  [SCHEMAS]: ["schemas.title", "catalog.signIn"],
+  [UNSORTED]: ["nav.unsorted", "catalog.signIn"],
+  [UPLOAD]: ["files.title", "upload.signIn"],
+  [DELETED]: ["deleted.title", "deleted.signIn"],
+  [RIGHTS]: ["rights.title", "rights.signIn"],
+  [REVIEWS]: ["reviews.title", "reviews.signIn"],
+  [EXPLAIN]: ["explain.title", "explain.signIn"],
+  [AUDIT]: ["audit.title", "audit.signIn"],
+  [OPS]: ["ops.title", "ops.signIn"],
+};
 
 function safeDecode(part: string): string | null {
   try {
@@ -186,6 +215,7 @@ function safeDecode(part: string): string | null {
 export function App() {
   const [lang, setLang] = useState<Lang>(initialLang);
   const [path, setPath] = useState(currentPath);
+  const [searched, setSearched] = useState(searchText);
   const t: T = useCallback((key, vars) => translate(lang, key, vars), [lang]);
 
   const [ses, setSes] = useState<Session | null>(null);
@@ -210,7 +240,10 @@ export function App() {
   }, [signedIn]);
 
   useEffect(() => {
-    const onPop = () => setPath(currentPath());
+    const onPop = () => {
+      setPath(currentPath());
+      setSearched(searchText());
+    };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
@@ -219,13 +252,29 @@ export function App() {
     saveLang(lang);
   }, [lang]);
 
+  const schemaName = path.startsWith(SCHEMAS + "/") ? safeDecode(path.slice(SCHEMAS.length + 1)) : null;
   const objectName = path.startsWith(CATALOG + "/") && !path.slice(CATALOG.length + 1).includes("/") ? safeDecode(path.slice(CATALOG.length + 1)) : null;
 
+  const goTo = (to: string) => {
+    window.history.pushState(null, "", BASE + to);
+    setPath(currentPath());
+    setSearched(searchText());
+  };
+  /** Search from anywhere: on the catalog the other filters stay. */
+  const search = (text: string) => {
+    const p = new URLSearchParams(path === CATALOG ? window.location.search : "");
+    p.delete("offset");
+    p.delete("q");
+    const next = new URLSearchParams();
+    if (text) next.set("q", text);
+    for (const [k, v] of p) next.append(k, v);
+    goTo(CATALOG + (next.size > 0 ? "?" + next.toString() : ""));
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  };
   const go = (event: MouseEvent<HTMLAnchorElement>, to: string) => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
     event.preventDefault();
-    window.history.pushState(null, "", BASE + to);
-    setPath(to);
+    goTo(to);
   };
 
   const link = (to: string, label: Key, icon: IconName) => (
@@ -244,29 +293,34 @@ export function App() {
         </a>
         {signedIn && (
           <nav aria-label={t("nav.label")}>
+            <div className="nav-group">{link("", "nav.home", "home")}</div>
             <div className="nav-group">
               <span className="nav-title">{t("nav.group.data")}</span>
               {link(CATALOG, "nav.catalog", "catalog")}
+              {link(SCHEMAS, "nav.schemas", "schema")}
+              {uploads && link(FILES, "nav.files", "files")}
               {link(DESCRIPTIONS, "nav.descriptions", "descriptions")}
-              {uploads && link(UPLOAD, "nav.upload", "upload")}
               {uploads && link(DELETED, "nav.deleted", "deleted")}
             </div>
             <div className="nav-group">
               <span className="nav-title">{t("nav.group.governance")}</span>
+              {link(RIGHTS, "nav.rights", "rights")}
               {link(EXPLAIN, "nav.explain", "access")}
+              {(ses?.security || ses?.operator) && link(UNSORTED, "nav.unsorted", "inbox")}
               {ses?.security && link(REVIEWS, "nav.reviews", "reviews")}
               {ses?.security && link(AUDIT, "nav.audit", "audit")}
             </div>
             <div className="nav-group">
               <span className="nav-title">{t("nav.group.system")}</span>
               {(ses?.operator || ses?.security) && link(OPS, "nav.ops", "operations")}
-              {link("", "nav.state", "state")}
+              {link(STATE, "nav.state", "state")}
             </div>
           </nav>
         )}
       </aside>
       <div className="body">
         <header className="top">
+          {signedIn && path !== "" && <SearchBox text={searched} t={t} onSearch={search} />}
           <Account state={{ ses, failed: sesFailed, reload: loadSession }} t={t} />
           <label>
             <span className="visually-hidden">{t("lang.label")}</span>
@@ -277,7 +331,9 @@ export function App() {
           </label>
         </header>
         <main className="main">
-          {path === "" ? (
+          {path === "" && signedIn && ses?.user ? (
+            <HomePage user={ses.user} lang={lang} base={BASE} t={t} go={go} onSearch={search} onError={(error) => <ErrorBox error={error} t={t} />} />
+          ) : path === "" || path === STATE ? (
             <StatePage t={t} />
           ) : path === REFUSED ? (
             <RefusedPage t={t} />
@@ -292,6 +348,7 @@ export function App() {
             <ObjectPageView
               name={objectName}
               csrf={ses.csrf}
+              security={ses.security}
               lang={lang}
               t={t}
               back={BASE + CATALOG}
@@ -300,14 +357,25 @@ export function App() {
             />
           ) : path === DESCRIPTIONS && signedIn && ses?.csrf ? (
             <DescriptionsPage csrf={ses.csrf} t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
-          ) : path === UPLOAD && signedIn && ses?.csrf ? (
-            <UploadPage
+          ) : path === SCHEMAS && signedIn && ses?.csrf ? (
+            <SchemasPage csrf={ses.csrf} base={BASE} t={t} go={go} onGo={goTo} onError={(error) => <ErrorBox error={error} t={t} />} />
+          ) : schemaName !== null && signedIn && ses?.csrf ? (
+            <SchemaPage key={schemaName} name={schemaName} csrf={ses.csrf} base={BASE} t={t} go={go} onError={(error) => <ErrorBox error={error} t={t} />} />
+          ) : path === UNSORTED && signedIn && ses?.csrf ? (
+            <UnsortedPage csrf={ses.csrf} base={BASE} t={t} go={go} onError={(error) => <ErrorBox error={error} t={t} />} />
+          ) : (path === FILES || path === UPLOAD) && signedIn && ses?.csrf ? (
+            <FilesPage
               csrf={ses.csrf}
+              lang={lang}
+              uploading={path === UPLOAD}
               t={t}
               objectAddress={(name) => BASE + CATALOG + "/" + encodeURIComponent(name)}
               onOpen={(e, name) => go(e, CATALOG + "/" + encodeURIComponent(name))}
+              onGo={(name) => goTo(CATALOG + "/" + encodeURIComponent(name))}
               onError={(error) => <ErrorBox error={error} t={t} />}
             />
+          ) : path === RIGHTS && signedIn && ses?.csrf ? (
+            <RightsPage csrf={ses.csrf} t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
           ) : path === DELETED && signedIn && ses?.csrf ? (
             <DeletedPage
               csrf={ses.csrf}
@@ -332,10 +400,10 @@ export function App() {
             <AuditPage lang={lang} t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
           ) : path === OPS && signedIn && ses?.csrf ? (
             <OperationsPage csrf={ses.csrf} operator={ses.operator} lang={lang} t={t} onError={(error) => <ErrorBox error={error} t={t} />} />
-          ) : (path === CATALOG || path === DESCRIPTIONS || path === UPLOAD || path === DELETED || path === REVIEWS || path === EXPLAIN || path === AUDIT || path === OPS || objectName !== null) && ses?.signIn ? (
+          ) : (path in SIGN_IN || objectName !== null || schemaName !== null) && ses?.signIn ? (
             <section aria-labelledby="page-title">
-              <h1 id="page-title">{t(path === DESCRIPTIONS ? "desc.title" : path === UPLOAD ? "upload.title" : path === DELETED ? "deleted.title" : path === REVIEWS ? "reviews.title" : path === EXPLAIN ? "explain.title" : path === AUDIT ? "audit.title" : path === OPS ? "ops.title" : "catalog.title")}</h1>
-              <p>{t(path === DESCRIPTIONS ? "desc.signIn" : path === UPLOAD ? "upload.signIn" : path === DELETED ? "deleted.signIn" : path === REVIEWS ? "reviews.signIn" : path === EXPLAIN ? "explain.signIn" : path === AUDIT ? "audit.signIn" : path === OPS ? "ops.signIn" : "catalog.signIn")}</p>
+              <h1 id="page-title">{t((SIGN_IN[path] ?? SIGN_IN[CATALOG])[0])}</h1>
+              <p>{t((SIGN_IN[path] ?? SIGN_IN[CATALOG])[1])}</p>
               <p>
                 <a href={signInAddress(BASE + path)}>{t("session.signIn")}</a>
               </p>

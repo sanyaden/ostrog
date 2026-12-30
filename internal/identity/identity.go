@@ -612,3 +612,53 @@ type StaticProvider struct {
 
 // Snapshot implements Provider.
 func (s StaticProvider) Snapshot(context.Context) (Snapshot, error) { return s.Snap, s.Err }
+
+// Entry is one principal that can hold grants, for a person who gives them.
+type Entry struct {
+	Ref    string   `json:"ref"`
+	Kind   string   `json:"kind"`
+	Groups []string `json:"groups,omitempty"`
+	// Members is how many active people a group has.
+	Members int `json:"members,omitempty"`
+}
+
+// Entries lists the active users, the groups and the service principals, sorted by
+// reference within each kind.
+func (d *Directory) Entries() []Entry {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	members := map[string]int{}
+	for g := range d.groups {
+		members[g] = 0
+	}
+	out := []Entry{}
+	for id, u := range d.users {
+		if !u.Active {
+			continue
+		}
+		out = append(out, Entry{Ref: model.PrefixUser + id, Kind: string(model.KindUser), Groups: append([]string(nil), u.Groups...)})
+		for _, g := range u.Groups {
+			members[g]++
+		}
+	}
+	for id, sp := range d.sps {
+		if !sp.Suspended {
+			out = append(out, Entry{Ref: model.PrefixSP + id, Kind: string(model.KindServicePrincipal), Groups: append([]string(nil), sp.Groups...)})
+		}
+		for _, g := range sp.Groups {
+			if _, ok := members[g]; !ok {
+				members[g] = 0
+			}
+		}
+	}
+	for g, n := range members {
+		out = append(out, Entry{Ref: model.PrefixGroup + g, Kind: string(model.KindGroup), Members: n})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		return out[i].Ref < out[j].Ref
+	})
+	return out
+}

@@ -4,7 +4,10 @@ package gateway
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -24,6 +27,49 @@ type Resolver func(id string) (model.Principal, error)
 // AgentCredentialKey is the Trino extra credential that names the agent acting for the user.
 // Configure Trino with opa.identity.extra-credentials-keys including this key.
 const AgentCredentialKey = "ostrog_agent" // #nosec G101 -- the name of a credential key, not a credential
+
+// DiscoveryUser is the Trino user ostrog reads table and column names as.
+const DiscoveryUser = "ostrog-discovery"
+
+// DiscoveryCredential is the value of the extra credential that proves a query is
+// ostrog's own discovery. It is made from the path key, which every process of a
+// deployment and Trino's configuration hold and nobody else does. "" without a key.
+func DiscoveryCredential(pathKey string) string {
+	if pathKey == "" {
+		return ""
+	}
+	m := hmac.New(sha256.New, []byte(pathKey))
+	m.Write([]byte("ostrog catalog discovery"))
+	return DiscoveryUser + "." + hex.EncodeToString(m.Sum(nil))
+}
+
+// discovery reports whether a call comes from ostrog's own discovery.
+func (t *Trino) discovery(in *opaInput) bool {
+	want := DiscoveryCredential(t.PathKey)
+	got := in.Input.Context.Identity.ExtraCredentials[AgentCredentialKey]
+	return want != "" && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
+
+// discover answers for ostrog's own discovery: the names of schemas, tables and columns
+// of the served catalogs, and the metadata views. It never opens a table.
+func (t *Trino) discover(in *opaInput) bool {
+	act := in.Input.Action
+	res := act.Resource
+	served := func(catalog string) bool { _, ok := t.ucCatalog(catalog); return ok }
+	switch act.Operation {
+	case "ExecuteQuery":
+		return true
+	case "AccessCatalog", "FilterCatalogs", "ShowSchemas":
+		return res.Catalog != nil && served(res.Catalog.Name)
+	case "FilterSchemas", "ShowTables":
+		return res.Schema != nil && served(res.Schema.CatalogName)
+	case "FilterTables", "FilterColumns", "ShowColumns":
+		return res.Table != nil && served(res.Table.CatalogName)
+	case "SelectFromColumns":
+		return res.Table != nil && served(res.Table.CatalogName) && res.Table.SchemaName == informationSchema
+	}
+	return false
+}
 
 // Trino serves the endpoints of Trino's OPA access-control plugin:
 // opa.policy.uri, opa.policy.row-filters-uri and opa.policy.batch-column-masking-uri.
@@ -281,6 +327,13 @@ func (t *Trino) decide(in *opaInput, p model.Principal) (string, policy.Decision
 	return "", denied("operation is not allowed through the gateway")
 }
 
+func clipID(id string) string {
+	if len(id) > 256 {
+		return id[:256]
+	}
+	return id
+}
+
 // Allow serves opa.policy.uri.
 func (t *Trino) Allow(w http.ResponseWriter, r *http.Request) {
 	in, ok := decode(w, r)
@@ -292,6 +345,17 @@ func (t *Trino) Allow(w http.ResponseWriter, r *http.Request) {
 		op = "invalid"
 	}
 	action := "gateway." + op
+
+	// The discovery is on record as one run, before it starts; a record for each name it
+	// sees would bury everything else. What it is refused is recorded.
+	if t.discovery(in) {
+		ok := t.discover(in)
+		if !ok && t.Audit != nil {
+			_ = t.Audit.Write(r.Context(), audit.Record{Actor: "ostrog", Action: action, RequestID: clipID(in.Input.Context.QueryID), Decision: "deny"})
+		}
+		reply(w, ok)
+		return
+	}
 
 	// A service identity may run queries as a user. Trino asks once, before the query.
 	if op == "ImpersonateUser" {

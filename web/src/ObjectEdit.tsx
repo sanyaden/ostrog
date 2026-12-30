@@ -48,7 +48,7 @@ export function EditForm({ page, csrf, t, onDone, onError }: { page: ObjectPage;
   };
 
   return (
-    <section aria-labelledby="edit-title">
+    <section aria-labelledby="edit-title" className="card">
       <h2 id="edit-title">{t("edit.title")}</h2>
       {action.allowed ? (
         <form className="stack-form" onSubmit={submit}>
@@ -105,7 +105,7 @@ function fieldName(field: string, t: T): string {
   return field;
 }
 
-function changeText(c: FieldChange, t: T): string {
+export function changeText(c: FieldChange, t: T): string {
   const field = fieldName(c.field, t);
   if (c.old === null) return t("history.added", { field, new: c.new ?? "" });
   if (c.new === null) return t("history.removed", { field, old: c.old });

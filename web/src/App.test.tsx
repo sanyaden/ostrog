@@ -85,9 +85,9 @@ describe("Layout", () => {
     expect(within(nav).getByText("Дані")).toBeTruthy();
     expect(within(nav).getByText("Керування доступом")).toBeTruthy();
     expect(within(nav).getByText("Система")).toBeTruthy();
-    expect(within(nav).getAllByRole("link").map((a) => a.textContent)).toEqual(["Каталог", "Описи", "Доступ", "Перевірка", "Аудит", "Операції", "Стан сервісу"]);
+    expect(within(nav).getAllByRole("link").map((a) => a.textContent)).toEqual(["Головна", "Каталог", "Схеми", "Описи", "Права доступу", "Пояснення доступу", "Нерозібране", "Перевірка", "Аудит", "Операції", "Стан сервісу"]);
     for (const a of within(nav).getAllByRole("link")) expect(a.querySelector("svg.icon")).toBeTruthy();
-    expect(within(nav).getByRole("link", { name: "Стан сервісу" }).getAttribute("aria-current")).toBe("page");
+    expect(within(nav).getByRole("link", { name: "Головна" }).getAttribute("aria-current")).toBe("page");
     expect(within(nav).getByRole("link", { name: "Каталог" }).getAttribute("aria-current")).toBeNull();
   });
 
@@ -126,7 +126,7 @@ describe("Tabs on an object's page", () => {
   it("opens on the overview and offers only the tabs the person may use", async () => {
     openOrders({ [ORDERS]: { status: 200, body: owned } });
     const tabs = within(await screen.findByRole("tablist", { name: "Розділи об'єкта" })).getAllByRole("tab");
-    expect(tabs.map((b) => b.textContent)).toEqual(["Огляд", "Редагування", "Запити на зміни", "Історія версій"]);
+    expect(tabs.map((b) => b.textContent)).toEqual(["Огляд", "Доступ", "Запити на зміни", "Історія версій"]);
     expect(tabs.map((b) => b.getAttribute("aria-selected"))).toEqual(["true", "false", "false", "false"]);
     expect(screen.getByRole("tabpanel", { name: "Огляд" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Колонки" })).toBeTruthy();
@@ -136,16 +136,15 @@ describe("Tabs on an object's page", () => {
   it("leaves out the editing and history tabs when the service offers neither", async () => {
     openOrders({ [ORDERS]: { status: 200, body: { ...reader, actions: [] } } });
     const tabs = within(await screen.findByRole("tablist")).getAllByRole("tab");
-    expect(tabs.map((b) => b.textContent)).toEqual(["Огляд", "Запити на зміни"]);
+    expect(tabs.map((b) => b.textContent)).toEqual(["Огляд", "Доступ", "Запити на зміни"]);
   });
 
   it("moves between the tabs with the arrow keys and shows one panel at a time", async () => {
     openOrders({ [ORDERS]: { status: 200, body: owned } });
     const list = await screen.findByRole("tablist");
     fireEvent.keyDown(list, { key: "ArrowRight" });
-    expect(screen.getByRole("tab", { name: "Редагування" }).getAttribute("aria-selected")).toBe("true");
-    expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Редагування" }));
-    expect(await screen.findByRole("button", { name: "Зберегти" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Доступ" }).getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Доступ" }));
     expect(screen.queryByRole("heading", { name: "Колонки" })).toBeNull();
     fireEvent.keyDown(list, { key: "ArrowLeft" });
     fireEvent.keyDown(list, { key: "ArrowLeft" });
@@ -307,7 +306,7 @@ describe("Catalog", () => {
     expect(nav.textContent).toContain("Каталог");
     fireEvent.click(screen.getByRole("link", { name: "Каталог" }));
     expect(window.location.pathname).toBe(BASE + "catalog");
-    expect(await screen.findByText("tpch.tiny.customer")).toBeTruthy();
+    expect(await screen.findByRole("link", { name: "tpch.tiny.customer" })).toBeTruthy();
   });
 
   it("asks a person who is not signed in to sign in, and asks the service for nothing", async () => {
@@ -337,9 +336,9 @@ describe("Catalog", () => {
     expect(publicBox.closest("label")?.textContent).toBe("public3");
     expect(screen.getByRole("checkbox", { name: /domain=sales/ }).closest("label")?.textContent).toBe("domain=sales1");
     expect(screen.getByRole("checkbox", { name: /не вказано/ })).toBeTruthy();
-    const row = screen.getByRole("row", { name: /tpch.tiny.orders/ });
+    const row = screen.getByRole("article", { name: "tpch.tiny.orders" });
     expect(row.textContent).toContain("немає доступу");
-    expect(screen.getByRole("row", { name: /tpch.tiny.customer/ }).textContent).toContain("дозволено");
+    expect(screen.getByRole("article", { name: "tpch.tiny.customer" }).textContent).toContain("дозволено");
   });
 
   it("Scenario: Filters combine - a picked value goes to the service and into the address", async () => {
@@ -460,6 +459,11 @@ function openOrders(routes: Record<string, { status: number; body: unknown }>) {
 
 /** Opens one of the tabs on an object's page, once the object has arrived. */
 async function tab(name: string) {
+  // Editing is not a tab: a button in the head opens the forms in place.
+  if (name === "Редагування") {
+    fireEvent.click(await screen.findByRole("button", { name: "Редагувати" }));
+    return;
+  }
   fireEvent.click(await screen.findByRole("tab", { name }));
 }
 
@@ -488,8 +492,8 @@ describe("Allowed actions per object", () => {
 
   it("Scenario: Reader opens an object page - offers no change and says why", async () => {
     openOrders({ [ORDERS]: { status: 200, body: reader } });
-    await tab("Редагування");
-    expect(await screen.findByText("Щоб змінити клас даних, потрібне право MODIFY на цей об'єкт.")).toBeTruthy();
+    expect(await screen.findByText(/потрібне право MODIFY на цей об'єкт/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Редагувати" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Змінити клас" })).toBeNull();
     expect(screen.queryByRole("combobox", { name: "Новий клас даних" })).toBeNull();
   });
@@ -1051,7 +1055,7 @@ describe("Column descriptions", () => {
   });
 });
 
-const uploadsOn = { status: 200, body: { enabled: true, max_bytes: 5 * 1024 * 1024, extensions: ["csv", "txt"], classes: ["public", "internal", "personal"] } };
+const uploadsOn = { status: 200, body: { enabled: true, max_bytes: 5 * 1024 * 1024, extensions: ["csv", "txt"], classes: ["public", "internal", "personal"], schemas: ["main.web"] } };
 function openUpload(routes: Record<string, { status: number; body: unknown }>) {
   const live: Record<string, { status: number; body: unknown }> = { ...up, "/v1/session": alice, "/v1/uploads/config": uploadsOn, ...routes };
   answer(live);
@@ -1062,48 +1066,52 @@ function openUpload(routes: Record<string, { status: number; body: unknown }>) {
 const stored = { object: "main.web.prices", file_name: "prices.csv", size: 8, sha256: "ab12", owner: "user:alice", created: "2026-12-03T09:00:00Z" };
 
 describe("Adding data", () => {
-  it("offers the screen in the navigation only where the server takes uploads", async () => {
+  const listed = { ...stored, data_class: "public", owned_by: "user:alice", readable: true, may_delete: true };
+
+  it("offers the files in the navigation only where the server takes uploads", async () => {
     answer({ ...up, "/v1/session": alice, "/v1/uploads/config": { status: 200, body: { enabled: false } } });
-    window.history.replaceState(null, "", BASE + "upload");
+    window.history.replaceState(null, "", BASE + "files");
     render(<App />);
     expect(await screen.findByText("На цьому сервері додавання файлів не налаштовано.")).toBeTruthy();
-    expect(screen.queryByRole("link", { name: "Додати файл" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Файли" })).toBeNull();
+    expect(calls.some((c) => c.path === "/v1/files")).toBe(false);
     cleanup();
     openUpload({});
-    expect((await screen.findByRole("link", { name: "Додати файл" })).getAttribute("aria-current")).toBe("page");
-    expect(await screen.findByText(/Приймаються файли: csv, txt; не більше 5 МБ/)).toBeTruthy();
+    expect(await screen.findByRole("link", { name: "Файли" })).toBeTruthy();
+    expect(await screen.findByText(/Приймаються: csv, txt; не більше 5 МБ/)).toBeTruthy();
   });
 
-  it("Scenario: Upload into an allowed space - sends the file and leads to the new object", async () => {
-    openUpload({ "/v1/uploads": { status: 201, body: stored }, "/v1/catalog/objects/main.web.prices": { status: 200, body: { ...orders, name: "main.web.prices" } } });
-    fireEvent.change(await screen.findByRole("textbox", { name: "Схема" }), { target: { value: "main.web" } });
-    const send = screen.getByRole("button", { name: "Додати" }) as HTMLButtonElement;
+  it("Scenario: Several files, one refused - keeps the others, says why, and leads to the new object", async () => {
+    const routes = openUpload({ "/v1/uploads": { status: 201, body: stored }, "/v1/files": { status: 200, body: { files: [listed] } }, "/v1/catalog/objects/main.web.prices": { status: 200, body: { ...orders, name: "main.web.prices" } } });
+    const send = (await screen.findByRole("button", { name: "Додати" })) as HTMLButtonElement;
     expect(send.disabled).toBe(true);
-    fireEvent.change(screen.getByLabelText("Файл"), { target: { files: [new File(["a,b\n1,2\n"], "prices.csv")] } });
+    routes["/v1/uploads?schema=main.web&file=a.csv&class=internal&description=Price+list"] = { status: 409, body: {} };
+    fireEvent.change(screen.getByLabelText(/^Файли/, { selector: "input" }), { target: { files: [new File(["a,b\n1,2\n"], "prices.csv"), new File(["x"], "a.csv")] } });
     fireEvent.change(screen.getByRole("combobox", { name: "Клас даних" }), { target: { value: "internal" } });
     fireEvent.change(screen.getByRole("textbox", { name: "Опис" }), { target: { value: "Price list" } });
-    fireEvent.click(send);
-    const link = await screen.findByRole("link", { name: "main.web.prices" });
-    const call = calls.find((c) => c.path.startsWith("/v1/uploads?"));
-    expect(call?.path).toBe("/v1/uploads?schema=main.web&file=prices.csv&class=internal&description=Price+list");
-    expect(call?.headers["X-Ostrog-CSRF"]).toBe("c-1");
-    fireEvent.click(link);
+    fireEvent.click(screen.getByRole("button", { name: "Додати файли (2)" }));
+    expect((await screen.findByText(/вже є об'єкт з такою назвою/)).getAttribute("role")).toBe("alert");
+    const sent = calls.filter((c) => c.path.startsWith("/v1/uploads?"));
+    expect(sent.map((c) => c.path)).toEqual(["prices", "a"].map((n) => `/v1/uploads?schema=main.web&file=${n}.csv&class=internal&description=Price+list`));
+    expect(sent[0].headers["X-Ostrog-CSRF"]).toBe("c-1");
+    // Only the refused one is sent again.
+    expect(screen.getByRole("button", { name: "Додати" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "main.web.prices" }));
     expect(window.location.pathname).toBe(BASE + "catalog/main.web.prices");
   });
 
   it("Scenario: No privilege in the space - says why nothing was stored", async () => {
     const routes = openUpload({ "/v1/uploads": { status: 403, body: {} } });
-    fireEvent.change(await screen.findByRole("textbox", { name: "Схема" }), { target: { value: "main.web" } });
-    fireEvent.change(screen.getByLabelText("Файл"), { target: { files: [new File(["x"], "a.csv")] } });
-    const send = screen.getByRole("button", { name: "Додати" });
-    for (const [status, text] of [[403, /Потрібне право CREATE_VOLUME/], [413, /Файл завеликий/], [409, /вже є об'єкт з такою назвою/], [400, /Клас не може бути вищим/]] as const) {
+    await screen.findByRole("button", { name: "Додати" });
+    fireEvent.change(screen.getByLabelText(/^Файли/, { selector: "input" }), { target: { files: [new File(["x"], "a.csv")] } });
+    for (const [status, text] of [[403, /Потрібне право CREATE_VOLUME/], [413, /Файл завеликий/], [400, /Клас не може бути вищим/], [503, /503/]] as const) {
       routes["/v1/uploads"] = { status, body: {} };
-      fireEvent.click(send);
+      fireEvent.click(screen.getByRole("button", { name: "Додати" }));
       expect((await screen.findByText(text)).getAttribute("role")).toBe("alert");
     }
-    routes["/v1/uploads"] = { status: 503, body: {} };
-    fireEvent.click(send);
-    expect(await screen.findByText(/503/)).toBeTruthy();
+    cleanup();
+    openUpload({ "/v1/uploads/config": { status: 200, body: { enabled: true, max_bytes: 1, extensions: ["csv"], classes: [], schemas: [] } } });
+    expect(await screen.findByText(/Немає схеми, до якої ви можете додавати файли/)).toBeTruthy();
   });
 
   it("shows an uploaded file's facts and a download link only to who may read it", async () => {
@@ -1174,7 +1182,7 @@ describe("Deleting data", () => {
     openOrders({ [ORDERS]: { status: 200, body: filePage }, "/v1/files/tpch.tiny.orders": { status: 503, body: {} } });
     fireEvent.click(await screen.findByRole("button", { name: "Видалити файл" }));
     fireEvent.click(screen.getByRole("button", { name: "Так, видалити" }));
-    expect((await screen.findByRole("alert")).textContent).toContain("503");
+    expect(await screen.findByText(/503/)).toBeTruthy();
     expect(screen.getByText("prices.csv")).toBeTruthy();
   });
 
@@ -1324,7 +1332,7 @@ describe("access explainer", () => {
 
   it("Scenario: Agent acting for a user - shows the decision for that pair with filters, masks and policies", async () => {
     openExplain({ "/v1/explain": { status: 200, body: allowed } });
-    expect((await screen.findByRole("link", { name: "Доступ" })).getAttribute("aria-current")).toBe("page");
+    expect((await screen.findByRole("link", { name: "Пояснення доступу" })).getAttribute("aria-current")).toBe("page");
     // Nothing is asked until the person asks.
     expect(calls.some((c) => c.path === "/v1/explain")).toBe(false);
     fireEvent.change(screen.getByRole("textbox", { name: "Об'єкт" }), { target: { value: " tpch.tiny.customer " } });
@@ -1394,12 +1402,35 @@ describe("audit screen", () => {
   }
   const audits = () => calls.filter((c) => c.path.startsWith("/v1/audit"));
 
-  it("Scenario: Idle screen - sends no audit query until the person asks", async () => {
-    openAudit({ "/v1/audit": { status: 200, body: { records: [] } } });
+  it("Scenario: Opened screen - reads the newest records once and nothing more until the person asks", async () => {
+    openAudit({ "/v1/audit": { status: 200, body: { records: [denial] } } });
     expect((await screen.findByRole("link", { name: "Аудит" })).getAttribute("aria-current")).toBe("page");
-    await screen.findByRole("button", { name: "Шукати" });
+    await screen.findByText("Показано записів: 1.");
     await new Promise((r) => setTimeout(r, 50));
-    expect(audits()).toHaveLength(0);
+    expect(audits()).toHaveLength(1);
+    const asked = new URLSearchParams(audits()[0].path.split("?")[1]);
+    expect(asked.get("order")).toBe("newest");
+    expect(asked.get("summary")).toBe("true");
+    expect(Date.now() - Date.parse(asked.get("from") ?? "")).toBeGreaterThan(6.9 * 24 * 3600 * 1000);
+  });
+
+  it("shows the counts, narrows by a value that is clicked, and continues with older records", async () => {
+    const many = Array.from({ length: 100 }, (_, i) => ({ ...second, seq: 500 - i }));
+    const summary = { total: 340, bucket: "day", times: [{ value: "2026-12-18", count: 40 }, { value: "2026-12-19", count: 300 }], denied: [{ value: "2026-12-19", count: 12 }], decisions: [{ value: "allow", count: 328 }, { value: "deny", count: 12 }], actions: [{ value: "upload.read", count: 300 }], actors: [{ value: "user:bob", count: 200 }], objects: [] };
+    openAudit({ "/v1/audit": { status: 200, body: { records: many, summary } } });
+    expect(await screen.findByText("Усього записів: 340")).toBeTruthy();
+    expect(screen.getByText("відмов: 12")).toBeTruthy();
+    expect(screen.getByRole("img", { name: /Записи за часом/ }).querySelectorAll("rect.bad")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Показати старіші" }));
+    await screen.findByText("Показано записів: 200.");
+    expect(new URLSearchParams(audits()[1].path.split("?")[1]).get("before")).toBe("401");
+    fireEvent.click(screen.getByRole("button", { name: /^Завантажено файл/ }));
+    await waitFor(() => expect(audits()).toHaveLength(3));
+    expect(new URLSearchParams(audits()[2].path.split("?")[1]).get("action")).toBe("upload.read");
+    await screen.findByText("Показано записів: 100.");
+    fireEvent.click(screen.getByRole("button", { name: "Зміни прав" }));
+    await waitFor(() => expect(audits()).toHaveLength(4));
+    expect(new URLSearchParams(audits()[3].path.split("?")[1]).get("action")).toBe("grant.*,ownership.*");
   });
 
   it("Scenario: One agent's denials for a day - lists them in order with their policies", async () => {
@@ -1408,24 +1439,25 @@ describe("audit screen", () => {
     fireEvent.change(screen.getByRole("combobox", { name: "Рішення" }), { target: { value: "deny" } });
     fireEvent.change(screen.getByLabelText("Від"), { target: { value: "2026-12-19T00:00" } });
     fireEvent.change(screen.getByLabelText("До"), { target: { value: "2026-12-20T00:00" } });
+    await screen.findByText("Показано записів: 2.");
     fireEvent.click(screen.getByRole("button", { name: "Шукати" }));
-    const rows = await screen.findAllByRole("row");
-    expect(rows.map((r) => r.querySelector("th")?.textContent).slice(1)).toEqual(["41", "42"]);
-    expect(rows[1].textContent).toContain("deny-agents-orders");
-    expect(rows[1].textContent).toContain("від імені user:bob");
-    const asked = new URLSearchParams(audits()[0].path.split("?")[1]);
+    await waitFor(() => expect(audits()).toHaveLength(2));
+    await screen.findByText("Показано записів: 2.");
+    const rows = screen.getAllByRole("row").filter((r) => r.querySelector("th[scope=row]"));
+    expect(rows.map((r) => r.querySelector("th")?.textContent)).toEqual(["41", "42"]);
+    expect(rows[0].textContent).toContain("deny-agents-orders");
+    expect(rows[0].textContent).toContain("від імені user:bob");
+    const asked = new URLSearchParams(audits()[1].path.split("?")[1]);
     expect(asked.get("actor")).toBe("sp:research-agent");
     expect(asked.get("decision")).toBe("deny");
     expect(asked.get("from")).toBe(new Date("2026-12-19T00:00").toISOString());
     expect(asked.get("to")).toBe(new Date("2026-12-20T00:00").toISOString());
-    expect(asked.get("limit")).toBe("200");
+    expect(asked.get("limit")).toBe("100");
     expect(asked.has("object")).toBe(false);
-    expect(screen.getByText("Записів: 2.")).toBeTruthy();
   });
 
   it("opens one record, lists all records of its request and saves the result to a file", async () => {
     openAudit({ "/v1/audit": { status: 200, body: { records: [denial] } } });
-    fireEvent.click(await screen.findByRole("button", { name: "Шукати" }));
     fireEvent.click(await screen.findByRole("button", { name: "Відкрити запис 41" }));
     const region = screen.getByRole("region", { name: "Запис 41" });
     expect(region.textContent).toContain("bb22");
@@ -1441,16 +1473,18 @@ describe("audit screen", () => {
     const revoke = vi.fn();
     vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: create, revokeObjectURL: revoke }));
     const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
-    fireEvent.click(screen.getByRole("button", { name: "Зберегти результат у файл" }));
+    fireEvent.click(screen.getByRole("button", { name: "Зберегти як JSON" }));
     expect(click).toHaveBeenCalledTimes(1);
     expect(revoke).toHaveBeenCalledWith("blob:x");
     expect(JSON.parse(await made[0].text())[0].seq).toBe(41);
+    fireEvent.click(screen.getByRole("button", { name: "Зберегти як CSV" }));
+    expect(await made[1].text()).toContain('"41","2026-12-19T10:00:00Z","sp:research-agent","user:bob","trino.allow"');
     click.mockRestore();
 
     fireEvent.click(within(region).getByRole("button", { name: "Усі записи цього запиту" }));
     await waitFor(() => expect(audits()).toHaveLength(2));
     const asked = new URLSearchParams(audits()[1].path.split("?")[1]);
-    expect([...asked.keys()].sort()).toEqual(["limit", "request_id"]);
+    expect([...asked.keys()].sort()).toEqual(["limit", "order", "request_id", "summary"]);
     expect(asked.get("request_id")).toBe("q-7");
     await screen.findByRole("button", { name: "Відкрити запис 41" });
     expect(screen.queryByRole("region", { name: "Запис 41" })).toBeNull();

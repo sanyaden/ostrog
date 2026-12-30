@@ -40,6 +40,14 @@ type Record struct {
 type Filter struct {
 	Actor, OnBehalfOf, Object, Action, Decision, RequestID string
 	From, To                                               time.Time
+	// Text matches any part of the actor, the action or the object, without case.
+	// Action may name several, with commas between them; one that ends in "*" matches
+	// every action that begins with the rest.
+	Text string
+	// Before, when set, leaves only the records with a lower sequence number.
+	Before int64
+	// Newest returns the latest matching records first; otherwise the earliest come first.
+	Newest bool
 	// Limit caps the number of records. Zero means DefaultLimit; the cap is MaxLimit.
 	Limit int
 }
@@ -394,32 +402,10 @@ const selectCols = `SELECT seq, ts, actor, on_behalf_of, action, object, decisio
 
 // Query returns records matching f in the order they were written.
 func (l *Log) Query(ctx context.Context, f Filter) ([]Record, error) {
-	var conds []string
-	var args []any
-	add := func(cond string, v any) { conds = append(conds, cond); args = append(args, v) }
-	if f.Actor != "" {
-		add("actor = ?", f.Actor)
-	}
-	if f.OnBehalfOf != "" {
-		add("on_behalf_of = ?", f.OnBehalfOf)
-	}
-	if f.Object != "" {
-		add("object = ?", f.Object)
-	}
-	if f.Action != "" {
-		add("action = ?", f.Action)
-	}
-	if f.Decision != "" {
-		add("decision = ?", f.Decision)
-	}
-	if f.RequestID != "" {
-		add("request_id = ?", f.RequestID)
-	}
-	if !f.From.IsZero() {
-		add("ts >= ?", f.From.UTC().Format(tsLayout))
-	}
-	if !f.To.IsZero() {
-		add("ts < ?", f.To.UTC().Format(tsLayout))
+	conds, args := f.where()
+	order := " ORDER BY seq LIMIT ?"
+	if f.Newest {
+		order = " ORDER BY seq DESC LIMIT ?"
 	}
 	q := selectCols
 	if len(conds) > 0 {
@@ -432,7 +418,7 @@ func (l *Log) Query(ctx context.Context, f Filter) ([]Record, error) {
 	if limit > MaxLimit {
 		limit = MaxLimit
 	}
-	q += " ORDER BY seq LIMIT ?"
+	q += order
 	args = append(args, limit)
 	rows, err := l.db.QueryContext(ctx, l.q(q), args...)
 	if err != nil {
@@ -448,6 +434,130 @@ func (l *Log) Query(ctx context.Context, f Filter) ([]Record, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// likeEscape makes text match itself in a LIKE pattern.
+var likeEscape = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func (f Filter) where() (conds []string, args []any) {
+	add := func(cond string, v ...any) { conds = append(conds, cond); args = append(args, v...) }
+	for _, c := range []struct{ column, value string }{{"actor", f.Actor}, {"on_behalf_of", f.OnBehalfOf}, {"object", f.Object}, {"decision", f.Decision}, {"request_id", f.RequestID}} {
+		if c.value != "" {
+			add(c.column+" = ?", c.value)
+		}
+	}
+	if f.Action != "" {
+		var either []string
+		var vals []any
+		for _, a := range strings.Split(f.Action, ",") {
+			if prefix, wide := strings.CutSuffix(a, "*"); wide {
+				either = append(either, `action LIKE ? ESCAPE '\'`)
+				vals = append(vals, likeEscape.Replace(prefix)+"%")
+			} else {
+				either = append(either, "action = ?")
+				vals = append(vals, a)
+			}
+		}
+		add("("+strings.Join(either, " OR ")+")", vals...)
+	}
+	if f.Text != "" {
+		p := "%" + likeEscape.Replace(strings.ToLower(f.Text)) + "%"
+		add(`(lower(actor) LIKE ? ESCAPE '\' OR lower(action) LIKE ? ESCAPE '\' OR lower(object) LIKE ? ESCAPE '\')`, p, p, p)
+	}
+	if !f.From.IsZero() {
+		add("ts >= ?", f.From.UTC().Format(tsLayout))
+	}
+	if !f.To.IsZero() {
+		add("ts < ?", f.To.UTC().Format(tsLayout))
+	}
+	if f.Before > 0 {
+		add("seq < ?", f.Before)
+	}
+	return conds, args
+}
+
+// Tally is how many records hold a value.
+type Tally struct {
+	Value string `json:"value"`
+	Count int64  `json:"count"`
+}
+
+// Summary counts the records that match a filter, whatever its limit.
+type Summary struct {
+	Total int64 `json:"total"`
+	// Bucket is "hour" or "day"; Times counts the records of each, in UTC, oldest first,
+	// and Denied those of them that are refusals.
+	Bucket    string  `json:"bucket"`
+	Times     []Tally `json:"times"`
+	Denied    []Tally `json:"denied"`
+	Decisions []Tally `json:"decisions"`
+	Actions   []Tally `json:"actions"`
+	Actors    []Tally `json:"actors"`
+	Objects   []Tally `json:"objects"`
+}
+
+// SummaryTop is how many values of each kind a summary lists.
+const SummaryTop = 10
+
+// maxBuckets bounds the times of a summary; the latest are kept.
+const maxBuckets = 400
+
+// Summarize counts the matching records by time, decision, action, actor and object.
+// Times are by the hour when the filter begins less than three days ago, else by the day.
+func (l *Log) Summarize(ctx context.Context, f Filter) (Summary, error) {
+	f.Before = 0
+	out := Summary{Bucket: "day"}
+	width := "10" // the length of "2006-01-02"
+	if !f.From.IsZero() && l.now().Sub(f.From) <= 73*time.Hour {
+		out.Bucket, width = "hour", "13"
+	}
+	conds, args := f.where()
+	tally := func(expr, extra, order string, limit int) ([]Tally, error) {
+		all := append(append([]string(nil), conds...), extra)
+		q := "SELECT " + expr + " AS v, count(*) AS n FROM audit WHERE " + strings.Join(all, " AND ") + " GROUP BY 1 ORDER BY " + order + " LIMIT " + strconv.Itoa(limit) // #nosec G202 -- every part is a constant of this file; values are bound
+		rows, err := l.db.QueryContext(ctx, l.q(q), args...)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = rows.Close() }()
+		list := []Tally{}
+		for rows.Next() {
+			var t Tally
+			if err := rows.Scan(&t.Value, &t.Count); err != nil {
+				return nil, err
+			}
+			list = append(list, t)
+		}
+		return list, rows.Err()
+	}
+	when := "substr(ts, 1, " + width + ")"
+	const most = "n DESC, v"
+	var err error
+	for _, x := range []struct {
+		into               *[]Tally
+		expr, extra, order string
+		limit              int
+	}{
+		{&out.Times, when, "1 = 1", "v DESC", maxBuckets},
+		{&out.Denied, when, "decision = 'deny'", "v DESC", maxBuckets},
+		{&out.Decisions, "decision", "1 = 1", most, SummaryTop},
+		{&out.Actions, "action", "1 = 1", most, SummaryTop},
+		{&out.Actors, "actor", "1 = 1", most, SummaryTop},
+		{&out.Objects, "object", "object <> ''", most, SummaryTop},
+	} {
+		if *x.into, err = tally(x.expr, x.extra, x.order, x.limit); err != nil {
+			return Summary{}, err
+		}
+	}
+	for _, list := range [][]Tally{out.Times, out.Denied} {
+		for i, j := 0, len(list)-1; i < j; i, j = i+1, j-1 {
+			list[i], list[j] = list[j], list[i]
+		}
+	}
+	for _, d := range out.Decisions {
+		out.Total += d.Count
+	}
+	return out, nil
 }
 
 func scan(rows *sql.Rows) (Record, error) {
