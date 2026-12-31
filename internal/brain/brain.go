@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"regexp"
 	"strings"
 	"time"
@@ -15,24 +16,39 @@ import (
 	"github.com/sanyaden/ostrog/internal/authz"
 	"github.com/sanyaden/ostrog/internal/changerules"
 	"github.com/sanyaden/ostrog/internal/model"
+	"github.com/sanyaden/ostrog/internal/uploads"
 )
 
 // AssetColumn is a column as an agent may see it.
 type AssetColumn struct {
-	Name   string `json:"name"`
-	Type   string `json:"type,omitempty"`
-	Masked bool   `json:"masked,omitempty"`
+	Name    string            `json:"name"`
+	Type    string            `json:"type,omitempty"`
+	Masked  bool              `json:"masked,omitempty"`
+	Comment string            `json:"comment,omitempty"`
+	Tags    map[string]string `json:"tags,omitempty"`
 }
 
 // Asset is an object as an agent may see it.
 type Asset struct {
-	Name      string        `json:"name"`
-	Type      string        `json:"type,omitempty"`
-	DataClass string        `json:"data_class"`
-	Comment   string        `json:"comment,omitempty"`
-	Readable  bool          `json:"readable"`
-	Filtered  bool          `json:"row_filtered,omitempty"`
-	Columns   []AssetColumn `json:"columns,omitempty"`
+	Name      string            `json:"name"`
+	Type      string            `json:"type,omitempty"`
+	Format    string            `json:"format,omitempty"` // of a file: "document", "data" and so on
+	DataClass string            `json:"data_class"`
+	Owner     string            `json:"owner,omitempty"`
+	Comment   string            `json:"comment,omitempty"`
+	Tags      map[string]string `json:"tags,omitempty"`
+	Readable  bool              `json:"readable"`
+	Filtered  bool              `json:"row_filtered,omitempty"`
+	Columns   []AssetColumn     `json:"columns,omitempty"`
+	File      *AssetFile        `json:"file,omitempty"`
+}
+
+// AssetFile says more about an object that is a file.
+type AssetFile struct {
+	FileName string `json:"file_name"`
+	Folder   string `json:"folder,omitempty"`
+	Size     int64  `json:"size"`
+	Created  string `json:"created,omitempty"`
 }
 
 // Result is a query result.
@@ -62,7 +78,8 @@ type Caller struct {
 type Service struct {
 	Authz   *authz.Authorizer
 	Audit   *audit.Log
-	Querier Querier // nil when no gateway is configured
+	Querier Querier          // nil when no gateway is configured
+	Files   *uploads.Service // nil when no files are configured
 	// Rules, when set, tells the object page what the change rules do with each action.
 	Rules *changerules.Store
 }
@@ -115,59 +132,31 @@ func (s *Service) Record(ctx context.Context, c Caller, tool, object, decision s
 	return nil
 }
 
-func (s *Service) view(p model.Principal, res model.Resource) Asset {
-	a := Asset{Name: res.Name, Type: res.Type, DataClass: res.DataClass, Comment: res.Comment}
+// view describes an object to p. What a masked column holds, or any column of an object
+// that p cannot read, is not described beyond its name. Descriptions and tags of columns
+// are left out unless full.
+func (s *Service) view(p model.Principal, res model.Resource, full bool) Asset {
+	a := Asset{Name: res.Name, Type: res.Type, Format: res.Format, DataClass: res.DataClass, Owner: s.OwnerOf(res.Name), Comment: res.Comment, Tags: maps.Clone(res.Tags)}
 	_, d := s.Authz.Read(p, res.Name, nil)
 	a.Readable = d.Allow
 	a.Filtered = len(d.RowFilters) > 0
+	if res.Type == uploads.TypeFile {
+		// A file cannot be filtered or masked: a policy that would do either refuses it whole.
+		a.Readable, a.Filtered = d.Allow && len(d.RowFilters) == 0 && len(d.Masks) == 0, false
+	}
 	for _, c := range res.Columns {
-		ac := AssetColumn{Name: c.Name, Type: c.Type}
-		// A masked column, or any column of an object the caller cannot read,
-		// is not described beyond its name.
+		ac := AssetColumn{Name: c.Name}
 		if _, masked := d.Masks[c.Name]; masked || !d.Allow {
-			ac.Type, ac.Masked = "", masked
+			ac.Masked = masked
+		} else {
+			ac.Type = c.Type
+			if full {
+				ac.Comment, ac.Tags = c.Comment, maps.Clone(c.Tags)
+			}
 		}
 		a.Columns = append(a.Columns, ac)
 	}
 	return a
-}
-
-// Search returns objects the caller may browse whose name, comment or columns match q.
-func (s *Service) Search(ctx context.Context, c Caller, q string, limit int) ([]Asset, error) {
-	start := time.Now()
-	if limit <= 0 || limit > MaxSearchResults {
-		limit = 20
-	}
-	q = strings.ToLower(strings.TrimSpace(q))
-	out := []Asset{}
-	for _, res := range s.Authz.Objects.List() { // sorted by name
-		if _, ok := s.Authz.Browse(c.Principal, res.Name); !ok {
-			continue
-		}
-		if q != "" && !matches(res, q) {
-			continue
-		}
-		out = append(out, s.view(c.Principal, res))
-		if len(out) >= limit {
-			break
-		}
-	}
-	if err := s.Record(ctx, c, "search_assets", "", "allow", start, map[string]any{"query": clip(q, 200), "results": len(out)}); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func matches(r model.Resource, q string) bool {
-	if strings.Contains(strings.ToLower(r.Name), q) || strings.Contains(strings.ToLower(r.Comment), q) {
-		return true
-	}
-	for _, c := range r.Columns {
-		if strings.Contains(strings.ToLower(c.Name), q) {
-			return true
-		}
-	}
-	return false
 }
 
 // Get returns one object if the caller may browse it.
@@ -184,7 +173,19 @@ func (s *Service) Get(ctx context.Context, c Caller, name string) (Asset, error)
 		}
 		return Asset{}, ErrNotFound
 	}
-	a := s.view(c.Principal, res)
+	a := s.view(c.Principal, res, true)
+	if s.Files != nil && res.Type == uploads.TypeFile {
+		f, err := s.Files.Get(ctx, c.Principal, name)
+		switch {
+		case err == nil:
+			a.File = &AssetFile{FileName: f.FileName, Folder: f.Folder, Size: f.Size}
+			if !f.Created.IsZero() {
+				a.File.Created = f.Created.UTC().Format(time.RFC3339)
+			}
+		case !errors.Is(err, uploads.ErrNotFound):
+			slog.Warn("the facts of a file could not be read", "object", name, "err", err)
+		}
+	}
 	if err := s.Record(ctx, c, "get_asset", name, "allow", start, nil); err != nil {
 		return Asset{}, err
 	}

@@ -26,7 +26,7 @@ func (f *fakeQuerier) Query(_ context.Context, user, agent, sql string, maxRows 
 // Scenario: Search.
 func TestSearchReturnsOnlyWhatBothMaySee(t *testing.T) {
 	svc, log := service(t)
-	got, err := svc.Search(ctx, callerFor(webUser), "", 0)
+	got, err := find(svc, callerFor(webUser), "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +40,7 @@ func TestSearchReturnsOnlyWhatBothMaySee(t *testing.T) {
 	if !got[0].Filtered || !got[0].Readable {
 		t.Fatalf("orders are readable with a row filter: %+v", got[0])
 	}
-	got, _ = svc.Search(ctx, callerFor(hrUser), "CANDIDATES", 5)
+	got, _ = find(svc, callerFor(hrUser), "CANDIDATES", 5)
 	if len(got) != 1 || got[0].Name != "main.hr.candidates" {
 		t.Fatalf("hr user finds candidates: %+v", got)
 	}
@@ -49,10 +49,10 @@ func TestSearchReturnsOnlyWhatBothMaySee(t *testing.T) {
 	if c.Readable || c.Columns[0].Type != "" || c.Columns[1].Type != "" {
 		t.Fatalf("columns of an unreadable object are not described beyond their names: %+v", c)
 	}
-	if got, _ := svc.Search(ctx, callerFor(webUser), "email", 10); len(got) != 0 {
+	if got, _ := find(svc, callerFor(webUser), "email", 10); len(got) != 0 {
 		t.Fatal("a column of an invisible object must not be findable")
 	}
-	if got, _ := svc.Search(ctx, callerFor(webUser), "", 1); len(got) != 1 {
+	if got, _ := find(svc, callerFor(webUser), "", 1); len(got) != 1 {
 		t.Fatal("limit")
 	}
 	recs := records(t, log, audit.Filter{Action: "mcp.search_assets"})
@@ -176,7 +176,7 @@ func TestSessionCallsAreListedInOrder(t *testing.T) {
 	svc, log := service(t)
 	c := callerFor(webUser)
 	c.Session = "session-42"
-	_, _ = svc.Search(ctx, c, "pages", 0)
+	_, _ = find(svc, c, "pages", 0)
 	_, _ = svc.Get(ctx, c, "main.web.pages")
 	_, _ = svc.Query(ctx, c, "select 1", 0)
 	other := callerFor(webUser)
@@ -197,7 +197,7 @@ func TestAuditFailureWithholdsResults(t *testing.T) {
 	svc, log := service(t)
 	svc.Querier = &fakeQuerier{res: Result{Rows: [][]any{{"secret"}}}}
 	_ = log.Close()
-	if got, err := svc.Search(ctx, callerFor(webUser), "", 0); !errors.Is(err, ErrAudit) || got != nil {
+	if got, err := find(svc, callerFor(webUser), "", 0); !errors.Is(err, ErrAudit) || got != nil {
 		t.Fatalf("search: %v %v", got, err)
 	}
 	if got, err := svc.Get(ctx, callerFor(webUser), "main.web.pages"); !errors.Is(err, ErrAudit) || got.Name != "" {
@@ -216,7 +216,7 @@ func TestAuditFailureWithholdsResults(t *testing.T) {
 		t.Fatalf("refused tool: %v", err)
 	}
 	svc.Audit = nil
-	if _, err := svc.Search(ctx, callerFor(webUser), "", 0); err != nil {
+	if _, err := find(svc, callerFor(webUser), "", 0); err != nil {
 		t.Fatal("without an audit log configured the service still answers")
 	}
 }

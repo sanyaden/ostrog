@@ -68,7 +68,7 @@ func TestProviderTokensOnTheMCPEntry(t *testing.T) {
 	for _, tool := range res.Tools {
 		names = append(names, tool.Name)
 	}
-	if got := strings.Join(names, ","); got != "get_asset,query,search_assets" && got != "search_assets,get_asset,query" {
+	if got := strings.Join(names, ","); got != "get_asset,query,read_file,search_assets" {
 		t.Fatalf("tools = %q", got)
 	}
 	readable := func(name string) any {

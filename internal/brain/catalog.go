@@ -106,18 +106,6 @@ func hasTags(tags map[string]string, want []string) bool {
 	return true
 }
 
-func matchesText(r model.Resource, q string) bool {
-	if q == "" || matches(r, q) {
-		return true
-	}
-	for k, v := range r.Tags {
-		if strings.Contains(strings.ToLower(k), q) || strings.Contains(strings.ToLower(v), q) {
-			return true
-		}
-	}
-	return false
-}
-
 func counts(m map[string]int) []Count {
 	out := make([]Count, 0, len(m))
 	for v, n := range m {
@@ -143,6 +131,7 @@ func (s *Service) Catalog(ctx context.Context, c Caller, q CatalogQuery) (Catalo
 		q.Offset = 0
 	}
 	text := strings.ToLower(strings.TrimSpace(q.Q))
+	words := wordsOf(text)
 	page := CatalogPage{Offset: q.Offset, Items: []CatalogItem{}}
 	types, classes, tags, owners, schemas, formats := map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
 
@@ -150,7 +139,7 @@ func (s *Service) Catalog(ctx context.Context, c Caller, q CatalogQuery) (Catalo
 		if _, ok := s.Authz.Browse(c.Principal, res.Name); !ok {
 			continue
 		}
-		if !matchesText(res, text) {
+		if _, found := score(res, words); found < len(words) {
 			continue
 		}
 		owner := s.OwnerOf(res.Name)

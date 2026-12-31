@@ -75,7 +75,7 @@ func TestExampleConfigurationBuilds(t *testing.T) {
 			t.Errorf("MayVendCredentials(%s) = %v (%s), want %v", name, ok, why, want)
 		}
 	}
-	if got := rt.Config.ToolsFor("research-agent"); strings.Join(got, ",") != "search_assets,get_asset,query" {
+	if got := rt.Config.ToolsFor("research-agent"); strings.Join(got, ",") != "search_assets,get_asset,query,read_file" {
 		t.Fatalf("tools = %v", got)
 	}
 	if got := rt.Config.ToolsFor("unknown-agent"); len(got) != 0 {
@@ -198,7 +198,7 @@ func TestLoadValidation(t *testing.T) {
 		"token ttl too long":        {"token_ttl: 1h", "token_ttl: 48h"},
 		"bad duration":              {"token_ttl: 1h", "token_ttl: soon"},
 		"negative duration":         {"token_ttl: 1h", "token_ttl: -1h"},
-		"unknown tool":              {"tools: [search_assets, get_asset, query]", "tools: [search_assets, drop_table]"},
+		"unknown tool":              {"tools: [search_assets, get_asset, query, read_file]", "tools: [search_assets, drop_table]"},
 		"bad agent id":              {"research-agent:\n", "'research agent':\n"},
 		"service user alone":        {"# service_user: ostrog-mcp", "service_user: ostrog-mcp"},
 		"bad service user":          {"# service_user: ostrog-mcp", "service_user: 'bad id'\n  password_env: X"},

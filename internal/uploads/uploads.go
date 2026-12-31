@@ -21,6 +21,7 @@ import (
 
 	"github.com/sanyaden/ostrog/internal/authz"
 	"github.com/sanyaden/ostrog/internal/grants"
+	"github.com/sanyaden/ostrog/internal/latin"
 	"github.com/sanyaden/ostrog/internal/model"
 )
 
@@ -191,13 +192,6 @@ func (s *Service) record(ctx context.Context, action string, p model.Principal, 
 
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9_\-]+`)
 
-// latin writes Cyrillic letters in Latin ones, as Ukrainian passports do, with the
-// letters of other Cyrillic alphabets added.
-var latin = strings.NewReplacer(
-	"а", "a", "б", "b", "в", "v", "г", "h", "ґ", "g", "д", "d", "е", "e", "є", "ie", "ж", "zh", "з", "z", "и", "y", "і", "i", "ї", "i", "й", "i",
-	"к", "k", "л", "l", "м", "m", "н", "n", "о", "o", "п", "p", "р", "r", "с", "s", "т", "t", "у", "u", "ф", "f", "х", "kh", "ц", "ts", "ч", "ch",
-	"ш", "sh", "щ", "shch", "ь", "", "ю", "iu", "я", "ia", "ё", "e", "ы", "y", "э", "e", "ъ", "", "'", "", "’", "", "ʼ", "")
-
 // nameFrom makes an object name of a file name: its stem in Latin letters, with anything
 // a name cannot hold turned into an underscore. A name in another script
 // becomes "file" and a random part; one without any letter or digit gives nothing.
@@ -205,7 +199,7 @@ func nameFrom(fileName string) string {
 	stem := strings.TrimSuffix(fileName, filepath.Ext(fileName))
 	for _, r := range stem {
 		if r > unicode.MaxASCII {
-			stem = latin.Replace(strings.ToLower(norm(stem)))
+			stem = latin.From(stem)
 			break
 		}
 	}
@@ -217,11 +211,6 @@ func nameFrom(fileName string) string {
 		name = "file_" + newKey()[:8]
 	}
 	return name
-}
-
-// norm joins the letters that macOS writes in file names as two characters.
-func norm(s string) string {
-	return strings.NewReplacer("и\u0306", "й", "И\u0306", "Й", "і\u0308", "ї", "І\u0308", "Ї", "е\u0308", "ё", "Е\u0308", "Ё").Replace(s)
 }
 
 func newKey() string {

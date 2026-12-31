@@ -88,4 +88,4 @@ files:
 # MCP tools per agent. An agent that is not listed gets no tools.
 agents:
   research-agent:
-    tools: [search_assets, get_asset, query]
+    tools: [search_assets, get_asset, query, read_file]

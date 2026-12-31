@@ -369,7 +369,7 @@ func TestServeEndToEnd(t *testing.T) {
 	}
 	bob := session(token("user:bob"))
 	tools, err := bob.ListTools(context.Background(), nil)
-	if err != nil || len(tools.Tools) != 3 {
+	if err != nil || len(tools.Tools) != 4 {
 		t.Fatalf("tools: %v %v", tools, err)
 	}
 	if out, isErr := call(bob, "search_assets", map[string]any{"query": "customer"}); isErr || !strings.Contains(out, "tpch.tiny.customer") || strings.Contains(out, "supplier") {
