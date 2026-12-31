@@ -1,0 +1,72 @@
+# Local test stand: examples/ostrog.yaml with Keycloak sign-in and uploads switched on.
+# The governance files are the examples, mounted at /etc/ostrog.
+# Secrets are never written here: every *_env field names an environment variable.
+
+listen: ":8181"          # admin API and Trino's access-control endpoints (keep on an internal network)
+guard_listen: ":8082"    # credential guard: point engines here instead of at Unity Catalog
+mcp_listen: ":8090"      # MCP for AI agents, over streamable HTTP
+audit_db: ostrog-audit.db   # the audit log as a SQLite file: one ostrog process
+# audit_postgres_dsn_env: OSTROG_AUDIT_DSN   # or in PostgreSQL 14+: several processes share one log
+# metrics_token_env: OSTROG_METRICS_TOKEN    # make GET /metrics on the API port require this bearer token
+
+# tls:                   # serve every listener over HTTPS
+#   cert_file: tls/server.crt
+#   key_file: tls/server.key
+
+unity_catalog:
+  url: http://unitycatalog:8080
+  # token_env: OSTROG_UC_TOKEN       # needed when the catalog has authorization enabled
+  discover_catalogs: [main]          # register the tables of these catalogs automatically
+  discover_interval: 5m
+
+trino:
+  url: http://trino:8080
+  # Trino catalog -> governed catalog name. Catalogs outside this map are hidden.
+  catalogs:
+    tpch: tpch       # Trino's built-in sample data, so the example runs without storage
+    lake: main       # Iceberg tables of the Unity Catalog catalog "main"
+  # The address Trino calls ostrog at carries this key (see deploy/trino/etc/access-control.properties).
+  opa_path_key_env: OSTROG_OPA_PATH_KEY
+  # In production, let Trino authenticate ostrog and nothing else may run queries as a user:
+  # service_user: ostrog-mcp
+  # password_env: OSTROG_TRINO_PASSWORD
+
+identity:
+  provider: file           # "scim" reads users and groups from a SCIM 2.0 service instead
+  # scim:
+  #   url: https://idp.example.com/scim/v2
+  #   token_env: OSTROG_SCIM_TOKEN
+  # sync_interval: 15m
+  token_ttl: 1h
+  oidc:
+    issuer: http://keycloak.localhost:8085/realms/ostrog
+    audience: ostrog
+    insecure_http: true          # http issuer and http public_url: this machine only
+    browser:
+      client_id: ostrog-web
+      public_url: http://localhost:8181
+  own_tokens: true               # keeps POST /v1/tokens, which scripts/smoke.sh uses
+
+admin_token_env: OSTROG_ADMIN_TOKEN
+operators_group: ostrog-operators
+uploads:                 # uploaded files go to MinIO, so both processes share them
+  s3: {endpoint: 'http://minio:9000', bucket: ostrog-uploads, access_key_env: OSTROG_S3_ACCESS_KEY, secret_key_env: OSTROG_S3_SECRET_KEY}
+#   max_bytes: 104857600
+#   grace: 168h           # how long a deleted file can be restored
+# descriptions_import: {max_bytes: 1048576, max_rows: 5000}   # limits of a CSV of descriptions that a person imports
+gateway_only_class: confidential   # confidential and above: never readable through file credentials
+allow_path_credentials: false
+
+files:
+  tags: /etc/ostrog/tags.yaml
+  directory: /etc/ostrog-local/directory.yaml   # the example plus sofia and oleh
+  grants: /etc/ostrog/grants.yaml
+  objects: /etc/ostrog/objects.yaml
+  policies: /etc/ostrog/policies.yaml
+  change_rules: /etc/ostrog/change-rules.yaml   # which permitted changes apply at once and which wait; optional
+  connectors: /etc/ostrog/connectors.yaml
+
+# MCP tools per agent. An agent that is not listed gets no tools.
+agents:
+  research-agent:
+    tools: [search_assets, get_asset, query]
