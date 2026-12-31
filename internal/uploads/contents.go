@@ -351,32 +351,42 @@ func lookParquet(raw []byte, n int) (sheet, error) {
 		out.columns = append(out.columns, model.Column{Name: c.Name(), Type: kind})
 	}
 	out.more = f.NumRows() > int64(n)
-	groups := f.RowGroups()
-	if len(groups) == 0 || n == 0 {
-		return out, nil
-	}
-	rows := groups[0].Rows()
-	defer func() { _ = rows.Close() }()
 	buf := make([]parquet.Row, 16)
-	for len(out.rows) < n {
+	for _, g := range f.RowGroups() {
+		if len(out.rows) >= n {
+			break
+		}
+		if !out.take(g, at, buf, n) {
+			out.more = true // a part that cannot be read: what was read is shown
+			break
+		}
+	}
+	return out, nil
+}
+
+// take adds the rows of one group, up to n in all. It reports false when a row could not be read.
+func (s *sheet) take(g parquet.RowGroup, at map[int]int, buf []parquet.Row, n int) bool {
+	rows := g.Rows()
+	defer func() { _ = rows.Close() }()
+	for len(s.rows) < n {
 		got, err := rows.ReadRows(buf)
 		for _, r := range buf[:got] {
-			if len(out.rows) == n {
+			if len(s.rows) == n {
 				break
 			}
-			line := make([]string, len(out.columns))
+			line := make([]string, len(s.columns))
 			for _, v := range r {
 				if i, ok := at[v.Column()]; ok && !v.IsNull() {
 					line[i] = clean(v.String())
 				}
 			}
-			out.rows = append(out.rows, line)
+			s.rows = append(s.rows, line)
 		}
 		if err != nil || got == 0 {
-			break // the end, or a part that cannot be read: what was read is shown
+			return err == nil || errors.Is(err, io.EOF)
 		}
 	}
-	return out, nil
+	return true
 }
 
 func countLeaves(c *parquet.Column) int {

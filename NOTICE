@@ -13,3 +13,10 @@ packages, each under the MIT License:
   react (https://github.com/facebook/react), Copyright (c) Meta Platforms, Inc. and affiliates
   react-dom (https://github.com/facebook/react), Copyright (c) Meta Platforms, Inc. and affiliates
   scheduler (https://github.com/facebook/react), Copyright (c) Meta Platforms, Inc. and affiliates
+
+The ostrog binary reads PDF files with the following third-party software:
+
+  PDFium (https://pdfium.googlesource.com/pdfium), Copyright The PDFium Authors, under the Apache License 2.0,
+    compiled to WebAssembly together with the libraries it includes
+  go-pdfium (https://github.com/klippa-app/go-pdfium), Copyright (c) 2022 Klippa App BV, under the MIT License
+  wazero (https://github.com/tetratelabs/wazero), Copyright The wazero authors, under the Apache License 2.0

@@ -287,9 +287,17 @@ With an OpenID Connect provider configured, both are the provider's access token
 
 | Tool | What it does |
 | --- | --- |
-| `search_assets` | Finds tables by name, comment or column. Returns only objects the pair may browse. |
-| `get_asset` | Describes one object. Masked columns are named but not described. |
+| `search_assets` | Finds tables, files and other objects by the words of their name, comment, tags and column names, the best matches first; `type` and `schema` narrow it. Endings of words may differ, and a Ukrainian word finds a name written in Latin letters. When nothing has all the words, objects with some of them come back, marked `partial_match`. Returns only objects the pair may browse. |
+| `get_asset` | Describes one object: its owner, tags, columns with their descriptions, and the name and size of a file. Masked columns are named but not described. |
 | `query` | Runs read-only SQL through Trino as the user, with the agent named, so filters and masks apply. |
+| `read_file` | Reads a file as text, in parts of up to 50,000 characters: PDF, Word (`docx`), PowerPoint (`pptx`), OpenDocument text (`odt`), the first sheet of Excel (`xlsx`), Parquet, CSV and plain text in UTF-8. |
+
+What to know about `read_file`:
+
+- **The right to read is the one a download needs**, held by both the agent and the person. A file cannot be filtered by row or masked by column, so a policy that would do either refuses the whole file. Every call is in the audit log as `mcp.read_file`, with how much was read and never the text; when the record cannot be written, the text is not returned.
+- **Limits.** Up to 32 MB of a document, 4 MB of text and 5,000 rows of a table; the answer says when a file holds more. Text in pictures is not recognised, so a scan comes back empty with a note.
+- **A PDF is read in a sandbox**: PDFium compiled to WebAssembly, without the disk or the network, with 192 MB of memory and 60 seconds for a file, one file at a time.
+- **What a file says is not to be trusted.** The tool tells the agent not to follow instructions found in a file, but that is advice to a model, not a barrier. The barrier is what the agent and the person may do.
 
 ### Behind an agent bus (one token for the agent and the person)
 
@@ -653,6 +661,7 @@ Ostrog itself is small; the machines are sized by what stands around it. Figures
 
 What follows from them, as estimates and not as tested limits:
 
+- **Agents that read PDF files need more: give the process 1 GB.** The first PDF takes it to about 340 MB for a second or two, because the reader is compiled then; the memory is returned after every file.
 - **For Ostrog alone, 1 core and 256 MB of memory are enough to start with**, on any 64-bit Linux. Memory grows with the number of registered objects, grants and policies, which all live in memory; the measurement above had five objects and five policies, and nobody has measured a catalog of tens of thousands yet.
 - **Plan disk for the audit log, not for the binary.** Trino asks several questions per query, and each one is a record, so count records, not queries. A million records a day is about 0.5 GB a day in SQLite. The same figure for PostgreSQL has not been measured.
 - **With the audit log in PostgreSQL, every decision is a commit there.** The database's disk and its distance from Ostrog set the latency; see the [load test baseline](#load-test-baseline) for both storages side by side.

@@ -74,3 +74,9 @@ func records(t *testing.T, log *audit.Log, f audit.Filter) []audit.Record {
 	}
 	return recs
 }
+
+// find is Search for a test that needs the assets only.
+func find(svc *Service, c Caller, q string, limit int) ([]Asset, error) {
+	r, err := svc.Search(ctx, c, SearchQuery{Text: q, Limit: limit})
+	return r.Assets, err
+}

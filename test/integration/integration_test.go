@@ -510,7 +510,7 @@ func TestMCPAgentWorksUnderPolicies(t *testing.T) {
 		names = append(names, tl.Name)
 	}
 	sort.Strings(names)
-	if strings.Join(names, ",") != "get_asset,query,search_assets" {
+	if strings.Join(names, ",") != "get_asset,query,read_file,search_assets" {
 		t.Fatalf("the agent gets exactly the tools configured for it: %v", names)
 	}
 

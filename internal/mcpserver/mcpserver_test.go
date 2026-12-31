@@ -127,7 +127,7 @@ func TestToolListShowsOnlyEnabledTools(t *testing.T) {
 	if got := toolNames(t, connect(t, New(svc, fixed(webUser), []string{ToolSearch, ToolGet}))); got != "get_asset,search_assets" {
 		t.Fatalf("tools = %q", got)
 	}
-	if got := toolNames(t, connect(t, New(svc, fixed(webUser), ReadTools))); got != "get_asset,query,search_assets" {
+	if got := toolNames(t, connect(t, New(svc, fixed(webUser), ReadTools))); got != "get_asset,query,read_file,search_assets" {
 		t.Fatalf("all read tools = %q", got)
 	}
 	// Nothing configured means nothing enabled, and unknown names enable nothing.
@@ -232,7 +232,7 @@ func TestCallerIsResolvedOnEveryCall(t *testing.T) {
 	}
 	failing = errors.New("service principal is suspended")
 	for tool, args := range map[string]map[string]any{
-		ToolSearch: {"query": "x"}, ToolGet: {"name": "main.web.pages"}, ToolQuery: {"sql": "select 1"},
+		ToolSearch: {"query": "x"}, ToolGet: {"name": "main.web.pages"}, ToolQuery: {"sql": "select 1"}, ToolRead: {"name": "main.web.pages"},
 		"unknown_tool": {},
 	} {
 		if out, isErr := callTool(t, cs, tool, args); !isErr || !strings.Contains(out["error"].(string), "suspended") {

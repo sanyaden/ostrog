@@ -224,7 +224,7 @@ func serve(args []string) error {
 		servers = append(servers, newServer(cfg.GuardListen, metrics.HTTP(rt.Metrics, "guard", g), 5*time.Minute))
 	}
 	if cfg.MCPListen != "" {
-		svc := &brain.Service{Authz: rt.Authz, Audit: rt.Audit, Querier: q}
+		svc := &brain.Service{Authz: rt.Authz, Audit: rt.Audit, Querier: q, Files: rt.Uploads}
 		servers = append(servers, newServer(cfg.MCPListen, metrics.HTTP(rt.Metrics, "mcp", mcpserver.HTTPHandlerWithDelegation(svc, rt.Authenticate, rt.Delegator(), cfg.ToolsFor)), 5*time.Minute))
 	}
 
@@ -353,7 +353,7 @@ func mcpStdio(args []string) error {
 	if _, err := caller(ctx); err != nil {
 		return err
 	}
-	svc := &brain.Service{Authz: rt.Authz, Audit: rt.Audit, Querier: q}
+	svc := &brain.Service{Authz: rt.Authz, Audit: rt.Audit, Querier: q, Files: rt.Uploads}
 	mcpserver.Version = version
 	return mcpserver.New(svc, caller, cfg.ToolsFor(*agentID)).Run(ctx, &mcp.StdioTransport{})
 }
